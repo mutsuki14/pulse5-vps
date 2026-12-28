@@ -6,7 +6,12 @@
 
 ## 1. 安装或升级并开通公网 HTTPS
 
-使用带 systemd 的 Debian 12+ 或 Ubuntu 22.04+，支持 x86_64 和 ARM64。需要管理员权限、可用的外网和准确的系统时间。安装器校验仓库内的 Linux 发行包和 Node.js 24.24.0 官方运行文件，创建独立的 pulse5 系统用户和开机服务。无需 Cloudflare、Docker 或在服务器编译前端。
+支持 x86_64 和 ARM64。VPS 需要持久化系统盘、管理员权限、可用的外网和准确的系统时间。安装器校验仓库内的 Linux 发行包，创建独立的服务账号并配置开机自启。无需 Cloudflare、Docker 或在服务器上编译前端。
+
+| 系统 | 服务管理 | 运行环境 |
+| --- | --- | --- |
+| Alpine Linux 3.24.x | OpenRC | 通过 apk 安装原生 musl 版 Node.js 24，启动前检查 SQLite 和时区支持 |
+| Debian 12+、Ubuntu 22.04+ | systemd | 下载并校验 Node.js 24.24.0 官方运行文件 |
 
 **日常使用直接打开 HTTPS 地址，无需建立 SSH 隧道。** 首次设置请在 VPS 的控制台执行安装命令。升级会重启后台，已有自动任务按第 3 节的规则恢复。不要在多个节点同时启用同一钱包的任务。
 
@@ -14,33 +19,35 @@
 2. 在云安全组和主机防火墙放行选定的 TCP 端口，默认 `38443`。有固定来源 IP 时可限制管理端口仅允许自己的网络。**不要把 8787 开放到公网。** 安装器不改防火墙。
 3. 自动签发证书时，还需允许公网访问 TCP 80，确保该端口空闲并且续期时也可用。若已有受信任的证书，选择手动导入即可，无需为本程序开放 80。
 
-### 已经用 Git 安装
+### Alpine 3.24 首次安装
 
-进入原仓库目录后执行以下命令。
+以 root 身份在已启动 OpenRC 的 VPS 上运行。自带的 sh 即可启动安装器，脚本会补装 Bash 和运行依赖。公开仓库无需 GitHub 账号或 SSH 密钥。
 
-```bash
-git pull --ff-only && sudo bash install.sh --public
+```sh
+apk add --no-cache git ca-certificates && git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps && sh install.sh --public
 ```
 
-### 首次安装或通过 ZIP 升级
+自动申请证书会使用 Alpine 3.24 的 `community` 源安装 Certbot。如果 VPS 镜像只开启了 `main`，可在 `/etc/apk/repositories` 中启用同一镜像的 `v3.24/community`，或直接导入已有证书。无需切换到 edge。若首次申请失败，修正端口或软件源后执行 `pulse5 public` 重试。
 
-从已登录 GitHub 的电脑下载仓库 ZIP，上传至服务器并解压，在含有 `install.sh` 的目录执行以下命令。安装环境会从 nodejs.org 下载，自动证书模式还会下载 Certbot。若已是 root，可以省略 sudo。
+### Debian 或 Ubuntu 首次安装
 
-```bash
-sudo bash install.sh --public
+在已安装 Git 的服务器上执行以下命令。
+
+```sh
+git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps && sudo sh install.sh --public
 ```
 
-已在 VPS 上配置私有仓库只读权限的用户，也可以直接克隆仓库安装。
+### 已安装项目或使用 ZIP
 
-```bash
-git clone --depth 1 git@github.com:mutsuki14/pulse5-vps.git && cd pulse5-vps && sudo bash install.sh --public
-```
+在原项目目录执行 `git pull --ff-only && sh install.sh`。使用普通用户时在 `sh` 前加 `sudo`。升级保留现有账户、端口、证书和交易数据，首次开通或重设公网访问才需加 `--public`。
+
+也可以[下载源码 ZIP](https://github.com/mutsuki14/pulse5-vps/archive/refs/heads/main.zip)，上传至 VPS 并解压，进入含有 `install.sh` 的目录。首次安装执行 `sh install.sh --public`，常规更新执行 `sh install.sh`。下文中的 `sudo` 在 root 终端都可以省略。
 
 ## 2. 登录管理页
 
-- 按提示输入公网 IPv4 或域名，端口直接回车采用 38443。也可提前指定地址和端口，例如 `sudo bash install.sh --public panel.example.com 38443`。请换成自己的地址。端口取 1024 至 65535 之间的空闲值，排除 8787 和浏览器禁止访问的端口。
+- 按提示输入公网 IPv4 或域名，端口直接回车采用 38443。也可提前指定地址和端口，例如 `sudo sh install.sh --public panel.example.com 38443`。请换成自己的地址。端口取 1024 至 65535 之间的空闲值，排除 8787 和浏览器禁止访问的端口。
 - 设置单个管理员账号。用户名为 3 至 32 位英文字母、数字、点、下划线或连字符。密码为 14 至 128 个字符，推荐密码管理器生成独立的随机长密码。终端输入密码时不显示字符，请输入两次。公网登录只保存加盐的 scrypt 哈希。勿通过命令行参数、聊天或仓库提交密码。
-- **证书选 1** 可在同意订户协议后通过 Let’s Encrypt 自动申请，域名或 IP 会出现在公开证书记录中。IP 使用短期证书，定时器每天检查 4 次，更新时重启 HTTPS 服务，页面需要重新登录。**选 2** 则输入受信任的完整证书链和匹配的无口令 PEM 私钥的绝对路径。手动模式会复制文件，换证后需再次运行 `sudo pulse5 public` 导入。
+- **证书选 1** 可在同意订户协议后通过 Let’s Encrypt 自动申请，域名或 IP 会出现在公开证书记录中。IP 使用短期证书，正常情况下每天检查 4 次，更新时重启 HTTPS 服务，页面需要重新登录。**选 2** 则输入受信任的完整证书链和匹配的无口令 PEM 私钥的绝对路径。手动模式会复制文件，换证后需再次运行 `sudo pulse5 public` 导入。
 - 向导验证通过后打印管理网址。直接在手机或电脑浏览器打开 `https://你的公网IPv4:38443/live` 或 `https://你的域名:38443/live`，按实际端口替换。登录后可收藏地址。**传输加密由 HTTPS 提供**，非标准端口只能减少部分扫描。若浏览器报告证书错误，先检查网址、证书和系统时间，切勿忽略警告后输入密码。
 - 公网管理登录最长 1 小时，到期重新登录。每个 IP 在 10 分钟内失败 5 次后会暂时受限，另有全局限速。登录过期、修改密码和关闭公网入口都不会停止后台自动交易。要停止下单请使用管理页停止按钮或 `sudo pulse5 stop`。
 - 可选的本机备用入口为 `http://127.0.0.1:8787/live`，仅限 VPS 回环地址，使用本机管理密钥。公网登录页只需用户名和密码。不要在公网输入本机管理密钥。
@@ -57,8 +64,8 @@ git clone --depth 1 git@github.com:mutsuki14/pulse5-vps.git && cd pulse5-vps && 
 | 情况 | 默认处理 |
 | --- | --- |
 | 关闭浏览器或 SSH | 服务继续执行，重新连接可查看状态 |
-| 进程退出或系统重启 | systemd 拉起服务。读取加密的当前任务，先核验账户、地区、交易权限、余额、时钟和账本，从后续开局继续 |
-| 服务无响应 | 进程每 20 秒通过本机 HTTP 和数据库检查后发送心跳。90 秒没有心跳时由 systemd 终止并重启 |
+| 进程退出或系统重启 | OpenRC 或 systemd 拉起服务。读取加密的当前任务，先核验账户、地区、交易权限、余额、时钟和账本，从后续开局继续 |
+| 服务无响应 | Alpine 由 OpenRC 在启动 90 秒后首次检查本机 HTTP 和数据库，此后每 60 秒检查，未通过则重启。systemd 使用 20 秒心跳和 90 秒超时 |
 | 浏览器与 VPS 地区不同 | 分别核验。自动任务绑定准备时 VPS 实测的地区，重启、续签与每次提交均沿用该地区 |
 | VPS 自身出口地区改变 | 保留原任务，等待原执行地区恢复并重新核验，不补单 |
 | 网络、行情、地区、权限暂不可用 | 保留任务，等待恢复，跳过无效机会，不重放之前的订单 |
@@ -72,29 +79,40 @@ git clone --depth 1 git@github.com:mutsuki14/pulse5-vps.git && cd pulse5-vps && 
 
 | 在 VPS 上执行 | 用途 |
 | --- | --- |
-| `sudo pulse5 status` | 查看 systemd 服务状态 |
+| `sudo pulse5 status` | 查看后台服务状态 |
 | `sudo pulse5 health` | 检查 Web 服务与数据库 |
-| `sudo pulse5 logs` | 查看最近 80 行日志 |
+| `sudo pulse5 logs` | 查看最近 80 行相关日志，Alpine 使用系统日志 |
 | `sudo pulse5 public` | 开通或重新配置 HTTPS、端口和账号，支持追加地址与端口 |
 | `sudo pulse5 public-status` | 查看管理地址和 HTTPS 服务状态 |
 | `sudo pulse5 passwd` | 重设用户名、密码并让现有公网登录失效 |
 | `sudo pulse5 public-off` | 关闭公网入口及证书续期，保留配置和后台交易 |
-| `sudo journalctl -u pulse5-web -u pulse5-renew -n 60 --no-pager` | 检查公网服务及自动续期日志 |
-| `sudo systemctl list-timers pulse5-renew.timer` | 查看下次证书检查时间 |
+| `sudo journalctl -u pulse5-web -u pulse5-renew -n 60 --no-pager` | systemd 专用，检查公网服务及自动续期日志 |
+| `sudo systemctl list-timers pulse5-renew.timer` | systemd 专用，查看下次证书检查时间 |
 | `sudo pulse5 admin-key` | 仅查看本机备用入口的管理密钥 |
 | `sudo pulse5 stop` | 急停自动任务，管理页仍在线。请确认终端回执 |
 | `sudo pulse5 restart` | 重启服务，运行中的任务按恢复规则处理 |
-| `sudo systemctl disable --now pulse5` | 停用后台前先执行 public-off 关闭公网入口。若要清除任务，请先执行并确认急停 |
+| `sudo systemctl disable --now pulse5` | systemd 专用，停用后台前先执行 public-off 关闭公网入口。若要清除任务，请先执行并确认急停 |
+
+### Alpine 服务管理
+
+以 root 运行 `pulse5 status`、`pulse5 health`、`pulse5 logs`、`pulse5 public-status`、`pulse5 passwd` 或 `pulse5 stop`。日志通过 syslog 输出，如果没有日志，请检查 `rc-service syslog status`。Alpine 另外提供以下命令。
+
+| 命令 | 用途 |
+| --- | --- |
+| `rc-update show default` | 检查开机自启项目 |
+| `rc-service pulse5-web status` | 查看公网管理入口 |
+| `rc-service pulse5-renew status` | 查看自动证书检查服务。仅自动证书模式启用，启动 1 分钟后检查，此后每 6 小时一次，失败后 1 小时重试 |
+| `rc-service pulse5 stop && rc-update del pulse5 default` | 关闭后台服务并取消自启。若要清除任务，先执行 `pulse5 stop` 并确认回执，再用 `pulse5 public-off` 关闭公网入口 |
 
 停止只阻止新提交，不撤回已发请求，也不撤销平台授权。停止后请核对平台并单独撤销会话。仅重启服务不会清除自动任务。机器断电、磁盘损坏、上游拒绝访问或外网中断时，无法保证连续成交或推送。
 
 ## 4. 数据与更新
 
-- `pulse5-web.service` 独立运行，通过 `/run/pulse5/console.sock` 访问本机后台。公网登录记录、证书和私钥位于 `/etc/pulse5/web/`，托管证书状态位于 `/etc/pulse5/acme/`。不要公开或提交这些目录。首次公网配置失败后，修正端口或证书并执行 `sudo pulse5 public` 即可重试，无需重装后台。
-- 已配置公网后，常规升级只运行 `sudo bash install.sh`，保留现有账号、端口和证书。只有需要重设公网配置时才加 `--public`。
+- 公网服务 `pulse5-web` 独立运行，通过 `/run/pulse5/console.sock` 访问本机后台。公网登录记录、证书和私钥位于 `/etc/pulse5/web/`，托管证书状态位于 `/etc/pulse5/acme/`。不要公开或提交这些目录。首次公网配置失败后，修正端口或证书并执行 `sudo pulse5 public` 即可重试，无需重装后台。
+- 已配置公网后，常规升级只运行 `sudo sh install.sh`，保留现有账号、端口和证书。只有需要重设公网配置时才加 `--public`。
 
-- 发行目录为 `/opt/pulse5/releases/`，当前程序为 `/opt/pulse5/current`。从项目目录执行 `git pull --ff-only && sudo bash install.sh` 更新。如果从 ZIP 安装，解压新版后重新运行安装脚本。安装时保留状态和配置，健康检查失败时尝试切回上一版程序。
-- SQLite、管理密钥、加密任务与推送设置位于 `/var/lib/pulse5/.pulse/`。服务器加密凭据位于 `/etc/pulse5/recovery.key`，由 systemd 注入。丢失凭据将无法解密。不要把数据库、密钥或该目录提交到仓库，不要用过期的任务文件覆盖当前状态或同时启动两个副本。
+- 发行目录为 `/opt/pulse5/releases/`，当前程序为 `/opt/pulse5/current`。从项目目录执行 `git pull --ff-only && sudo sh install.sh` 更新。如果从 ZIP 安装，解压新版后重新运行安装脚本。安装时保留状态和配置，健康检查失败时尝试切回上一版程序。
+- SQLite、管理密钥、加密任务与推送设置位于 `/var/lib/pulse5/.pulse/`。服务器加密凭据位于 `/etc/pulse5/recovery.key`。systemd 通过 LoadCredential 注入，OpenRC 在服务启动时将运行副本分别放入 `/run/pulse5-credentials/` 和 `/run/pulse5-web-credentials/`，仅供对应用户读取。丢失凭据将无法解密。不要把数据库、密钥或该目录提交到仓库，不要用过期的任务文件覆盖当前状态或同时启动两个副本。
 - 默认 `PULSE_RECOVER_SIGNER=1`。用户签名并确认启动后，VPS 以 AES-256-GCM 加密保存仅限交易的会话签名密钥。服务端不保存 OKX 钱包私钥或 Relayer API Key。持有服务器管理权限者可能使用会话进行交易，可能损失全部投入。务必保护服务器。
 - 若需要每次重启重新授权，先确认任务已停止，将 `/etc/pulse5/service.env` 改为 `PULSE_RECOVER_SIGNER=0`，重启服务并重新启动任务。该模式保留任务和累计使用额，服务重启后等待原账户重新授权。
 
@@ -114,8 +132,13 @@ pnpm test:vps
 
 `pnpm build` 生成工作台、桌面轻量包和 Linux 程序。`pnpm package:vps` 只构建 Linux 版并更新 release 下的压缩包和校验文件。最后一项需要 OpenSSL 和 Unix 套接字支持，使用临时证书、临时数据目录和模拟通知，在 Linux 上启动发行包，验证 HTTPS 登录、访问控制、进程互斥、崩溃恢复和急停。测试不使用真实钱包或令牌。
 
+在支持 Docker 的 Linux 测试机上，从仓库根目录执行 `bash scripts/alpine-smoke.sh`，可在临时的 Alpine 3.24 容器中验证安装、开机服务配置、进程故障恢复、凭据隔离、HTTPS 和 Unix 套接字。测试不映射宿主机端口，使用临时自签证书，不申请真实证书。
+
 ## 参考
 
+- [Alpine 3.24 Node.js 软件包](https://pkgs.alpinelinux.org/packages?name=nodejs&branch=v3.24)
+- [Alpine 3.24 Certbot 软件包](https://pkgs.alpinelinux.org/packages?name=certbot&branch=v3.24)
+- [OpenRC 进程监督和健康检查](https://github.com/OpenRC/openrc/blob/master/supervise-daemon-guide.md)
 - [Node.js 24.24.0 发布页和校验值](https://nodejs.org/en/blog/release/v24.24.0)
 - [systemd 服务凭据](https://systemd.io/CREDENTIALS/)
 - [PushPlus 消息接口](https://www.pushplus.plus/doc/guide/api.html)
