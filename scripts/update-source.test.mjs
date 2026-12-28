@@ -135,3 +135,35 @@ test("stops on wrong digest, declared size, rate limit, partial response or tran
     message: "无法连接 GitHub，请稍后重试。",
   });
 });
+
+test("reads only main from the public Git ref listing when REST quota is exhausted", async (t) => {
+  const packet = (s) =>
+    (4 + Buffer.byteLength(s)).toString(16).padStart(4, "0") + s;
+  const prefix =
+    packet("# service=git-upload-pack\n") +
+    "0000" +
+    packet("a".repeat(40) + " HEAD\0agent=git\n");
+  const main = packet(commit + " refs/heads/main\n");
+  let listing = prefix + main + "0000";
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.endsWith("/commits/main"))
+      return new Response("limit", { status: 403 });
+    if (
+      url ===
+      "https://github.com/mutsuki14/pulse5-vps.git/info/refs?service=git-upload-pack"
+    )
+      return new Response(listing);
+    if (url.endsWith("/" + commit + "/release/version.json"))
+      return Response.json(manifest);
+    throw Error("unexpected");
+  });
+  assert.deepEqual(await checkLatest(), { ...target, notes: manifest.notes });
+  for (listing of [
+    prefix + "0000",
+    prefix + main + main,
+    main.slice(0, -2),
+    "<html>",
+    packet(commit + " refs/heads/main-other\n"),
+  ])
+    await assert.rejects(checkLatest(), { code: "METADATA" });
+});

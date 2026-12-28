@@ -18,7 +18,7 @@ const mods = {
   "./ui":
     "export const Side='side',Panel='panel',aiLabel={},clock=String,dateTime=String,range=String,num=String,timer=String",
   "lucide-react":
-    "export const ArrowUpRight='',ArrowDownRight='',CircleStop='',RefreshCw='',SlidersHorizontal='',LockKeyhole='',Wallet='',BookOpen='',Fingerprint='',Radio=''",
+    "export const ArrowUpRight='',ArrowDownRight='',CircleStop='',RefreshCw='',Package='',CloudDownload='',ExternalLink='',SlidersHorizontal='',LockKeyhole='',Wallet='',BookOpen='',Fingerprint='',Radio=''",
   "./BackgroundPanel": "export const BackgroundPanel='background'",
   wallet:
     "export const connectOKX=async(...args)=>globalThis.s.connect(...args); export const UnknownExecution=globalThis.UnknownExecution;",

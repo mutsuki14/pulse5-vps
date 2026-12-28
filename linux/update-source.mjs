@@ -76,10 +76,50 @@ async function read(url, max, signal, accept = "application/octet-stream") {
   return data.subarray(0, length);
 }
 
+// Public Git smart-HTTP ref discovery is also available to a VPS whose
+// shared IP has exhausted the unauthenticated GitHub REST quota.
+async function gitMain(signal) {
+  const data = await read(
+    "https://github.com/" + repo + ".git/info/refs?service=git-upload-pack",
+    1024 * 1024,
+    signal,
+    "application/x-git-upload-pack-advertisement",
+  );
+  let offset = 0,
+    result = "";
+  while (offset < data.length) {
+    const header = data.toString("latin1", offset, offset + 4);
+    if (!/^[0-9a-f]{4}$/.test(header)) throw metadata();
+    const length = parseInt(header, 16);
+    if (length === 0) {
+      offset += 4;
+      continue;
+    }
+    if (length < 5 || offset + length > data.length) throw metadata();
+    const line = data.toString("latin1", offset + 4, offset + length);
+    const main = /^([0-9a-f]{40}) refs\/heads\/main(?:\0[^\n]*)?\n?$/.exec(
+      line,
+    );
+    if (main) {
+      if (result) throw metadata();
+      result = main[1];
+    }
+    offset += length;
+  }
+  if (!commitOK(result)) throw metadata();
+  return result;
+}
+
 export async function checkLatest() {
   const signal = AbortSignal.timeout(15_000);
-  const id = await read(head, 128, signal, "application/vnd.github.sha");
-  const commit = id.toString("utf8").trim();
+  let commit;
+  try {
+    const id = await read(head, 128, signal, "application/vnd.github.sha");
+    commit = id.toString("utf8").trim();
+  } catch (e) {
+    if (e.code !== "LIMIT" && e.code !== "NETWORK") throw e;
+    commit = await gitMain(signal);
+  }
   if (!commitOK(commit)) throw metadata();
   const bytes = await read(release(commit) + "version.json", 8192, signal);
   let manifest;

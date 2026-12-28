@@ -37,9 +37,9 @@ apk add --no-cache git ca-certificates && git clone --depth 1 https://github.com
 git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps && sudo sh install.sh --public
 ```
 
-### 已安装项目或使用 ZIP
+### 从 1.3 或更早版本升级，或使用 ZIP
 
-在原项目目录执行 `git pull --ff-only && sh install.sh`。使用普通用户时在 `sh` 前加 `sudo`。升级保留现有账户、端口、证书和交易数据，首次开通或重设公网访问才需加 `--public`。
+旧版需要在终端安装一次 1.4.0 或更高版本，才能使用[网页更新](#web-update)。在原项目目录执行 `git pull --ff-only && sh install.sh`。使用普通用户时在 `sh` 前加 `sudo`。升级保留现有账户、端口、证书和交易数据，首次开通或重设公网访问才需加 `--public`。
 
 也可以[下载源码 ZIP](https://github.com/mutsuki14/pulse5-vps/archive/refs/heads/main.zip)，上传至 VPS 并解压，进入含有 `install.sh` 的目录。首次安装执行 `sh install.sh --public`，常规更新执行 `sh install.sh`。下文中的 `sudo` 在 root 终端都可以省略。
 
@@ -108,8 +108,25 @@ git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps
 
 ## 4. 数据与更新
 
+<a id="web-update"></a>
+### 从管理页一键更新
+
+1. 登录 `/live`，在「Linux VPS」面板点击「检查更新」。页面显示当前版本、可用版本、更新说明和对应的 GitHub 提交。只有主动点击才检查远程仓库，平时刷新状态只读取本机结果。
+2. 发现新版后，选择「一键更新」，核对版本和自动任务的恢复方式，点击「确认更新」。同一时间只处理一个任务。若超过 30 分钟或远端提交已变化，需重新检查并确认。
+3. 服务器独立下载并验证发行包，下载期间现有服务继续运行。备份和切换阶段需要短暂停服，可能错过交易机会。此时关闭页面不会取消更新。服务恢复后重新登录查看版本和结果。若未收到回执，请先刷新核对状态，避免重复操作。
+
+**数据保留。** 更新只切换 `/opt/pulse5/current` 指向的程序目录，沿用管理账号、端口、证书、PushPlus 设置、恢复方式、密钥、自动任务账本及 SQLite 交易记录。未保存的网页输入不会保留。任务按第 3 节的原有授权规则恢复。未加密保存签名会话的任务需要重新授权。
+
+**失败处理。** 下载、版本或校验失败时保持原服务。切换前，服务停止写入，更新器把 `/etc/pulse5` 和 `/var/lib/pulse5/.pulse` 备份到仅限 root 的 `/var/lib/pulse5-update/snapshot-*/`，包含 `config.tar`、`data.tar` 及 `checksums`。请为备份预留磁盘空间，切勿公开备份。成功后保留最近一次完整备份。新版主服务或原先启用的 HTTPS 入口未通过启动检查时，更新器尝试切回原程序并重启。不会自动以历史快照覆盖最新订单。看到回退失败提示时，请立即核对 `pulse5 status`、`pulse5 logs` 和平台实际订单。
+
+**版本来源。** 更新器固定读取 [mutsuki14/pulse5-vps](https://github.com/mutsuki14/pulse5-vps) 的 `main`，按 `release/version.json` 中的正式版本号判断是否有新版。普通文档提交不会触发新版本。GitHub API 限流时可通过同一仓库的公开 Git 接口解析提交。检查和下载需要 VPS 能够访问 `api.github.com`、`github.com` 和 `raw.githubusercontent.com`，不需要 GitHub 令牌。更新包与清单锁定同一提交，并验证 SHA-256 和包内版本号。校验依赖对仓库维护者和 GitHub 的信任。
+
+**适用范围。** 网页更新包含预构建的管理页面、交易程序和 HTTPS 网关。它不替换系统级更新器、系统服务或 Node.js，也不执行仓库里的安装脚本。如果新版改变 SQL 迁移文件、系统依赖或服务配置，请按发布说明在终端更新。更新服务 `pulse5-update` 只监听本机 Unix 套接字，无需新增公网端口。使用 `rc-service pulse5-update status`（Alpine）或 `sudo systemctl status pulse5-update`（Debian / Ubuntu）检查运行状态。
+
+### 数据位置与终端维护
+
 - 公网服务 `pulse5-web` 独立运行，通过 `/run/pulse5/console.sock` 访问本机后台。公网登录记录、证书和私钥位于 `/etc/pulse5/web/`，托管证书状态位于 `/etc/pulse5/acme/`。不要公开或提交这些目录。首次公网配置失败后，修正端口或证书并执行 `sudo pulse5 public` 即可重试，无需重装后台。
-- 已配置公网后，常规升级只运行 `sudo sh install.sh`，保留现有账号、端口和证书。只有需要重设公网配置时才加 `--public`。
+- 已配置公网后，在终端用新版源码升级时运行 `sudo sh install.sh`，保留现有账号、端口和证书。只有需要重设公网配置时才加 `--public`。
 
 - 发行目录为 `/opt/pulse5/releases/`，当前程序为 `/opt/pulse5/current`。从项目目录执行 `git pull --ff-only && sudo sh install.sh` 更新。如果从 ZIP 安装，解压新版后重新运行安装脚本。安装时保留状态和配置，健康检查失败时尝试切回上一版程序。
 - SQLite、管理密钥、加密任务与推送设置位于 `/var/lib/pulse5/.pulse/`。服务器加密凭据位于 `/etc/pulse5/recovery.key`。systemd 通过 LoadCredential 注入，OpenRC 在服务启动时将运行副本分别放入 `/run/pulse5-credentials/` 和 `/run/pulse5-web-credentials/`，仅供对应用户读取。丢失凭据将无法解密。不要把数据库、密钥或该目录提交到仓库，不要用过期的任务文件覆盖当前状态或同时启动两个副本。
@@ -117,6 +134,8 @@ git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps
 - 若需要每次重启重新授权，先确认任务已停止，将 `/etc/pulse5/service.env` 改为 `PULSE_RECOVER_SIGNER=0`，重启服务并重新启动任务。该模式保留任务和累计使用额，服务重启后等待原账户重新授权。
 
 ## 5. 从源码构建
+
+发布新版前递增 `release/VERSION` 中的三段式版本号，更新 `release/notes.txt`（少于 500 个字符），再执行下列构建与测试命令。将 `release/version.json`、`release/SHA256SUMS` 和 `release/pulse5-linux.tar.gz` 随源码在同一提交发布。
 
 使用 Node 24.24.0、pnpm 10.18.0 和 GNU tar。安装脚本使用仓库中的预构建文件，修改源码后需要重新打包。
 
@@ -132,7 +151,7 @@ pnpm test:vps
 
 `pnpm build` 生成工作台、桌面轻量包和 Linux 程序。`pnpm package:vps` 只构建 Linux 版并更新 release 下的压缩包和校验文件。最后一项需要 OpenSSL 和 Unix 套接字支持，使用临时证书、临时数据目录和模拟通知，在 Linux 上启动发行包，验证 HTTPS 登录、访问控制、进程互斥、崩溃恢复和急停。测试不使用真实钱包或令牌。
 
-在支持 Docker 的 Linux 测试机上，从仓库根目录执行 `bash scripts/alpine-smoke.sh`，可在临时的 Alpine 3.24 容器中验证安装、开机服务配置、进程故障恢复、凭据隔离、HTTPS 和 Unix 套接字。测试不映射宿主机端口，使用临时自签证书，不申请真实证书。
+在支持 Docker 的 Linux 测试机上，从仓库根目录执行 `bash scripts/alpine-smoke.sh`，可在临时的 Alpine 3.24 容器中验证安装、开机服务配置、进程故障恢复、凭据隔离、HTTPS、Unix 套接字、网页升级及故障回退，检查模拟订单和账号配置在切换前后一致。测试不映射宿主机端口，使用临时自签证书，不申请真实证书。
 
 ## 参考
 
