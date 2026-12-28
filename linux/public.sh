@@ -6,7 +6,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C.UTF-8
 umask 077
 die(){ printf '%s\n' "$*" >&2; exit 1; }
-[[ $EUID -eq 0 ]] || die '请使用 sudo pulse5 public'
+[[ $EUID -eq 0 ]] || die '请以 root 身份运行 pulse5 public'
 cd /
 source /usr/local/lib/pulse5/services.sh
 cfg=/etc/pulse5
@@ -46,7 +46,7 @@ validate_endpoint() {
   "$node" "$run/app/web.mjs" --validate "$host" "$port"
 }
 read_endpoint(){
-  [[ -s "$web/endpoint.env" ]] || die '尚未配置公网，请先执行 sudo pulse5 public。'
+  [[ -s "$web/endpoint.env" ]] || die '尚未配置公网，请先执行 pulse5 public。'
   host=$(sed -n 's/^WEB_HOST=//p' "$web/endpoint.env")
   port=$(sed -n 's/^WEB_PORT=//p' "$web/endpoint.env")
   validate_endpoint
@@ -126,7 +126,7 @@ case "$command" in
     port=${port:-38443}
     validate_endpoint
     printf 'WEB_HOST=%s\nWEB_PORT=%s\n' "$host" "$port" > "$stage/endpoint.env"
-    [[ -S /run/pulse5/console.sock ]] || die '无法连接后台，请检查 sudo pulse5 status 并升级主服务。'
+    [[ -S /run/pulse5/console.sock ]] || die '无法连接后台，请检查 pulse5 status 并升级主服务。'
     read_login
     prompt '证书方式 [1 自动申请并续期，2 已有证书，默认 1]: ' mode
     case "${mode:-1}" in

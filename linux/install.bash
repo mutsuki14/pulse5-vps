@@ -4,10 +4,10 @@ set -Eeuo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 die(){ printf '%s\n' "$*" >&2; exit 1; }
-[[ $EUID -eq 0 ]] || die '请运行 sudo bash install.sh'
+[[ $EUID -eq 0 ]] || die '请以 root 身份运行 sh install.sh'
 setup_public=no
 if [[ ${1:-} == --public ]]; then setup_public=yes; shift; fi
-if [[ $setup_public == no && $# -ne 0 ]] || (( $# > 2 )); then die '用法 sudo bash install.sh [--public [公网IPv4或域名 [端口]]]'; fi
+if [[ $setup_public == no && $# -ne 0 ]] || (( $# > 2 )); then die '用法 sh install.sh [--public [公网IPv4或域名 [端口]]]'; fi
 source linux/services.sh
 if [[ $openrc == yes ]]; then
   source linux/alpine.sh
@@ -107,7 +107,7 @@ if restart_backend; then
   if service_enabled pulse5-web; then
     service_restart pulse5-web
     if [[ $openrc == yes && -f "$cfg/web/managed" ]]; then renew_schedule on; fi
-    echo '已保留 HTTPS 设置，执行 sudo pulse5 public-status 查看地址和状态。'
+    echo '已保留 HTTPS 设置，执行 pulse5 public-status 查看地址和状态。'
   elif [[ "$setup_public" == no && -t 0 && -t 1 && ! -e "$cfg/web/endpoint.env" ]]; then
     read -rp '现在配置公网 HTTPS 管理入口？[Y/n] ' answer
     if [[ "${answer,,}" != n && "${answer,,}" != no ]]; then setup_public=yes; fi
@@ -115,8 +115,8 @@ if restart_backend; then
   if [[ "$setup_public" == yes ]]; then
     /usr/local/bin/pulse5 public "$@"
   elif ! service_enabled pulse5-web; then
-    echo '公网入口未开启。执行 sudo pulse5 public 设置 HTTPS 地址和账号。'
-    echo '本机备用地址 http://127.0.0.1:8787/live ，使用 sudo pulse5 admin-key 查阅本机管理密钥。'
+    echo '公网入口未开启。执行 pulse5 public 设置 HTTPS 地址和账号。'
+    echo '本机备用地址 http://127.0.0.1:8787/live ，使用 pulse5 admin-key 查阅本机管理密钥。'
   fi
   exit 0
 fi
@@ -129,4 +129,4 @@ if [[ "$prev" == "$app"/releases/* && -f "$prev/app/vps.mjs" ]]; then
     echo '上一版也未通过健康检查，请检查日志。' >&2
   fi
 fi
-die '健康检查未通过，请运行 sudo pulse5 logs。'
+die '健康检查未通过，请运行 pulse5 logs。'

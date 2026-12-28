@@ -118,6 +118,25 @@ rc-service pulse5-renew status
 [[ -s /run/pulse5-credentials/recovery.key && -s /run/pulse5-web-credentials/privkey.pem ]]
 su-exec pulse5 sh -c 'test ! -r /run/pulse5-web-credentials/privkey.pem'
 su-exec pulse5-web:pulse5 sh -c 'test ! -r /run/pulse5-credentials/recovery.key && test ! -r /var/lib/pulse5/.pulse/local.sqlite'
+# Exercise the full replacement and restart logic using a staged local ACME
+# result. Only the issuer is simulated. No traffic to a certificate authority.
+backend=$(rc-service pulse5 worker_pid)
+live=/etc/pulse5/acme/live/pulse5-127.0.0.1
+mkdir -p "$live"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
+  -addext subjectAltName=IP:127.0.0.1 -keyout "$live/privkey.pem" -out "$live/fullchain.pem" 2>/dev/null
+cat >/tmp/issuer <<'ISSUER'
+#!/bin/sh
+test "$1" = renew && test "$2" = --non-interactive && test "$3" = --quiet
+ISSUER
+chmod 0700 /tmp/issuer
+sed 's|acme=/usr/bin/certbot|acme=/tmp/issuer|' /usr/local/lib/pulse5/public.sh >/tmp/renew-check
+grep -q 'acme=/tmp/issuer' /tmp/renew-check
+bash /tmp/renew-check renew
+cmp "$live/fullchain.pem" "$web/fullchain.pem"
+wait_for login_page
+check_login "$password"
+[[ $backend == "$(rc-service pulse5 worker_pid)" ]]
 pulse5 public-off
 [[ ! -L /etc/runlevels/default/pulse5-renew && ! -L /etc/runlevels/default/pulse5-web ]]
 healthy
