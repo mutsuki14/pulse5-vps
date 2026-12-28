@@ -61,7 +61,7 @@ export async function ledger<T = Ledger>(body: unknown): Promise<T> {
     throw Error(data?.error || "未能确认订单记录，请在官网核对");
   return data;
 }
-// The country check must run on the user's network. No fallback to a proxy or a server IP.
+// Each caller checks its own outbound connection. Never substitute the other endpoint's result.
 export class RegionError extends Error {
   override name = "RegionError";
 }

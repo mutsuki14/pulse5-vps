@@ -39,6 +39,7 @@ export type LocalState = {
   pending: boolean;
   session?: string;
   walletLabel?: string;
+  executionCountry?: string; // VPS region pinned when preparing the run
   plan?: LocalPlan;
   started?: number;
   first?: number;

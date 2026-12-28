@@ -1625,7 +1625,7 @@ export default function Trading({
                     {geoCheck.isError
                       ? note(geoCheck.error)
                       : geoCheck.data
-                        ? "开仓地区检查 · " +
+                        ? (vps ? "浏览器地区 · " : "开仓地区检查 · ") +
                           geoCheck.data +
                           "（不代表法律许可）"
                         : "正在核验地区…"}
@@ -1641,8 +1641,8 @@ export default function Trading({
                 </div>
                 {vps && (
                   <p className="pm-meta">
-                    此处显示浏览器的检查结果。VPS
-                    会单独核验出口地区，双方地区一致且交易权限通过后才能启动自动执行。
+                    授权和手动下单使用浏览器网络。自动下单使用 VPS 出口
+                    IP。两端独立核验交易资格，地区可以不同。
                   </p>
                 )}
                 {(geoCheck.data === "JP" || geoCheck.isError) && (

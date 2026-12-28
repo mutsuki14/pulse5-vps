@@ -90,6 +90,11 @@ export function BackgroundPanel({
             : state?.message}
         </span>
       </p>
+      {vps && state?.executionCountry && (
+        <p className="pm-meta">
+          自动交易使用 VPS 出口 IP · 任务绑定地区 {state.executionCountry}
+        </p>
+      )}
       {error && (
         <p className="pm-field-error" role="alert">
           {error}

@@ -1,5 +1,5 @@
-// Real packaged server and SQLite. Refuse all upstream requests except a
-// simulated PushPlus acknowledgement. Never create an order or grant.
+// Real packaged server and SQLite. Only simulated geography and PushPlus
+// responses are allowed. Never create an order or grant.
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { spawn, execFileSync } from "node:child_process";
@@ -118,7 +118,9 @@ try {
   writeFileSync(keyFile, randomBytes(32), { mode: 0o400 });
   writeFileSync(
     mock,
-    `globalThis.fetch=async(url,init)=>{
+    `let checks = 0;
+  globalThis.fetch=async(url,init)=>{
+  if(url==="https://polymarket.com/api/geoblock") return Response.json({country:"NZ",blocked:++checks===1});
   if(url==="https://www.pushplus.plus/send" && JSON.parse(init.body).token==="S".repeat(32))return Response.json({code:200});
   throw Error("Unexpected network"); };`,
   );
@@ -155,6 +157,25 @@ try {
   assert.match((await get()).push.lastResult, /已受理/);
   await boot("1", true);
   assert.equal((await get("background")).phase, "idle");
+  // The controller bundled in the release must use the server's own check,
+  // ignoring a country sent by the client as evidence of VPS eligibility.
+  const prepare = {
+    op: "prepare",
+    owner: "0x" + "12".repeat(20),
+    wallet: "0x24c199f82d05977f511dd217b22e76184daa12d2",
+    country: "CH",
+  };
+  const denied = await post(prepare, "background");
+  assert.equal(denied.status, 409);
+  assert.match((await denied.json()).error, /NZ.*blocked/);
+  const approved = await post(prepare, "background");
+  assert.equal(approved.status, 200);
+  await approved.body?.cancel();
+  const prepared = await get("background");
+  assert.equal(prepared.phase, "prepared");
+  assert.equal(prepared.executionCountry, "NZ");
+  assert.equal((await post({ op: "stop" }, "background")).status, 200);
+  assert.equal((await get("background")).executionCountry, undefined);
   await shutdown("SIGKILL");
   const vault = openVault(state, keyFile)("execution");
   const now = Math.floor(Date.now() / 1000);
@@ -208,7 +229,7 @@ try {
     !log.includes(readFileSync(join(state, "local-key.txt"), "utf8").trim()),
   );
   console.log(
-    "VPS package passed: authentication, locked assets, one process, mock PushPlus, encrypted data, crash, renewal, stop and reboot",
+    "VPS package passed: authentication, locked assets, one process, independent browser and VPS checks, blocked VPS, mock PushPlus, encrypted data, crash, renewal, stop and reboot",
   );
 } finally {
   for (const p of children) p.kill("SIGKILL");

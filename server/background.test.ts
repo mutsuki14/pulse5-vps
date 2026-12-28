@@ -904,7 +904,7 @@ it("only forwards trusted region diagnostics and never displays invalid country 
   expect(f.io.makeSigner).not.toHaveBeenCalled();
 });
 
-it("rejects region mismatch when preparing, starting or submitting", async () => {
+it("desktop rejects region mismatch when preparing, starting or submitting", async () => {
   const f = fixture();
   f.io.country.mockResolvedValueOnce("JP");
   const denied = await f.handle(preparation);
@@ -912,6 +912,7 @@ it("rejects region mismatch when preparing, starting or submitting", async () =>
   expect((await denied.json()).error).toMatch(/浏览器 CA.+执行后台 JP/);
   expect(f.io.makeSigner).not.toHaveBeenCalled();
   const command = await f.prepare();
+  expect(await f.status()).not.toHaveProperty("executionCountry");
   f.io.country.mockResolvedValueOnce("JP");
   expect((await f.handle(command)).status).toBe(409);
   expect(f.signer.connect).not.toHaveBeenCalled();
@@ -1303,6 +1304,148 @@ async function restartable(runtime = runtimeFixture()) {
   f.engine.shutdown();
   return runtime;
 }
+// Browser authorization in CH, with a separately verified VPS egress in NZ.
+// The persisted execution identity must follow the server across restarts.
+it("uses the VPS country across a cross-country start, recovery and automated submission", async () => {
+  const store = runtimeFixture();
+  const initial = fixture("CH", store);
+  initial.io.country.mockResolvedValue("NZ");
+  await initial.start();
+  expect((await initial.status()).executionCountry).toBe("NZ");
+  expect(store.load()?.country).toBe("NZ");
+  initial.engine.shutdown();
+
+  const restored = fixture("CH", store);
+  await advance(1);
+  expect(await restored.status()).toMatchObject({
+    phase: "running",
+    waiting: "permission",
+    executionCountry: "NZ",
+  });
+  expect(restored.io.makeSigner).not.toHaveBeenCalled();
+  restored.io.country.mockResolvedValue("NZ");
+  await advance(2);
+  await flushRecovery();
+  expect((await restored.status()).waiting).toBeUndefined();
+  await advance(15);
+  expect(restored.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ t: first, status: "matched" }]);
+  expect(store.load()).toMatchObject({
+    country: "NZ",
+    spent: 526,
+    lastOrder: first,
+  });
+  restored.engine.stop();
+  expect(await restored.status()).not.toHaveProperty("executionCountry");
+});
+
+it("renews from another browser country only for the original wallet and VPS egress", async () => {
+  const store = runtimeFixture(false);
+  const initial = fixture("CH", store);
+  initial.io.country.mockResolvedValue("NZ");
+  const command = await initial.start();
+  initial.engine.shutdown();
+  const restored = fixture("CA", store);
+  const renew = { ...preparation, renew: true } as const;
+  expect(await restored.status()).toMatchObject({
+    waiting: "authorization",
+    executionCountry: "NZ",
+  });
+  // A matching browser country cannot stand in for the original VPS country.
+  expect((await restored.handle(renew)).status).toBe(409);
+  restored.io.country.mockResolvedValue("NZ");
+  expect((await restored.handle({ ...renew, owner: address })).status).toBe(
+    409,
+  );
+  expect(restored.io.makeSigner).not.toHaveBeenCalled();
+  const ticket = await restored.handle(renew);
+  expect(ticket.status).toBe(200);
+  expect(
+    (await restored.handle({ ...command, ...(await ticket.json()) })).status,
+  ).toBe(200);
+  expect(store.load()?.country).toBe("NZ");
+  expect(store.load()?.sessionKey).toBeUndefined();
+  await advance(15);
+  expect(restored.sent).toHaveBeenCalledOnce();
+  restored.engine.stop();
+});
+
+it("never lets an eligible browser authorize a denied, invalid, or changed VPS network", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CH", store);
+  const input = { ...preparation, country: "CH" };
+  f.io.country.mockRejectedValueOnce(new RegionError("地区权限受限"));
+  expect((await f.handle(input)).status).toBe(409);
+  f.io.country.mockResolvedValueOnce("ZZ");
+  expect((await f.handle(input)).status).toBe(409);
+  expect(f.io.makeSigner).not.toHaveBeenCalled();
+  f.io.country.mockResolvedValueOnce("NZ");
+  const command = await f.prepare();
+  expect(await f.status()).toMatchObject({
+    phase: "prepared",
+    executionCountry: "NZ",
+  });
+  // The VPS changed to the browser's country between prepare and start.
+  expect((await f.handle(command)).status).toBe(409);
+  expect(f.signer.connect).not.toHaveBeenCalled();
+  expect(store.load()).toBeNull();
+  f.engine.stop();
+});
+
+it.each(["changed VPS country", "platform denial", "close only"])(
+  "keeps a cross-country VPS task armed without trading on %s",
+  async (why) => {
+    const store = runtimeFixture();
+    const f = fixture("CH", store);
+    f.io.country.mockResolvedValue("NZ");
+    await f.start();
+    if (why === "changed VPS country") f.io.country.mockResolvedValue("CH");
+    else if (why === "platform denial")
+      f.io.country.mockRejectedValue(new RegionError("地区权限受限"));
+    else f.client.closeOnly = true;
+    await advance(45);
+    expect(f.sent).not.toHaveBeenCalled();
+    expect(await orders()).toHaveLength(0);
+    expect(await f.status()).toMatchObject({
+      phase: "running",
+      waiting: "permission",
+      executionCountry: "NZ",
+    });
+    expect(store.load()).toMatchObject({ country: "NZ", spent: 0 });
+    f.io.country.mockResolvedValue("NZ");
+    f.client.closeOnly = false;
+    await advance(275);
+    expect(await orders()).toMatchObject([
+      { t: first + 300, status: "matched" },
+    ]);
+    f.engine.stop();
+  },
+);
+
+it("rechecks the pinned VPS country after reservation and never resends that slot", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CH", store);
+  f.io.country.mockResolvedValue("NZ");
+  await f.start();
+  f.io.country.mockResolvedValueOnce("NZ").mockResolvedValueOnce("CH");
+  await advance(75);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await f.status()).toMatchObject({
+    phase: "running",
+    waiting: "permission",
+    executionCountry: "NZ",
+    spent: 526,
+  });
+  expect(await orders()).toMatchObject([{ t: first, status: "aborted" }]);
+  await advance(250);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([
+    { t: first, status: "aborted" },
+    { t: first + 300, step: 1, status: "matched" },
+  ]);
+  f.engine.stop();
+});
+
 it("records only a confirmed grant, never exposes the session key, and clears it on an explicit stop", async () => {
   const store = runtimeFixture();
   const f = fixture("CA", store);

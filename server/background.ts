@@ -276,7 +276,12 @@ export function createBackground(
     }
   }
   function status(): LocalState {
-    return structuredClone({ ...state, pending: busy });
+    const executionCountry = runtime && (session?.country ?? renewal?.country);
+    return structuredClone({
+      ...state,
+      pending: busy,
+      ...(executionCountry ? { executionCountry } : {}),
+    });
   }
   function dispose() {
     ++generation;
@@ -394,24 +399,32 @@ export function createBackground(
     check(s);
     return ledger(request);
   }
-  async function verifyCountry(expected: string) {
+  async function readExecutionCountry() {
     const actual = await io.country();
-    requirePermission(
-      validCountry(expected) && validCountry(actual),
-      "后台地区无效",
-    );
+    requirePermission(validCountry(actual), "后台地区无效");
+    return actual;
+  }
+  async function verifyCountry(expected: string) {
+    const actual = await readExecutionCountry();
+    requirePermission(validCountry(expected), "后台地区无效");
     requirePermission(
       actual === expected,
-      "地区核验不一致，浏览器 " +
-        expected +
-        "，执行后台 " +
-        actual +
-        "。请核对实际网络。",
+      runtime
+        ? "VPS 出口地区已变化，原任务 " +
+            expected +
+            "，当前 " +
+            actual +
+            "。等待原出口地区恢复。"
+        : "地区核验不一致，浏览器 " +
+            expected +
+            "，执行后台 " +
+            actual +
+            "。请核对实际网络。",
     );
     return actual;
   }
   const prepare = async (input: Extract<LocalCommand, { op: "prepare" }>) => {
-    const { wallet, owner, country } = input;
+    const { wallet, owner, country: browserCountry } = input;
     ensure(
       !session &&
         !busy &&
@@ -428,16 +441,20 @@ export function createBackground(
       validAddress(wallet) &&
         validAddress(owner) &&
         wallet.toLowerCase() !== owner.toLowerCase() &&
-        validCountry(country),
+        validCountry(browserCountry),
       "请核对钱包和地区",
     );
     if (renewal) {
       ensure(
         owner.toLowerCase() === renewal.owner.toLowerCase() &&
-          wallet.toLowerCase() === renewal.wallet.toLowerCase() &&
-          country === renewal.country,
-        "只能使用原账户和原地区重新授权",
+          wallet.toLowerCase() === renewal.wallet.toLowerCase(),
+        "只能使用原账户重新授权",
       );
+      if (!runtime)
+        ensure(
+          browserCountry === renewal.country,
+          "只能使用原账户和原地区重新授权",
+        );
       ensure(
         seconds() >= renewal.previousClock - 2,
         "设备时间异常，请检查自动校时",
@@ -448,7 +465,14 @@ export function createBackground(
     setExpiry(60000, "会话准备超时");
     let signer: Signer | undefined;
     try {
-      await verifyCountry(country);
+      // VPS and browser are independent clients. Pin the region observed by
+      // this process for a new run, and check that same region on renewal,
+      // restart and every order. Desktop still shares the browser's location.
+      const country = !runtime
+        ? await verifyCountry(browserCountry)
+        : renewal
+          ? await verifyCountry(renewal.country)
+          : await readExecutionCountry();
       const account = await walletTag(wallet);
       ensure(generation === id, "准备已取消");
       const sessionKey = runtime?.allowSigner

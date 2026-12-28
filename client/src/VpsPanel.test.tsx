@@ -32,6 +32,7 @@ it.each([true, false])(
     cache.setQueryData(vpsQueryKey, { ...server, recoverSigner });
     cache.setQueryData(["local-background"], {
       phase: "running",
+      executionCountry: "NZ",
       message: "已启动",
       checked: server.since,
       pending: false,
@@ -59,6 +60,7 @@ it.each([true, false])(
     const html = render();
     for (const phrase of [
       "VPS 自动执行",
+      "自动交易使用 VPS 出口 IP · 任务绑定地区 NZ",
       "Linux VPS",
       "1 天 0 小时 11 分钟",
       "sudo pulse5 stop",
@@ -72,6 +74,7 @@ it.each([true, false])(
     expect(html).not.toMatch(/终端窗口|本机后台/);
     tag(false);
     expect(render()).not.toContain("PushPlus 通知");
+    expect(render()).not.toContain("任务绑定地区");
     cache.clear();
   },
 );
