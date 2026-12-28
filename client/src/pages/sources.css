@@ -1,0 +1,76 @@
+.referenceInfo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin: 0 0 15px;
+  border: 1px solid #254353;
+  background: #101f2a;
+  color: #aec4d3;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.referenceInfo strong {
+  margin-right: 10px;
+}
+.referenceInfo strong,
+.referenceInfo > svg {
+  color: #77d7e9;
+}
+.referenceInfo svg {
+  height: 16px;
+  width: 16px;
+  flex: none;
+}
+.referenceInfo button {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  color: #b1dfef;
+  margin-left: auto;
+}
+.referenceInfo button:hover {
+  color: var(--white);
+}
+.switchline.full.sources button {
+  padding: 9px 4px;
+  font-size: 13px;
+}
+.sources small {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+}
+@media (max-width: 520px) {
+  .referenceInfo {
+    align-items: start;
+    gap: 5px;
+    font-size: 12px;
+    padding: 9px 11px;
+  }
+  .referenceInfo strong {
+    display: block;
+    margin-bottom: 2px;
+  }
+  .referenceInfo > svg {
+    display: none;
+  }
+  .referenceInfo span {
+    word-break: normal;
+  }
+  .switchline.full.sources button {
+    font-size: 12px;
+  }
+}
+@media (max-width: 415px) {
+  .switchline.full.sources {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .switchline.full.sources button {
+    grid-column: span 2;
+  }
+  .switchline.full.sources button:nth-child(-n + 2) {
+    grid-column: span 3;
+  }
+}

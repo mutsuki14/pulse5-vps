@@ -1,0 +1,42 @@
+[Unit]
+Description=Pulse5 private web console and automatic execution
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=pulse5
+Group=pulse5
+WorkingDirectory=/opt/pulse5/current/app
+ExecStart=/opt/pulse5/current/node /opt/pulse5/current/app/vps.mjs
+Environment=NODE_ENV=production
+Environment=PULSE_RECOVER_SIGNER=1
+EnvironmentFile=-/etc/pulse5/service.env
+LoadCredential=recovery.key:/etc/pulse5/recovery.key
+StateDirectory=pulse5
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=10
+WatchdogSec=90
+WatchdogSignal=SIGKILL
+NotifyAccess=all
+TimeoutStopSec=20
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

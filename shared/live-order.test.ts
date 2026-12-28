@@ -1,0 +1,248 @@
+import { describe, expect, it } from "vitest";
+import type { LiveMarket } from "./live-market";
+import type { Direction, Round } from "./pulse";
+import {
+  autoCost,
+  badStakes,
+  checkIntent,
+  planOrder,
+  signalError,
+  type OrderIntent,
+} from "./live-order";
+
+const t = 1_800_000_000;
+const now = t + 12;
+const stakes = [300, 533, 700, 513, 802, 600, 443, 1200];
+const daily = 3000;
+const limit = 5299;
+function market(at = now): LiveMarket {
+  const book = (assetId: string) => ({
+    assetId,
+    timestamp: at,
+    bids: [],
+    asks: [
+      { price: 0.51, size: 4 },
+      { price: 0.52, size: 50 },
+    ],
+  });
+  return {
+    t,
+    now: at,
+    closesAt: t + 300,
+    slug: "btc-updown-5m-" + t,
+    conditionId: "0x" + "1".repeat(64),
+    version: "v2",
+    tick: "0.01",
+    minSize: 5,
+    negRisk: false,
+    fee: { rate: 0.05, exponent: 1, takerOnly: true },
+    up: book("222"),
+    down: book("111"),
+  };
+}
+function automatic(step = 2, side: Direction = 1): OrderIntent {
+  const m = market();
+  const principal = stakes[step - 1];
+  const l = { daily, limit, cost: autoCost(principal, m) };
+  return {
+    ...l,
+    ...planOrder(m, now, side, l, principal),
+    t,
+    side,
+    automated: true,
+    requireAI: false,
+    mode: "normal",
+    venue: "gate",
+    account: "a".repeat(64),
+    step,
+    stakes: [...stakes],
+    revision: step === 1 ? "" : "ed332c69-910a-4f82-963a-99b2f8938d01",
+  };
+}
+describe("eight principal amounts", () => {
+  it("accepts independent, nonmonotone whole-cent amounts", () => {
+    expect(badStakes(stakes, daily)).toBe("");
+    expect(badStakes(Array(8).fill(100), 100)).toBe("");
+    expect(badStakes(Array(8).fill(1e9), 1e9)).toBe("");
+  });
+  it("refuses invalid vector lengths, holes, non-integers and excesses", () => {
+    for (const x of [
+      undefined,
+      null,
+      "100",
+      {},
+      Array(8),
+      stakes.slice(1),
+      [...stakes, 100],
+      ...[0, 99, -1, 1.1, NaN, Infinity, 3001, "100", true].map((n) => [
+        ...stakes.slice(1),
+        n,
+      ]),
+    ]) {
+      expect(badStakes(x, daily)).toBeTruthy();
+    }
+    for (const d of [0, NaN, 100.01, 1e9 + 1])
+      expect(badStakes(stakes, d)).toBeTruthy();
+  });
+  it("reserves the principal plus a rounded-up fee and one extra cent", () => {
+    expect(autoCost(300, market())).toBe(316);
+    expect(autoCost(533, market())).toBe(561);
+    const m = market();
+    m.fee!.rate = 0;
+    expect(autoCost(100, m)).toBe(101);
+    for (const n of [99, 100.25, NaN, Infinity, 1e9 + 1])
+      expect(() => autoCost(n, m)).toThrow();
+    for (const fee of [
+      null,
+      { ...m.fee!, exponent: 2 },
+      { ...m.fee!, rate: NaN },
+      { ...m.fee!, rate: -1 },
+    ]) {
+      expect(() => autoCost(200, { ...m, fee })).toThrow(/费率/);
+    }
+  });
+  it("keeps every exact principal even when fees or tick rounding would change a manual spend", () => {
+    for (let n = 1; n <= 8; n++) {
+      const i = automatic(n, n % 2 ? -1 : 1);
+      expect(i.amount).toBe(stakes[n - 1] / 100);
+      expect(i.price).toBe(0.52);
+      expect(i.assetId).toBe(n % 2 ? "111" : "222");
+      expect(i.shares).toBeLessThanOrEqual(i.amount / i.price + 1e-8);
+      expect(() => checkIntent(i, market(), now)).not.toThrow();
+    }
+  });
+  it("never shrinks principal to fit the daily cap, price cap or available depth", () => {
+    const i = automatic();
+    expect(() =>
+      planOrder(market(), now, 1, { ...i, daily: i.cost - 1 }, 533),
+    ).toThrow(/每日/);
+    expect(() =>
+      planOrder(market(), now, 1, { ...i, cost: i.cost + 1 }, 533),
+    ).toThrow(/本金/);
+    expect(() =>
+      planOrder(market(), now, 1, { ...i, limit: 5099 }, 533),
+    ).toThrow(/上限/);
+    expect(() =>
+      planOrder(market(), now, 1, { ...i, limit: 5199 }, 533),
+    ).toThrow(/深度/);
+    expect(() =>
+      planOrder(market(), now, 1, { ...i, cost: autoCost(100, market()) }, 100),
+    ).toThrow(/最小份数/);
+  });
+  it("validates every automation field and recomputes current fees, side, ID and price", () => {
+    const i = automatic();
+    for (const patch of [
+      { requireAI: true },
+      { requireAI: undefined },
+      { automated: false },
+      { automated: 1 },
+      { step: 1 },
+      { step: undefined },
+      { step: 0 },
+      { step: 1.2 },
+      { step: 9 },
+      { revision: undefined },
+      { revision: "nonsense" },
+      { revision: 2 },
+      { account: undefined },
+      { account: "A".repeat(64) },
+      { account: "1".repeat(63) },
+      { stakes: undefined },
+      { stakes: [300] },
+      { stakes: [99, ...stakes.slice(1)] },
+      { stakes: [300, 534, ...stakes.slice(2)] },
+      { amount: 5.34 },
+      { cost: i.cost + 1 },
+      { cost: i.cost - 1 },
+      { side: 0 },
+      { side: -1 },
+      { price: 0.53 },
+      { shares: i.shares + 0.01 },
+      { assetId: "111" },
+      { version: "v1" },
+    ])
+      expect(() =>
+        checkIntent({ ...i, ...patch } as OrderIntent, market(), now),
+      ).toThrow();
+    const m = market();
+    m.fee!.rate = 0.08;
+    expect(() => checkIntent(i, m, now)).toThrow(/手续费/);
+  });
+  it("rejects stale snapshots or either clock outside the live entry window", () => {
+    const i = automatic();
+    for (const [a, b] of [
+      [2, 2],
+      [54.999, 54.999],
+      [12, 17],
+    ])
+      expect(() => checkIntent(i, market(t + a), t + b)).not.toThrow();
+    for (const [a, b] of [
+      [1.99, 2],
+      [2, 1.99],
+      [54, 55],
+      [55, 54],
+      [12, 17.01],
+      [14.01, 12],
+      [300, 300],
+    ])
+      expect(() => checkIntent(i, market(t + a), t + b)).toThrow();
+    const stale = market();
+    stale.down.timestamp = now - 5.01;
+    expect(() => checkIntent(i, stale, now)).toThrow(/5 秒/);
+  });
+  it("retains manual fee-inclusive budget semantics and optional review", () => {
+    const l = { cost: 500, daily, limit };
+    const plan = planOrder(market(), now, 1, l);
+    expect(plan.amount).toBe(4.75);
+    for (const requireAI of [false, true]) {
+      const order: OrderIntent = {
+        t,
+        ...l,
+        ...plan,
+        side: 1,
+        venue: "gate",
+        mode: "strict",
+        automated: false,
+        requireAI,
+      };
+      expect(() => checkIntent(order, market(), now)).not.toThrow();
+    }
+  });
+});
+it("optional AI never overrides strategy, time or provenance", () => {
+  const base = {
+    t,
+    source: "live",
+    picks: { normal: { side: -1 } },
+    ai: null,
+  } as unknown as Round;
+  const error = (r: Round, required = false, when = now) =>
+    signalError(r, "normal", when, required);
+  expect(error(base)).toBe("");
+  expect(error(base, true)).toBeTruthy();
+  for (const status of [
+    "pending",
+    "support",
+    "conflict",
+    "highRisk",
+    "uncertain",
+    "timeout",
+    "error",
+  ] as const) {
+    const round = {
+      ...base,
+      ai: { status, confidence: null, latency: 1, at: now },
+    };
+    expect(error(round)).toBe("");
+    expect(Boolean(error(round, true))).toBe(status !== "support");
+  }
+  expect(error({ ...base, source: "backfill" })).toBeTruthy();
+  expect(error({ ...base, t: t - 300 })).toBeTruthy();
+  expect(error(base, false, t + 55)).toBeTruthy();
+  expect(
+    error({
+      ...base,
+      picks: { ...base.picks, normal: { side: 0, need: 0, prior: 0 } },
+    }),
+  ).toBeTruthy();
+});

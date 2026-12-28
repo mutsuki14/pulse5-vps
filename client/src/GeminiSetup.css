@@ -1,0 +1,57 @@
+.geminiSetup {
+  margin: 16px 0;
+  font-size: 13px;
+}
+.geminiSetupRow,
+.geminiSetupActions,
+.geminiSetupRow span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.geminiSetupRow {
+  justify-content: space-between;
+}
+.geminiSetupRow small {
+  color: var(--sub);
+  font-size: 12px;
+}
+.geminiSetup input {
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 10px 12px;
+  font-size: 16px;
+  border: 1px solid #394858;
+  border-radius: 8px;
+  color: var(--white);
+  background: var(--bg);
+}
+.geminiSetup input::placeholder {
+  font-size: 13px;
+  color: var(--muted);
+}
+.geminiSetupActions button {
+  min-height: 42px;
+  flex: 1 0 auto;
+  padding: 8px 9px;
+  border-radius: 8px;
+}
+.geminiSetupActions button:not(.primary) {
+  background: #1b2533;
+  border: 1px solid #303d4d;
+}
+.geminiSetupActions button:not(.primary):hover:not(:disabled) {
+  background: #253244;
+}
+.geminiSetupActions button.primary {
+  flex-grow: 3;
+  width: auto;
+}
+.geminiSetupActions button:disabled {
+  opacity: 0.6;
+}
+.geminiSetup [role="status"]:not(:empty) {
+  margin-top: 10px;
+}

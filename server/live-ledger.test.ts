@@ -1,0 +1,177 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { openDatabase } from "../scripts/sqlite.mjs";
+import { liveLedger } from "./live-ledger";
+
+const t = Date.UTC(2026, 11, 27, 16) / 1000; // Midnight on Dec 28 in UTC+8.
+const valid = {
+  op: "reserve",
+  t,
+  side: 1,
+  price: 0.43,
+  shares: 5,
+  cost: 215,
+  daily: 430,
+  venue: "gate",
+  mode: "strict",
+  conditionId: "0x" + "a".repeat(64),
+};
+let db: ReturnType<typeof openDatabase>;
+beforeEach(() => {
+  db = openDatabase();
+});
+afterEach(() => db.close());
+const send = (payload: unknown, at = t + 2, owner = "alice") =>
+  liveLedger(db, owner, payload, at);
+const list = async (at = t + 2, owner = "alice") =>
+  (await send({ op: "list" }, at, owner)).json();
+const reserveAt = (when: number, change: object = {}) =>
+  send({ ...valid, t: when, ...change }, when + 2);
+
+it("claims one owner/slot atomically across concurrent tabs, sources, modes and outcomes", async () => {
+  const replies = await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      send({
+        ...valid,
+        side: i % 2 ? 1 : -1,
+        venue: i % 3 ? "gate" : "bitstamp",
+        mode: i % 2 ? "normal" : "base",
+        conditionId: "0x" + String(i).repeat(64),
+      }),
+    ),
+  );
+  expect(replies.filter((r) => r.ok)).toHaveLength(1);
+  expect(replies.filter((r) => r.status === 409)).toHaveLength(9);
+  expect(
+    replies.every((r) => r.headers.get("cache-control")?.includes("no-store")),
+  ).toBe(true);
+  const { id } = await replies.find((r) => r.ok)!.json();
+  expect(await list()).toEqual({
+    today: 215,
+    rows: [
+      {
+        id,
+        t,
+        side: -1,
+        price: 0.43,
+        shares: 5,
+        cost: 215,
+        status: "reserved",
+        orderId: null,
+        venue: "bitstamp",
+        mode: "base",
+      },
+    ],
+  });
+  expect((await send(valid, t + 12, "bob")).ok).toBe(true);
+  expect((await list(t + 12, "bob")).rows[0].id).not.toBe(id);
+});
+
+it.each(["matched", "submitted", "unknown", "rejected", "aborted"])(
+  "finalizes %s once, with no refund or replacement order",
+  async (status) => {
+    const { id } = await (await send(valid)).json();
+    const finish = { op: "finish", id, status, orderId: "0x" + "b".repeat(64) };
+    expect(
+      (await send({ ...finish, owner: "alice" }, t + 5, "bob")).status,
+    ).toBe(409);
+    expect((await send({ ...finish, status: "reserved" })).status).toBe(400);
+    expect((await send({ ...finish, orderId: "<invalid>" })).status).toBe(400);
+    expect((await send(finish)).ok).toBe(true);
+    expect((await send({ ...finish, status: "unknown" })).status).toBe(409);
+    expect((await send(valid)).status).toBe(409);
+    expect((await reserveAt(t + 300)).ok).toBe(true);
+    expect((await reserveAt(t + 600)).status).toBe(409);
+    const info = await list(t + 603);
+    expect(info.today).toBe(430);
+    expect(info.rows[1]).toMatchObject({ id, status, orderId: finish.orderId });
+  },
+);
+
+it("preserves a reservation if the browser disappears, counts every attempt and rolls at UTC+8 midnight", async () => {
+  expect((await reserveAt(t - 300, { daily: 215 })).ok).toBe(true);
+  expect((await list(t - 1)).today).toBe(215);
+  expect((await list(t)).today).toBe(0);
+  expect((await reserveAt(t, { daily: 215 })).ok).toBe(true);
+  expect((await reserveAt(t + 300, { daily: 429 })).status).toBe(409);
+  expect((await reserveAt(t + 300, { daily: 430 })).ok).toBe(true);
+  expect((await list(t + 300)).today).toBe(430);
+  expect((await list(t + 86400)).today).toBe(0);
+});
+it("limits history, not the budget calculation, to 30 rows", async () => {
+  for (let i = 0; i < 32; i++)
+    expect((await reserveAt(t + i * 300, { daily: 32 * 215 })).ok).toBe(true);
+  const state = await list(t + 32 * 300);
+  expect(state.today).toBe(32 * 215);
+  expect(state.rows).toHaveLength(30);
+  expect(state.rows[0].t).toBe(t + 31 * 300);
+  expect(state.rows.at(-1).t).toBe(t + 2 * 300);
+  expect((await reserveAt(t + 32 * 300, { daily: 32 * 215 })).status).toBe(409);
+});
+
+it("checks the server slot, not the client clock, and rejects stale and preview slots", async () => {
+  for (const offset of [-10, -1, 0, 1, 55, 56, 60, 301]) {
+    expect((await send(valid, t + offset)).status).toBe(409);
+  }
+  expect((await send({ ...valid, t: t + 1 }, t + 12)).status).toBe(409);
+  expect((await send(valid, t + 54)).ok).toBe(true);
+});
+
+it("rejects invalid owners, markets, unsupported operations, non-integer cents and understated notional", async () => {
+  expect((await send(valid, t + 12, "")).status).toBe(403);
+  for (const payload of [
+    null,
+    [],
+    undefined,
+    { op: "clear" },
+    { op: "finish" },
+    ...[
+      { cost: 214 },
+      { cost: 215.1 },
+      { daily: 0 },
+      { daily: "430" },
+      { daily: Infinity },
+      { daily: 214 },
+      { daily: 2 ** 53 },
+      { price: NaN },
+      { price: 0 },
+      { price: 1 },
+      { price: 0.12345 },
+      { side: 0 },
+      { mode: "auto" },
+      { mode: "constructor" },
+      { venue: "auto" },
+      { conditionId: "not-a-market" },
+      { shares: 0 },
+      { shares: 1.0000001 },
+      { shares: 5.000001 },
+    ].map((patch) => ({ ...valid, ...patch })),
+  ]) {
+    const r = await send(payload);
+    expect(r.ok).toBe(false);
+    expect((await r.json()).error).toBeTruthy();
+  }
+  expect(await list()).toEqual({ today: 0, rows: [] });
+});
+
+it("uses exact decimal prices, allows fees and rounds fractional notional up", async () => {
+  expect((await reserveAt(t, { price: 0.07, shares: 10, cost: 70 })).ok).toBe(
+    true,
+  );
+  expect(
+    (await reserveAt(t + 300, { price: 0.07, shares: 10.000001, cost: 70 })).ok,
+  ).toBe(false);
+  expect(
+    (await reserveAt(t + 300, { price: 0.07, shares: 10.000001, cost: 71 })).ok,
+  ).toBe(true);
+  expect(
+    (await reserveAt(t + 600, { price: 0.5123, shares: 5.001, cost: 260 })).ok,
+  ).toBe(true);
+  expect((await list(t + 600)).today).toBe(401);
+});
+
+it("fails closed on missing storage and hides internal errors", async () => {
+  await db.prepare("DROP TABLE pulse_live_orders").run();
+  const r = await send(valid);
+  expect(r.status).toBe(503);
+  expect((await r.json()).error).not.toContain("pulse_live_orders");
+});

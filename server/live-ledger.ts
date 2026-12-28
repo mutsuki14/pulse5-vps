@@ -1,0 +1,259 @@
+import { assumesFill, type OrderRow } from "../shared/live-order";
+import { isVenue } from "../shared/api";
+import { modes, slot } from "../shared/pulse";
+import type { D1 } from "./db";
+import {
+  accountDigest,
+  rowId,
+  sequenceFor,
+  sequenceGuard,
+  updateSequence,
+} from "./live-sequence";
+
+const terminal = new Set([
+  "matched",
+  "submitted",
+  "rejected",
+  "unknown",
+  "aborted",
+]);
+const day = 86400;
+const offset = 8 * 3600;
+const respond = (data: unknown, status = 200) =>
+  Response.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+const fail = (error: string, status = 400) => respond({ error }, status);
+const positive = (n: unknown): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+
+// Parse the exact tick and share units before comparing against integer cents.
+// This avoids rounding a cent up at boundaries such as 0.07 × 10 × 100.
+function units(value: unknown, scale: number) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const n = Math.round(value * scale);
+  return positive(n) && n / scale === value ? BigInt(n) : null;
+}
+
+// The caller authenticates the site owner and checks the request origin.
+// This table records attempts, including interrupted ones, not settled P&L.
+// Unknown, failed and aborted attempts never restore a slot or its budget.
+export async function liveLedger(
+  db: D1,
+  owner: string,
+  input: unknown,
+  now: number,
+): Promise<Response> {
+  if (typeof owner !== "string" || !owner.trim())
+    return fail("仅站点所有者可操作", 403);
+  if (
+    !input ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    !positive(now)
+  )
+    return fail("无效的请求");
+  const request = input as Record<string, unknown>;
+  const start = Math.floor((now + offset) / day) * day - offset;
+
+  try {
+    const { account } = request;
+    if (request.op === "list") {
+      if (account !== undefined && !accountDigest(account))
+        return fail("自动交易账户标识无效");
+      const sequence =
+        account === undefined
+          ? undefined
+          : await sequenceFor(db, owner, account, now);
+      // Read totals and the latest rows from one snapshot. The daily total
+      // covers all attempts, not just the visible rows.
+      const { results } = await db
+        .prepare(
+          `SELECT id,t,side,price,shares,cost,status,order_id AS orderId,venue,mode,step,COALESCE(winner,assumed_winner) AS winner,
+          (SELECT COALESCE(SUM(cost),0) FROM pulse_live_orders
+            WHERE owner=? AND t>=? AND t<?) AS today
+        FROM pulse_live_orders WHERE owner=? ORDER BY t DESC LIMIT 30`,
+        )
+        .bind(owner, start, start + day, owner)
+        .all<
+          { today: number; step: number | null; winner: number | null } & Omit<
+            OrderRow,
+            "step" | "winner"
+          >
+        >();
+      return respond({
+        rows: results.map(({ today, step, winner, ...row }) =>
+          step === null
+            ? row
+            : {
+                ...row,
+                step,
+                winner,
+                ...(assumesFill(row.status, row.t, now)
+                  ? { assumed: true }
+                  : {}),
+              },
+        ),
+        today: results[0]?.today ?? 0,
+        sequence,
+      });
+    }
+
+    if (request.op === "reset" || request.op === "reconcile") {
+      const { id, matched } = request;
+      if (
+        !accountDigest(account) ||
+        !rowId(id) ||
+        (request.op === "reconcile" && typeof matched !== "boolean")
+      )
+        return fail("请核对账户和自动交易记录");
+      const updated = await updateSequence(
+        db,
+        owner,
+        account,
+        id,
+        now,
+        request.op === "reset" ? "reset" : matched ? "matched" : "aborted",
+      );
+      return updated
+        ? respond({ ok: true })
+        : fail("记录已变化或当前操作不可用，请刷新核对", 409);
+    }
+
+    if (request.op === "finish") {
+      const { id, status, orderId } = request;
+      if (
+        typeof id !== "string" ||
+        !/^[0-9a-f-]{36}$/.test(id) ||
+        typeof status !== "string" ||
+        !terminal.has(status) ||
+        (orderId !== undefined &&
+          (typeof orderId !== "string" ||
+            !/^[0-9a-zA-Z_-]{1,128}$/.test(orderId)))
+      ) {
+        return fail("订单回执无效");
+      }
+      const saved = await db
+        .prepare(
+          `UPDATE pulse_live_orders SET status=?, order_id=?, finished=?
+         WHERE id=? AND owner=? AND status='reserved' AND (account IS NULL OR t+300>?)`,
+        )
+        .bind(status, orderId ?? null, now, id, owner, now)
+        .run();
+      return saved.meta.changes === 1
+        ? respond({ ok: true })
+        : fail("该记录不存在或已确认", 409);
+    }
+
+    if (request.op !== "reserve") return fail("无效的操作");
+    const { t, side, cost, daily, venue, mode, price, shares, conditionId } =
+      request;
+    if (!positive(t) || t !== slot(now) || now - t < 2 || now - t >= 55)
+      return fail("当前不在本场允许的提交时段", 409);
+    if (
+      (side !== 1 && side !== -1) ||
+      (venue !== "coinbase" && !isVenue(venue)) ||
+      typeof mode !== "string" ||
+      !modes.some((m) => m === mode) ||
+      typeof conditionId !== "string" ||
+      !/^0x[0-9a-fA-F]{64}$/.test(conditionId)
+    ) {
+      return fail("场次、方向、来源或模式无效");
+    }
+    const priceUnits = units(price, 10000),
+      shareUnits = units(shares, 1000000);
+    if (
+      typeof price !== "number" ||
+      price >= 1 ||
+      typeof shares !== "number" ||
+      !priceUnits ||
+      !shareUnits ||
+      !positive(cost) ||
+      !positive(daily) ||
+      BigInt(cost) * 100000000n < priceUnits * shareUnits
+    ) {
+      return fail("请核对价格、份额和预算金额");
+    }
+    if (cost > daily) return fail("单笔金额超过每日预算", 409);
+
+    const { automated, step, revision, stakes, cycleAfterEight } = request;
+    let auto: { account: string; step: number; revision: string } | undefined;
+    if (automated === true) {
+      if (
+        !accountDigest(account) ||
+        (cycleAfterEight !== undefined && cycleAfterEight !== true) ||
+        !positive(step) ||
+        step > 8 ||
+        (revision !== "" && !rowId(revision))
+      )
+        return fail("请核对自动交易账户和档位");
+      auto = { account, step, revision };
+    } else if (
+      (automated !== undefined && automated !== false) ||
+      [account, step, revision, stakes, cycleAfterEight].some(
+        (v) => v !== undefined,
+      )
+    ) {
+      return fail("订单模式与自动交易设置不符");
+    }
+
+    // A single conditional INSERT serializes the daily budget test with the
+    // unique owner/round claim. An earlier read must never grant permission.
+    const id = crypto.randomUUID();
+    const reserved = await db
+      .prepare(
+        `INSERT INTO pulse_live_orders
+        (id,owner,t,side,price,shares,cost,daily,venue,mode,condition_id,status,claimed,account,step,cycle_after_eight)
+       SELECT ?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?,?,?
+       WHERE (SELECT COALESCE(SUM(cost),0) FROM pulse_live_orders
+                WHERE owner=? AND t>=? AND t<?) <= ?
+       ${auto ? sequenceGuard : ""}
+       ON CONFLICT(owner,t) DO NOTHING`,
+      )
+      .bind(
+        id,
+        owner,
+        t,
+        side,
+        price,
+        shares,
+        cost,
+        daily,
+        venue,
+        mode,
+        conditionId,
+        now,
+        auto?.account ?? null,
+        auto?.step ?? null,
+        auto?.step === 8 && cycleAfterEight === true ? 1 : null,
+        owner,
+        start,
+        start + day,
+        daily - cost,
+        ...(auto
+          ? [
+              auto.revision,
+              t,
+              auto.step,
+              owner,
+              auto.account,
+              Number(auto.revision === "" && auto.step === 1),
+            ]
+          : []),
+      )
+      .run();
+    if (reserved.meta.changes === 1) return respond({ ok: true, id });
+    if (auto)
+      return fail(
+        "自动交易进度已变化、本场已提交或今日预算不足，请刷新核对",
+        409,
+      );
+    return fail("本场已有提交记录，或今日剩余预算不足", 409);
+  } catch {
+    return fail("实盘记录暂不可用，请先核对记录，勿重复提交", 503);
+  }
+}

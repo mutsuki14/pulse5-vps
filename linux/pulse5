@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+state=/var/lib/pulse5/.pulse
+case "${1:-help}" in
+  status) systemctl status --no-pager pulse5.service ;;
+  logs) journalctl -u pulse5.service -n 80 --no-pager ;;
+  health) curl -fsS --max-time 6 http://127.0.0.1:8787/_pulse/health; echo ;;
+  admin-key)
+    if [[ $EUID -ne 0 ]]; then echo '请使用 sudo pulse5 admin-key' >&2; exit 1; fi
+    exec runuser -u pulse5 -- cat "$state/local-key.txt" ;;
+  restart) systemctl restart pulse5.service ;;
+  stop)
+    if [[ $EUID -ne 0 ]]; then echo '请使用 sudo pulse5 stop' >&2; exit 1; fi
+    # A durable stop also covers service startup or an automatic restart.
+    runuser -u pulse5 -- bash -c 'set -e; umask 077; : > "$1/stop.request"; sync -f "$1"' bash "$state"
+    if systemctl is-active --quiet pulse5.service; then
+      systemctl kill --kill-who=main --signal=SIGUSR2 pulse5.service || true
+    fi
+    for i in {1..50}; do
+      if [[ ! -e "$state/stop.request" && ! -e "$state/execution.enc" ]]; then
+        echo '已停止自动执行。管理页面继续运行。已发送的订单和平台授权需要另行核对。'; exit 0
+      fi
+      sleep 0.2
+    done
+    echo '急停请求已写入，服务尚未确认。请检查 sudo pulse5 status，必要时用 sudo systemctl stop pulse5 并核对平台。' >&2
+    exit 1 ;;
+  *) echo '用法：sudo pulse5 {status|health|logs|admin-key|stop|restart}' ;;
+esac

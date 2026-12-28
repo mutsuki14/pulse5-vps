@@ -1,0 +1,1144 @@
+// Desktop execution is volatile. Linux installations may supply a trusted,
+// encrypted checkpoint store. Never accept checkpoint material via HTTP.
+import { isAddress, zeroAddress, type Hex } from "viem";
+import { generatePrivateKey } from "viem/accounts";
+import { isVenue } from "../shared/api";
+import { modes, slot } from "../shared/pulse";
+import type { LocalCommand, LocalState, LocalPlan } from "../shared/background";
+import {
+  autoCost,
+  badLimits,
+  badStakes,
+  checkIntent,
+  isUncertainReceipt,
+  planOrder,
+  signalError,
+  validateBook,
+  type Ledger,
+  type OrderIntent,
+} from "../shared/live-order";
+import {
+  execute,
+  region,
+  openingIssue,
+  InsufficientFunds,
+  RegionError,
+  receiptLabels,
+} from "../client/src/lib/liveDesk";
+import { walletTag, sequenceNote } from "../client/src/lib/livePlan";
+import { InvalidSession, type LiveWallet } from "../client/src/lib/liveWallet";
+import type { D1 } from "./db";
+import { liveLedger } from "./live-ledger";
+import { loadLiveMarket, MarketError } from "./live-market";
+import { createLocalSigner } from "./session-wallet";
+import { backgroundSignal } from "./background-signals";
+
+const OWNER = "pulse5-selfhost-owner";
+const DAY = 86400,
+  OFFSET = 8 * 3600;
+const midnightAfter = (now: number) =>
+  (Math.floor((now + OFFSET) / DAY) + 1) * DAY - OFFSET;
+const expiryMessage = "交易会话授权已到期，等待原账户重新授权。";
+const totalMessage = "累计上限已用完或不足以覆盖下一笔，后台已停止。";
+const money = (cents: number) => "$" + (cents / 100).toFixed(2);
+const deps = {
+  makeSigner: createLocalSigner,
+  signal: backgroundSignal,
+  book: loadLiveMarket,
+  country: region,
+};
+type Signer = Awaited<ReturnType<typeof createLocalSigner>>;
+type Active = {
+  signer: Signer;
+  sessionKey?: Hex;
+  owner: string;
+  failures: number;
+  country: string;
+  account: string;
+  wallet: string;
+  token: string;
+  expires: number;
+  expiresMono: number;
+  client?: LiveWallet;
+  attempted: number;
+  completed: number;
+  previousClock: number;
+};
+const seconds = () => Math.floor(Date.now() / 1000);
+const validAddress = (v: unknown): v is string =>
+  typeof v === "string" && isAddress(v) && v.toLowerCase() !== zeroAddress;
+function validPlan(p: LocalPlan) {
+  return (
+    p &&
+    (p.source === "auto" || p.source === "coinbase" || isVenue(p.source)) &&
+    modes.includes(p.mode) &&
+    !badStakes(p.stakes, p.daily) &&
+    (p.total === undefined || !badStakes(p.stakes, p.total)) &&
+    !badLimits({ cost: p.stakes[0], daily: p.daily, limit: p.limit })
+  );
+}
+class LocalFailure extends Error {}
+class PermissionFailure extends LocalFailure {}
+class ReservationDeclined extends LocalFailure {}
+function requirePermission(v: unknown, message: string): asserts v {
+  if (!v) throw new PermissionFailure(message);
+}
+// Only locally authored diagnostics may reach the dashboard. Never expose an
+// upstream payload, wallet error, or arbitrary fetch exception.
+class QuoteUnavailable extends Error {
+  constructor(
+    message: string,
+    readonly skipSlot = false,
+  ) {
+    super(message);
+  }
+}
+function unavailable(e: unknown) {
+  return e instanceof MarketError
+    ? new QuoteUnavailable(e.message, !e.retryable)
+    : new QuoteUnavailable("盘口暂不可用");
+}
+function ensure(v: unknown, message: string): asserts v {
+  if (!v) throw new LocalFailure(message);
+}
+function message(e: unknown, fallback: string) {
+  return e instanceof LocalFailure || e instanceof RegionError
+    ? e.message
+    : fallback;
+}
+function validCountry(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Z]{2}$/.test(value) &&
+    !["XX", "ZZ"].includes(value)
+  );
+}
+
+type EventKind = "service" | "trade" | "alert";
+export interface BackgroundRuntime {
+  allowSigner: boolean;
+  load(): unknown;
+  save(data: object | null): void;
+  notify(kind: EventKind, text: string): void;
+}
+type Identity = Pick<Active, "owner" | "wallet" | "country" | "previousClock">;
+type RunRecord = Identity & {
+  version: 1;
+  plan: LocalPlan;
+  address: string;
+  end: number;
+  started: number;
+  spent: number;
+  lastOrder?: number;
+  sessionKey?: Hex;
+};
+
+function copyPlan(p: LocalPlan): LocalPlan {
+  return {
+    source: p.source,
+    mode: p.mode,
+    stakes: [...p.stakes],
+    daily: p.daily,
+    ...(p.total === undefined ? {} : { total: p.total }),
+    limit: p.limit,
+  };
+}
+
+function parseRun(value: unknown): RunRecord {
+  const p = value as RunRecord;
+  ensure(
+    p &&
+      p.version === 1 &&
+      validPlan(p.plan) &&
+      validAddress(p.owner) &&
+      validAddress(p.wallet) &&
+      validAddress(p.address) &&
+      new Set([p.owner, p.wallet, p.address].map((a) => a.toLowerCase()))
+        .size === 3 &&
+      validCountry(p.country) &&
+      [p.end, p.started, p.previousClock, p.spent].every(
+        Number.isSafeInteger,
+      ) &&
+      p.started > 0 &&
+      p.end > p.started &&
+      p.previousClock >= p.started &&
+      p.spent >= 0 &&
+      (p.plan.total === undefined || p.spent <= p.plan.total) &&
+      (p.lastOrder === undefined
+        ? p.spent === 0
+        : Number.isSafeInteger(p.lastOrder) &&
+          p.lastOrder > p.started &&
+          p.lastOrder <= p.previousClock + 2 &&
+          p.lastOrder % 300 === 0 &&
+          p.spent > 0) &&
+      (p.sessionKey === undefined ||
+        (typeof p.sessionKey === "string" &&
+          /^0x[a-fA-F0-9]{64}$/.test(p.sessionKey))),
+    "任务恢复记录无效，已拒绝加载",
+  );
+  return p;
+}
+
+export function createBackground(
+  db: D1,
+  overrides: Partial<typeof deps> = {},
+  runtime?: BackgroundRuntime,
+) {
+  const io = { ...deps, ...overrides };
+  const initial = (): LocalState => ({
+    phase: "idle",
+    message: "尚未启动后台交易",
+    spent: 0,
+    checked: seconds(),
+    pending: false,
+  });
+  let state = initial();
+  let session: Active | undefined;
+  // A pending renewal retains only public identity and the clock watermark.
+  // The original plan and cumulative expenditure remain in state.
+  let renewal: Identity | undefined;
+  let generation = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let busy = false;
+  let shuttingDown = false;
+  let pendingWrite: ReturnType<typeof setTimeout> | undefined;
+  let notifiedSettlement = 0;
+  function notify(kind: EventKind, text: string) {
+    if (!runtime || shuttingDown) return;
+    try {
+      void Promise.resolve(runtime.notify(kind, text)).catch(() => {});
+    } catch {
+      /* Reporting must never affect execution or settlement. */
+    }
+  }
+  function set(patch: Partial<LocalState>) {
+    const previous = state.waiting;
+    state = { ...state, ...patch, checked: seconds() };
+    if (previous === state.waiting) return;
+    if (state.waiting === "network")
+      notify("alert", "交易数据暂不可用，等待恢复");
+    if (state.waiting === "permission")
+      notify("alert", "交易权限异常，等待恢复");
+    if (
+      !state.waiting &&
+      state.phase === "running" &&
+      (previous === "permission" || previous === "network")
+    )
+      notify("service", "交易核验已恢复");
+  }
+  // Only the explicit, confirmed plan, its watermark and identity are saved.
+  // Never persist a browser ticket, client, relayer credential or order payload.
+  function checkpoint(who: Identity, key?: Hex, progress = state) {
+    if (!runtime) return;
+    const record: RunRecord = {
+      version: 1,
+      owner: who.owner,
+      wallet: who.wallet,
+      country: who.country,
+      previousClock: Math.max(who.previousClock, progress.started!),
+      plan: copyPlan(progress.plan!),
+      address: progress.session!,
+      end: progress.end!,
+      started: progress.started!,
+      spent: progress.spent,
+      lastOrder: progress.lastOrder,
+      ...(runtime.allowSigner && key ? { sessionKey: key } : {}),
+    };
+    try {
+      runtime.save(record);
+    } catch {
+      notify("alert", "任务记录保存失败，请检查服务器存储");
+      throw new LocalFailure("服务器无法保存任务进度，暂不提交，请检查存储");
+    }
+  }
+  // Expiration and stop must invalidate the saved grant even if storage
+  // momentarily fails. No new start is accepted while cleanup is pending.
+  function invalidateGrant() {
+    if (!runtime) return;
+    clearTimeout(pendingWrite);
+    pendingWrite = undefined;
+    try {
+      if (renewal) checkpoint(renewal);
+      else runtime.save(null);
+    } catch {
+      if (!renewal) notify("alert", "任务记录保存失败，请检查服务器存储");
+      set({
+        message:
+          "已禁止提交，正在重试清除服务端授权记录。请检查存储，确认清除前不要重启服务。",
+      });
+      pendingWrite = setTimeout(() => {
+        invalidateGrant();
+        if (!pendingWrite)
+          set({ message: renewal ? "等待原账户重新授权。" : "后台已停止。" });
+      }, 5000);
+      pendingWrite.unref?.();
+    }
+  }
+  function status(): LocalState {
+    return structuredClone({ ...state, pending: busy });
+  }
+  function dispose() {
+    ++generation;
+    clearTimeout(timer);
+    clearTimeout(expiry);
+    const old = session;
+    session = undefined;
+    if (old) {
+      old.sessionKey = undefined;
+      old.signer.close();
+    }
+  }
+  function stop(reason?: string) {
+    const wasRunning = !!renewal || state.phase === "running";
+    renewal = undefined;
+    dispose();
+    set({
+      phase: "stopped",
+      message:
+        reason ??
+        "后台已停止。已发送的订单请在 Polymarket 核对，平台授权需单独撤销。",
+      resumeAt: undefined,
+      waiting: undefined,
+    });
+    if (wasRunning || pendingWrite) invalidateGrant();
+    if (wasRunning) {
+      if (reason) notify("alert", "可用资金或额度不足，任务已停止");
+      else notify("service", "自动执行已停止");
+    }
+  }
+  function releaseGrant(reason: string, restarting = false) {
+    if (!renewal && session && state.phase === "running") {
+      const { owner, wallet, country, previousClock } = session;
+      renewal = { owner, wallet, country, previousClock };
+    }
+    if (!renewal) return stop(reason); // first launch has not been confirmed
+    dispose();
+    set({
+      phase: "running",
+      waiting: "authorization",
+      message: reason,
+      resumeAt: undefined,
+    });
+    invalidateGrant();
+    notify(
+      "alert",
+      restarting
+        ? "服务重启后需要原账户重新授权"
+        : "授权失效，请使用原账户重新授权",
+    );
+  }
+  function expired(s: Active) {
+    return seconds() >= s.expires || performance.now() >= s.expiresMono;
+  }
+  function validGrant(s: Active, w: LiveWallet, until: number) {
+    return (
+      Number.isSafeInteger(w.validUntil) &&
+      w.validUntil !== null &&
+      w.validUntil >= until &&
+      validAddress(w.owner) &&
+      w.owner.toLowerCase() === s.owner.toLowerCase() &&
+      validAddress(w.wallet) &&
+      w.wallet.toLowerCase() === s.wallet.toLowerCase() &&
+      validAddress(w.sessionAddress) &&
+      w.sessionAddress.toLowerCase() === s.signer.address.toLowerCase()
+    );
+  }
+  function invalidGrant(s: Active) {
+    return !!s.client && !validGrant(s, s.client, s.expires);
+  }
+  function setExpiry(ms: number, reason: string) {
+    clearTimeout(expiry);
+    const id = generation;
+    // Node would clamp a delay greater than 2^31-1 ms to 1 ms.
+    const deadline = performance.now() + ms;
+    function arm() {
+      if (generation !== id) return;
+      const left = Math.ceil(deadline - performance.now());
+      if (left <= 0) return releaseGrant(reason);
+      expiry = setTimeout(arm, Math.min(left, 2_147_483_647));
+      expiry.unref?.();
+    }
+    arm();
+  }
+  function check(active: Active) {
+    ensure(session === active, "会话已停止");
+    ensure(!expired(active), expiryMessage);
+    ensure(!invalidGrant(active), "交易会话已失效，等待原账户重新授权。");
+    requirePermission(
+      seconds() >= active.previousClock - 2,
+      "设备时间异常，请检查自动校时",
+    );
+    active.previousClock = Math.max(active.previousClock, seconds());
+  }
+  async function ledger<T = Ledger>(body: unknown): Promise<T> {
+    const res = await liveLedger(db, OWNER, body, seconds());
+    // Local validation and a conditional INSERT that changed zero rows are
+    // definitive denials. A server error or lost reply is inconclusive.
+    if (
+      (body as { op: string }).op === "reserve" &&
+      [400, 403, 409].includes(res.status)
+    )
+      throw new ReservationDeclined("本场未获预留，请核对进度及额度");
+    const value = await res.json();
+    ensure(res.ok, "订单记录或预算有变化，请核对");
+    return value as T;
+  }
+  async function list(s: Active) {
+    const rollover = midnightAfter(seconds());
+    const request = { op: "list", account: s.account };
+    const snapshot = await ledger(request);
+    if (seconds() < rollover) return snapshot;
+    // Settlement polling can straddle midnight. An old budget must not
+    // suspend a newly authorized account through the whole following day.
+    check(s);
+    return ledger(request);
+  }
+  async function verifyCountry(expected: string) {
+    const actual = await io.country();
+    requirePermission(
+      validCountry(expected) && validCountry(actual),
+      "后台地区无效",
+    );
+    requirePermission(
+      actual === expected,
+      "地区核验不一致，浏览器 " +
+        expected +
+        "，执行后台 " +
+        actual +
+        "。请核对实际网络。",
+    );
+    return actual;
+  }
+  const prepare = async (input: Extract<LocalCommand, { op: "prepare" }>) => {
+    const { wallet, owner, country } = input;
+    ensure(
+      !session &&
+        !busy &&
+        !pendingWrite &&
+        (renewal
+          ? state.phase === "running" &&
+            state.waiting === "authorization" &&
+            input.renew === true
+          : ["idle", "stopped"].includes(state.phase) &&
+            input.renew === undefined),
+      "后台已有任务或待授权会话，请先停止",
+    );
+    ensure(
+      validAddress(wallet) &&
+        validAddress(owner) &&
+        wallet.toLowerCase() !== owner.toLowerCase() &&
+        validCountry(country),
+      "请核对钱包和地区",
+    );
+    if (renewal) {
+      ensure(
+        owner.toLowerCase() === renewal.owner.toLowerCase() &&
+          wallet.toLowerCase() === renewal.wallet.toLowerCase() &&
+          country === renewal.country,
+        "只能使用原账户和原地区重新授权",
+      );
+      ensure(
+        seconds() >= renewal.previousClock - 2,
+        "设备时间异常，请检查自动校时",
+      );
+    } else state = initial();
+    const id = ++generation;
+    set({ phase: "preparing", message: "正在核对后台网络和会话" });
+    setExpiry(60000, "会话准备超时");
+    let signer: Signer | undefined;
+    try {
+      await verifyCountry(country);
+      const account = await walletTag(wallet);
+      ensure(generation === id, "准备已取消");
+      const sessionKey = runtime?.allowSigner
+        ? generatePrivateKey()
+        : undefined;
+      signer = sessionKey
+        ? await io.makeSigner(owner, wallet, sessionKey)
+        : await io.makeSigner(owner, wallet);
+      ensure(
+        generation === id && validAddress(signer.address),
+        "会话创建失败或已取消",
+      );
+      const token = crypto.randomUUID();
+      session = {
+        signer,
+        sessionKey,
+        owner,
+        failures: 0,
+        account,
+        country,
+        wallet,
+        token,
+        expires: seconds() + 900,
+        expiresMono: performance.now() + 900000,
+        attempted: 0,
+        completed: 0,
+        previousClock: Math.max(seconds(), renewal?.previousClock ?? 0),
+      };
+      setExpiry(900000, "准备已过期，请核对并撤销原会话");
+      set({
+        phase: "prepared",
+        message: "等待钱包授权和启动确认，15 分钟内有效",
+        session: signer.address,
+        walletLabel: wallet.slice(0, 6) + "…" + wallet.slice(-5),
+      });
+      // Only the initiating tab receives this one-use launch ticket.
+      return { token, address: signer.address };
+    } catch (e) {
+      if (id === generation)
+        releaseGrant(message(e, "未能验证后台地区或生成会话"));
+      signer?.close();
+      throw e;
+    }
+  };
+  async function start(input: Extract<LocalCommand, { op: "start" }>) {
+    const s = session;
+    ensure(
+      s &&
+        state.phase === "prepared" &&
+        !busy &&
+        input.confirmed === true &&
+        input.continuous === true &&
+        input.cycleAfterEight === true &&
+        s.token === input.token &&
+        input.address === s.signer.address,
+      "请在原授权页核对并启动",
+    );
+    check(s);
+    const { plan: p, validUntil } = input;
+    ensure(validPlan(p), "请核对来源、模式、八笔本金和上限");
+    ensure(
+      Number.isSafeInteger(validUntil) &&
+        validUntil > slot(seconds()) + 300 + 15,
+      "授权有效期不足以覆盖下一场开局",
+    );
+    const plan = copyPlan(p);
+    if (renewal)
+      ensure(
+        JSON.stringify(plan) === JSON.stringify(state.plan),
+        "重新授权须沿用原策略及上限",
+      );
+    s.token = "";
+    set({
+      phase: "starting",
+      message: "后台正在验证交易会话、余额和档位",
+      plan,
+    });
+    busy = true;
+    setExpiry(90000, "启动核验超时");
+    try {
+      await verifyCountry(s.country);
+      check(s);
+      const client = await s.signer.connect(validUntil);
+      check(s);
+      ensure(validGrant(s, client, validUntil), "交易账户或会话不匹配");
+      await client.refresh();
+      check(s);
+      ensure(validGrant(s, client, validUntil), "交易账户或会话不匹配");
+      const denial = openingIssue(s.country, client);
+      ensure(!denial, denial);
+      const log = await list(s);
+      check(s);
+      const seq = log.sequence;
+      ensure(
+        seq?.status === "ready" &&
+          seq.revision === input.revision &&
+          seq.step === input.step,
+        "当前档位已变化或仍待结算，请重新核对",
+      );
+      const cost = plan.stakes[seq.step - 1];
+      ensure(
+        Number.isFinite(client.balance) && client.balance >= cost / 100,
+        "可用余额不足",
+      );
+      const started = seconds(),
+        first = slot(started) + 300;
+      ensure(validUntil > first + 15, "授权有效期不足以覆盖下一场开局");
+      s.expires = validUntil;
+      const remaining = validUntil * 1000 - Date.now();
+      s.expiresMono = performance.now() + remaining;
+      s.client = client;
+      const progress: LocalState = {
+        ...state,
+        phase: "running",
+        waiting: undefined,
+        resumeAt: undefined,
+        started: renewal ? state.started : started,
+        first,
+        end: validUntil,
+        step: seq.step,
+        today: log.today,
+        message: "已启动，从下一场开始监测",
+      };
+      checkpoint(s, s.sessionKey, progress);
+      set(progress);
+      notify("service", renewal ? "后台已恢复原任务" : "自动执行已启动");
+      renewal = undefined;
+      setExpiry(remaining, expiryMessage);
+      if (log.today > 0 && log.today + cost > plan.daily)
+        waitForBudget(started);
+      schedule(s);
+    } catch (e) {
+      if (session === s)
+        releaseGrant(
+          message(e, "后台未能核实授权、余额或网络。请核对平台会话。"),
+        );
+      throw e;
+    } finally {
+      busy = false;
+    }
+    return status();
+  }
+  function waitForBudget(now: number) {
+    notify("alert", "今日额度不足，等待次日恢复");
+    set({
+      waiting: undefined,
+      resumeAt: midnightAfter(now),
+      message:
+        "今日剩余额度不足，暂停至 UTC+8 次日零点。恢复后仍按当前档位核验。",
+    });
+  }
+  async function freshBook() {
+    const book = await io.book(seconds()).catch((e: unknown) => {
+      throw unavailable(e);
+    });
+    const issue = validateBook(book, seconds());
+    if (issue) throw new QuoteUnavailable(issue);
+    return book;
+  }
+  function schedule(s: Active) {
+    if (session !== s) return;
+    const now = seconds(),
+      t = slot(now);
+    const next =
+      state.resumeAt && state.resumeAt > now
+        ? Math.min(
+            60_000,
+            Math.max(700, state.resumeAt * 1000 - Date.now() + 100),
+          )
+        : now - t < 55 && t >= state.first! && s.completed !== t
+          ? 2500
+          : Math.min(15000, Math.max(700, (t + 300) * 1000 - Date.now() + 100));
+    const delay = s.failures
+      ? Math.min(30_000, 2500 * 2 ** Math.min(4, s.failures - 1))
+      : 0;
+    timer = setTimeout(() => void tick(s), Math.max(next, delay));
+    timer.unref?.();
+  }
+  async function tick(s: Active) {
+    if (session !== s || busy) return;
+    // Only safe reads may be retried within an opening. A reservation
+    // attempt always consumes this slot, including a lost response.
+    let dispatching = false,
+      claiming = false,
+      reserved = false,
+      aborted = false,
+      countryFailure: unknown,
+      quoteFailure: QuoteUnavailable | undefined;
+    busy = true;
+    const now = seconds(),
+      t = slot(now);
+    try {
+      check(s);
+      const p = state.plan!,
+        w = s.client!;
+      if (state.resumeAt) {
+        if (now < state.resumeAt) return;
+        notify("service", "已跨日，重新核验额度");
+        // Re-read today's authoritative amount on the next opening. Preserve
+        // previous fills, the cumulative cap and the actual next step.
+        set({
+          resumeAt: undefined,
+          today: undefined,
+          message: "已跨日，正在重新核对额度和档位",
+        });
+      }
+      if (t < state.first! || now + 10 >= s.expires) return;
+      if (now - t >= 55 || s.completed === t || s.attempted === t) {
+        // Refresh settlement even outside the trade window. Never collect a late signal.
+        if (
+          state.lastOrder &&
+          state.lastOrder < t &&
+          state.step === undefined
+        ) {
+          const log = await list(s);
+          check(s);
+          updateProgress(log);
+        }
+        return;
+      }
+      if (now - t < 2) return;
+      const [log, signal] = await Promise.all([
+        list(s),
+        io.signal(db, p.source, p.mode, now),
+      ]);
+      check(s);
+      if (!updateProgress(log)) return;
+      if (slot(seconds()) !== t || seconds() - t >= 55) return;
+      const seq = log.sequence!;
+      if (log.rows.some((row) => row.t === t)) {
+        s.completed = t;
+        set({ message: "本场已有记录，等待下一场" });
+        return;
+      }
+      if (!signal || (p.source !== "auto" && p.source !== signal.venue)) {
+        set({ message: "等待所选来源的实时开局，过期或缺少数据会跳过" });
+        return;
+      }
+      const { round, venue } = signal;
+      const issue = signalError(round, p.mode, seconds(), false);
+      const side = round.picks[p.mode]?.side;
+      if (issue || !side || round.t !== t) {
+        set({ message: issue || "信号或场次已变化，跳过本场" });
+        return;
+      }
+      const principal = p.stakes[seq.step - 1];
+      const book = await freshBook();
+      check(s);
+      if (slot(seconds()) !== t || seconds() - t >= 55) return;
+      const cost = autoCost(principal, book);
+      if (cost > p.daily)
+        return stop(
+          "第 " +
+            seq.step +
+            " 笔含费预留 " +
+            money(cost) +
+            " 高于每日上限 " +
+            money(p.daily) +
+            "，后台已停止。",
+        );
+      if (p.total !== undefined && state.spent + cost > p.total)
+        return stop(totalMessage);
+      if (log.today + cost > p.daily) {
+        waitForBudget(now);
+        return;
+      }
+      const limits = { cost, daily: p.daily, limit: p.limit };
+      let plan;
+      try {
+        plan = planOrder(book, seconds(), side, limits, principal);
+      } catch {
+        set({ message: "本场盘口、最小份数或限价条件未满足，暂不下单" });
+        return;
+      }
+      const order: OrderIntent = {
+        ...limits,
+        t,
+        venue,
+        side,
+        mode: p.mode,
+        automated: true,
+        cycleAfterEight: true,
+        requireAI: false,
+        account: s.account,
+        step: seq.step,
+        revision: seq.revision,
+        stakes: p.stakes,
+        price: plan.price,
+        amount: plan.amount,
+        shares: plan.shares,
+        assetId: plan.assetId,
+        conditionId: plan.conditionId,
+        version: plan.version,
+        negRisk: plan.negRisk,
+      };
+      const guard = () => {
+        check(s);
+        if (claiming) {
+          const issue = openingIssue(s.country, w);
+          requirePermission(!issue, issue);
+        }
+        ensure(
+          state.phase === "running" &&
+            w.validUntil &&
+            w.validUntil > seconds() + 5 &&
+            seconds() - t >= 2 &&
+            seconds() - t < 55 &&
+            !signalError(round, p.mode, seconds(), false) &&
+            round.picks[p.mode].side === side,
+          "交易时段、授权或信号已变化",
+        );
+      };
+      guard();
+      checkIntent(order, book, seconds());
+      set({ message: "正在复查并提交第 " + seq.step + " 笔" });
+      dispatching = true;
+      const result = await execute(w, order, guard, s.country, {
+        region: async () => {
+          // Keep a concurrent denial visible even if the SDK normalizes
+          // the error or a simultaneous public read also fails.
+          try {
+            return await verifyCountry(s.country);
+          } catch (error) {
+            countryFailure = error;
+            throw error;
+          }
+        },
+        deskMarket: async () => {
+          // Record a public data failure so a verified pre-dispatch abort
+          // can skip the slot without losing the configured budget.
+          try {
+            return await freshBook();
+          } catch (e) {
+            if (e instanceof QuoteUnavailable) quoteFailure = e;
+            throw e;
+          }
+        },
+        ledger: async <T = Ledger>(body: unknown): Promise<T> => {
+          const op = (body as { op: string }).op;
+          if (op === "reserve") {
+            guard();
+            ensure(
+              p.total === undefined || state.spent + cost <= p.total,
+              totalMessage,
+            );
+            const issue = openingIssue(s.country, w);
+            requirePermission(!issue, issue);
+            s.attempted = t;
+            s.failures = 0;
+            // The cumulative charge must survive a crash between SQLite
+            // commit and response. Never post a claim before this succeeds.
+            const before = state;
+            const charged = {
+              ...state,
+              waiting: undefined,
+              spent: state.spent + cost,
+              today: log.today + cost,
+              lastOrder: t,
+              step: undefined,
+            };
+            checkpoint(s, s.sessionKey, charged);
+            set(charged);
+            guard();
+            claiming = true;
+            try {
+              const result = await ledger<T>(body);
+              reserved = true;
+              return result;
+            } catch (error) {
+              if (error instanceof ReservationDeclined && session === s) {
+                claiming = false;
+                // Revert only a definitive rejection whose new checkpoint is durable.
+                checkpoint(s, s.sessionKey, before);
+                set(before);
+              }
+              throw error;
+            }
+          }
+          // Finalizing an existing claim is required even after an emergency stop.
+          ensure(op === "finish", "交易记录操作无效");
+          const finished = await ledger<T>(body);
+          aborted = (body as { status: string }).status === "aborted";
+          return finished;
+        },
+      });
+      check(s);
+      s.completed = t;
+      const assumed = isUncertainReceipt(result.status);
+      if (result.status !== "matched" && !assumed) {
+        notify("trade", "自动订单未成交，本场不重试");
+        const reason = receiptLabels[result.status] || "订单未确认";
+        if (p.total !== undefined && state.spent >= p.total)
+          return stop(reason + "，" + totalMessage);
+        set({ message: reason + "，本场不重试，等待下一场重新核验。" });
+        return;
+      }
+      // The reservation has already charged this slot. Preserve the actual
+      // receipt and let official settlement determine the next stake.
+      notify(
+        "trade",
+        assumed
+          ? "自动订单回执未确认，按已成交计算"
+          : "自动订单已成交，等待结算",
+      );
+      const receipt =
+        "第 " +
+        seq.step +
+        " 笔" +
+        (assumed ? "回执未确认，按已成交计算" : "已成交");
+      if (p.total !== undefined && state.spent >= p.total) {
+        stop(receipt + "，已达累计上限，后台已停止。请核对平台结果。");
+        return;
+      }
+      set({ message: receipt + "，等待官方结果" });
+    } catch (e) {
+      if (session !== s) return;
+      const w = s.client!;
+      const p = state.plan!;
+      if (p.total !== undefined && state.spent >= p.total)
+        return stop("本场含费预留已达累计上限，后台已停止。请核对平台记录。");
+      if (expired(s)) return releaseGrant(expiryMessage);
+      if (invalidGrant(s))
+        return releaseGrant("交易会话已失效，等待原账户重新授权。");
+
+      const denial = openingIssue(s.country, w);
+      const permission =
+        countryFailure instanceof PermissionFailure ||
+        countryFailure instanceof RegionError ||
+        e instanceof PermissionFailure ||
+        e instanceof RegionError ||
+        !!denial;
+      if (!permission && !claiming && e instanceof QuoteUnavailable) {
+        if (e.skipSlot) s.completed = t;
+        s.failures++;
+        set({
+          waiting: "network",
+          message: e.message + (e.skipSlot ? "，跳过本场。" : "，等待新报价。"),
+        });
+        return;
+      }
+      // Only a verified, freshly read balance can stop the run.
+      if (!permission && e instanceof InsufficientFunds)
+        return stop("可用余额不足，后台已停止。");
+      if (claiming && !reserved) notify("alert", "预留结果未确认，本场不重试");
+      if (dispatching) s.completed = t;
+      s.failures++;
+      const detail = message(
+        countryFailure ?? e,
+        denial || "网络或账户核验暂不可用",
+      );
+      set({
+        waiting: permission ? "permission" : "network",
+        message:
+          claiming && !reserved
+            ? "预留结果未确认，保留本次额度，本场不重试，等待下一场核验。"
+            : aborted && quoteFailure && !permission
+              ? quoteFailure.message +
+                "，本场未发送，保留预留额度，等待下一场。"
+              : detail +
+                (dispatching
+                  ? "，跳过本场，等待下一场重新核验。"
+                  : "，等待自动复查。"),
+      });
+    } finally {
+      busy = false;
+      if (session === s) schedule(s);
+    }
+  }
+  function updateProgress(log: Ledger) {
+    const seq = log.sequence;
+    ensure(seq, "无法读取自动交易进度");
+    ensure(seq.status !== "locked", sequenceNote(seq));
+    set({
+      today: log.today,
+      step: seq.status === "ready" ? seq.step : undefined,
+    });
+    if (seq.status !== "ready") {
+      set({ message: sequenceNote(seq) });
+      return false;
+    }
+    if (state.lastOrder && seq.t === state.lastOrder && seq.winner) {
+      if (notifiedSettlement !== seq.t) {
+        notifiedSettlement = seq.t;
+        notify(
+          "trade",
+          seq.side === seq.winner
+            ? "上笔命中，回到首档"
+            : "上笔未命中，已更新档位",
+        );
+      }
+      set({
+        message:
+          (seq.assumed ? "按已成交计算，" : "") +
+          (seq.side === seq.winner ? "命中" : "本笔未命中") +
+          "，下一笔为第 " +
+          seq.step +
+          " 笔",
+      });
+    }
+    return true;
+  }
+  function restore(saved: RunRecord) {
+    const {
+      owner,
+      wallet,
+      country,
+      previousClock,
+      end,
+      address,
+      started,
+      spent,
+      lastOrder,
+    } = saved;
+    const plan = copyPlan(saved.plan);
+    renewal = { owner, wallet, country, previousClock };
+    set({
+      phase: "running",
+      plan,
+      started,
+      end,
+      session: address,
+      spent,
+      lastOrder,
+      walletLabel: wallet.slice(0, 6) + "…" + wallet.slice(-5),
+      message: "正在核验上次运行的任务和平台授权。",
+    });
+    if (plan.total !== undefined && spent >= plan.total)
+      return stop(totalMessage);
+    const key = saved.sessionKey;
+    if (end <= seconds() + 10) return releaseGrant(expiryMessage);
+    if (!runtime?.allowSigner || !key)
+      return releaseGrant("服务已重新启动，等待原账户重新授权。", true);
+    const deadline = end * 1000 - Date.now();
+    const expiresMono = performance.now() + deadline;
+    const id = ++generation;
+    setExpiry(deadline, expiryMessage);
+    let failures = 0;
+
+    // A restored grant is never treated as pre-verified. Repeat all account,
+    // network and ledger checks and start at a future opening, never mid-slot.
+    async function retry(sessionKey: Hex) {
+      if (generation !== id) return;
+      if (end <= seconds() + 10) return releaseGrant(expiryMessage);
+      let candidate: Active | undefined;
+      try {
+        requirePermission(
+          seconds() >= previousClock - 2,
+          "设备时间异常，请检查自动校时",
+        );
+        await verifyCountry(country);
+        if (generation !== id) return;
+        const account = await walletTag(wallet);
+        if (generation !== id) return;
+        const signer = await io.makeSigner(owner, wallet, sessionKey);
+        if (generation !== id) {
+          signer.close();
+          return;
+        }
+        if (
+          !validAddress(signer.address) ||
+          signer.address.toLowerCase() !== address.toLowerCase()
+        ) {
+          signer.close();
+          return releaseGrant("保存的会话地址不匹配，需要原账户重新授权。");
+        }
+        candidate = {
+          owner,
+          wallet,
+          country,
+          account,
+          previousClock,
+          signer,
+          sessionKey,
+          token: "",
+          expires: end,
+          expiresMono,
+          attempted: lastOrder ?? 0,
+          completed: 0,
+          failures: 0,
+        };
+        session = candidate;
+        check(candidate);
+        const client = await signer.connect(end);
+        candidate.client = client;
+        check(candidate);
+        await client.refresh();
+        check(candidate);
+        const denial = openingIssue(country, client);
+        requirePermission(!denial, denial);
+        ensure(
+          Number.isFinite(client.balance) && client.balance >= 0,
+          "余额数据异常",
+        );
+        const log = await list(candidate);
+        check(candidate);
+        const seq = log.sequence;
+        ensure(seq && seq.status !== "locked", "等待核对账本档位");
+        const now = seconds();
+        checkpoint(candidate, sessionKey);
+        renewal = undefined;
+        set({
+          phase: "running",
+          waiting: undefined,
+          first: Math.max(slot(now) + 300, (lastOrder ?? 0) + 300),
+          today: log.today,
+          step: seq.status === "ready" ? seq.step : undefined,
+          message: "任务已恢复，从下一场开始监测，不补发中断期间的订单。",
+        });
+        notify("service", "后台已恢复原任务");
+        if (
+          seq.status === "ready" &&
+          log.today + plan.stakes[seq.step - 1] > plan.daily
+        )
+          waitForBudget(now);
+        schedule(candidate);
+      } catch (e) {
+        if (generation !== id) return;
+        if (end <= seconds() + 10 || performance.now() >= expiresMono)
+          return releaseGrant(expiryMessage);
+        if (
+          e instanceof InvalidSession ||
+          (candidate && invalidGrant(candidate))
+        )
+          return releaseGrant("交易会话已失效，等待原账户重新授权。");
+        const permission =
+          e instanceof PermissionFailure || e instanceof RegionError;
+        if (candidate) {
+          candidate.signer.close();
+          candidate.sessionKey = undefined;
+          session = undefined;
+        }
+        set({
+          waiting: permission ? "permission" : "network",
+          message: permission
+            ? "服务恢复中，等待原地区、时钟或账户权限恢复。"
+            : "服务恢复中，暂时无法核验行情、账户、存储或账本，将自动重试。",
+        });
+        const delay = Math.min(30_000, 2500 * 2 ** Math.min(4, failures++));
+        timer = setTimeout(() => void retry(sessionKey), delay);
+        timer.unref?.();
+      }
+    }
+    timer = setTimeout(() => void retry(key), 0);
+    timer.unref?.();
+  }
+  const saved = runtime?.load();
+  if (saved !== null && saved !== undefined) restore(parseRun(saved));
+  return {
+    get active() {
+      return (
+        !!renewal ||
+        state.phase === "running" ||
+        state.phase === "starting" ||
+        busy
+      );
+    },
+    stop: () => stop(),
+    shutdown() {
+      shuttingDown = true;
+      if (pendingWrite) invalidateGrant();
+      dispose();
+      clearTimeout(pendingWrite);
+      ensure(!pendingWrite, "服务器未能清理恢复记录，请检查存储");
+    },
+    async handle(input: LocalCommand): Promise<Response> {
+      try {
+        ensure(!shuttingDown, "服务正在关闭");
+        switch (input?.op) {
+          case "status":
+            return Response.json(status());
+          case "stop":
+            stop();
+            ensure(
+              !pendingWrite,
+              "后台已停止提交，但未能清除恢复记录，请检查服务器存储并再次停止",
+            );
+            return Response.json(status());
+          case "prepare":
+            return Response.json(await prepare(input));
+          case "start":
+            return Response.json(await start(input));
+          default:
+            throw new LocalFailure("无效的后台操作");
+        }
+      } catch (e) {
+        return Response.json(
+          { error: message(e, "后台请求未完成，请查看运行状态和平台授权") },
+          { status: 409 },
+        );
+      }
+    },
+  };
+}

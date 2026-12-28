@@ -1,0 +1,911 @@
+// Offline SDK integration. Inert signatures, intercepted requests, no live provider.
+import { afterEach, test, expect, vi } from "vitest";
+import { connectOKX, UnknownExecution } from "./liveWallet";
+import { NetworkPause } from "./liveNetwork";
+import { production } from "@polymarket/client";
+import { createLocalSigner } from "../../../server/session-wallet";
+const owner = "0x" + "12".repeat(20),
+  wallet = "0x24c199f82d05977f511dd217b22e76184daa12d2";
+const condition = "0x" + "ab".repeat(32),
+  outcome = BigInt("0x" + "ba".repeat(32)).toString();
+const req = {
+  assetId: outcome,
+  amount: 3,
+  maxSpend: 3.25,
+  maxPrice: 0.53,
+  version: "v1" as const,
+  negRisk: false,
+  automated: false,
+};
+const token = "11111111-1111-4111-8111-111111111111";
+const orderId = "0x" + "ef".repeat(32);
+const fill = {
+  id: token,
+  taker_order_id: orderId,
+  market: condition,
+  asset_id: outcome,
+  side: "BUY",
+  trader_side: "TAKER",
+  size: "6",
+  fee_rate_bps: "700",
+  price: "0.5",
+  status: "TRADE_STATUS_CONFIRMED",
+  match_time: "1730000000",
+  last_update: "1730000001",
+  outcome: "Up",
+  bucket_index: 0,
+  owner: token,
+  maker_address: wallet,
+  maker_orders: [],
+  transaction_hash: "0x" + "ae".repeat(32),
+};
+const exchange = Reflect.get(production, "contracts").standardExchange;
+function fixture() {
+  const events = new Map<string, () => void>();
+  const data = {
+    accounts: [owner],
+    chain: "0x89",
+    deployed: true,
+    allowance: "4000000",
+    closed: false,
+    posted: [] as Record<string, unknown>[],
+    keys: [] as Array<{
+      address: string;
+      scopes: string[];
+      valid_until: number;
+    }>,
+    relayPaths: [] as string[],
+    signatures: [] as string[],
+    paths: [] as string[],
+    fail: false,
+    db: "4000000",
+    receipt: {
+      success: true,
+      orderID: orderId,
+      status: "matched",
+      errorMsg: "",
+      makingAmount: "3",
+      takingAmount: "6",
+      tradeIDs: [token],
+    },
+    fillPages: [[{ ...fill }]],
+    reads: 0,
+  };
+  const provider = {
+    on: (k: string, f: () => void) => events.set(k, f),
+    removeListener: (k: string) => events.delete(k),
+    async request({ method, params }: { method: string; params: string[] }) {
+      if (["eth_accounts", "eth_requestAccounts"].includes(method))
+        return data.accounts;
+      if (method === "eth_chainId") return data.chain;
+      if (method === "eth_signTypedData_v4") {
+        data.signatures.push(JSON.parse(params[1]).primaryType);
+        return "0x" + "22".repeat(64) + "1b";
+      }
+      throw Error("unauthorized provider method");
+    },
+  };
+  vi.stubGlobal(
+    "window",
+    Object.assign(new EventTarget(), { okxwallet: provider }),
+  );
+  const mock = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const r = new Request(input, init),
+      path = new URL(r.url).pathname;
+    data.paths.push(path);
+    if (r.headers.has("RELAYER_API_KEY"))
+      data.relayPaths.push(new URL(r.url).origin);
+    if (path === "/auth/api-keys") return Response.json({ apiKeys: [token] });
+    if (path === "/v1/account/transactions/params")
+      return Response.json({ address: owner, nonce: "43" });
+    if (path === "/v1/account/transactions/" + token)
+      return Response.json({
+        state: "STATE_CONFIRMED",
+        transaction_id: token,
+        transaction_hash: "0x" + "ae".repeat(32),
+      });
+    if (path === "/v1/user/session-signers")
+      return Response.json({ wallet, signers: data.keys });
+    if (path === "/v1/session-signers/authorizations") {
+      const grant = await r.json();
+      data.keys.push({
+        address: grant.sessionSignerAddress,
+        scopes: grant.scopes,
+        valid_until: Number(grant.validUntil),
+      });
+      return Response.json({ status: "REGISTERED", transactionId: token });
+    }
+    if (path === "/v1/session-signers/revocations") {
+      const revoke = await r.json();
+      data.keys = data.keys.filter(
+        (k) => k.address !== revoke.sessionSignerAddress,
+      );
+      return Response.json({ status: "CONFIRMED", transactionId: token });
+    }
+    if (path === "/deployed") return Response.json({ deployed: data.deployed });
+    if (path === "/auth/api-key")
+      return Response.json({
+        apiKey: token,
+        secret: btoa("offline"),
+        passphrase: "test",
+      });
+    if (path === "/auth/ban-status/closed-only")
+      return Response.json({ closed_only: data.closed });
+    if (path === "/balance-allowance")
+      return Response.json({
+        balance: data.db,
+        allowances: { [exchange]: data.allowance },
+      });
+    if (path === "/markets-by-token/" + outcome)
+      return Response.json({ condition_id: condition });
+    if (path === "/clob-markets/" + condition)
+      return Response.json({
+        mts: 0.01,
+        nr: false,
+        fd: { r: 0.07, e: 1 },
+        t: [{ t: outcome, o: "Up" }],
+      });
+    if (path === "/order") {
+      data.posted.push(await r.json());
+      if (data.fail) throw Error("mock sensitive response");
+      return Response.json(data.receipt);
+    }
+    if (
+      path === "/data/trades" &&
+      r.method === "GET" &&
+      new URL(r.url).searchParams.get("asset_id") === outcome
+    ) {
+      const page =
+        data.fillPages[Math.min(data.reads++, data.fillPages.length - 1)];
+      if (!page) throw Error("mock private account error");
+      return Response.json({
+        count: page.length,
+        data: page,
+        limit: 100,
+        next_cursor: "LTE=",
+      });
+    }
+    throw Error("unmocked method");
+  };
+  vi.stubGlobal("fetch", mock);
+  return { data, events };
+}
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+test("real SDK codec, mocked OKX and CLOB: sign once, preflight before signature and POST", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  expect(client.balance).toBe(4);
+  const guard = vi.fn(async () => {});
+  const outcome = await client.buy(req, guard);
+  expect(outcome.status).toBe("matched");
+  expect(data.reads).toBe(0);
+  expect(guard).toHaveBeenCalledTimes(2);
+  expect(data.signatures).toEqual(["ClobAuth", "TypedDataSign"]);
+  expect(data.posted).toHaveLength(1);
+  expect(data.posted[0]).toMatchObject({
+    orderType: "FOK",
+    order: { side: "BUY", tokenId: req.assetId, signatureType: 3 },
+  });
+});
+test("refuse unrecognized deposit address or undeployed wallet without deploying", async () => {
+  const { data } = fixture();
+  await expect(connectOKX("0x" + "34".repeat(20), vi.fn())).rejects.toThrow(
+    "不匹配",
+  );
+  data.deployed = false;
+  await expect(connectOKX(wallet, vi.fn())).rejects.toThrow("未找到");
+  expect(data.paths).not.toContain("/submit");
+});
+test("a close-only owner can view and refresh the account, without granting or ordering", async () => {
+  const { data } = fixture();
+  data.closed = true;
+  const client = await connectOKX(wallet, vi.fn());
+  expect(client.closeOnly).toBe(true);
+  expect(client.balance).toBe(4);
+  expect(client.sessionAddress).toBeNull();
+  await expect(client.authorize("offline-relay")).rejects.toThrow("平仓");
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("平仓");
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("平仓");
+  data.db = "3000000";
+  await client.refresh();
+  expect(client.balance).toBe(3);
+  expect(client.closeOnly).toBe(true);
+  data.closed = false;
+  await client.refresh();
+  expect(client.closeOnly).toBe(false);
+  data.closed = true;
+  await expect(client.authorize("offline-relay")).rejects.toThrow("平仓");
+  expect(client.closeOnly).toBe(true);
+  expect(data.keys).toHaveLength(0);
+  expect(data.signatures).toEqual(["ClobAuth"]);
+  expect(data.posted).toHaveLength(0);
+});
+
+test("close-only hard-stops an active browser session and still permits revocation", async () => {
+  const { client, data, buy } = await automatic();
+  data.closed = true;
+  await expect(client.refresh()).rejects.toThrow("平仓");
+  expect(client.closeOnly).toBe(true);
+  await expect(buy()).rejects.toThrow("平仓");
+  await client.revoke();
+  expect(data.keys).toHaveLength(0);
+  expect(client.sessionAddress).toBeNull();
+  expect(data.posted).toHaveLength(0);
+});
+
+test("a close-only account cannot start a local signer", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  data.closed = true;
+  await expect(grant.connect(validUntil)).rejects.toThrow("平仓");
+  expect(data.posted).toHaveLength(0);
+  grant.close();
+});
+
+test("a restriction observed after signing still blocks dispatch", async () => {
+  const { client, data } = await automatic();
+  let count = 0;
+  await expect(
+    client.buy(autoReq, async () => {
+      if (++count === 2) {
+        data.closed = true;
+        await client.refresh().catch(() => {});
+      }
+    }),
+  ).rejects.toThrow();
+  expect(count).toBe(2);
+  expect(client.closeOnly).toBe(true);
+  expect(data.posted).toHaveLength(0);
+});
+
+test("closed-only, no session, insufficient allowance and balances cannot post", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  await expect(
+    client.buy({ ...req, automated: true }, vi.fn()),
+  ).rejects.toThrow("会话");
+  data.closed = true;
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("平仓");
+  data.closed = false;
+  await client.refresh();
+  data.allowance = "100";
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("额度");
+  data.db = "99";
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("余额");
+  expect(data.signatures).toEqual(["ClobAuth"]);
+  expect(data.posted).toHaveLength(0);
+});
+test("disconnection after signature but before dispatch halts a pending FOK", async () => {
+  const { data, events } = fixture();
+  const stop = vi.fn();
+  const client = await connectOKX(wallet, stop);
+  let n = 0;
+  await expect(
+    client.buy(req, async () => {
+      if (++n === 2) events.get("accountsChanged")!();
+    }),
+  ).rejects.toThrow();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(data.posted).toHaveLength(0);
+  expect(data.signatures).toEqual(["ClobAuth", "TypedDataSign"]);
+});
+test("an ambiguous network failure is never retried, raw contents stay private", async () => {
+  const { data } = fixture();
+  data.fail = true;
+  const client = await connectOKX(wallet, vi.fn());
+  const e = await client.buy(req, vi.fn()).catch((e) => e);
+  expect(e).toBeInstanceOf(UnknownExecution);
+  expect(e.message).not.toContain("sensitive");
+  expect(data.posted).toHaveLength(1);
+});
+test("CLOB-only session uses its own signer offline and can be revoked", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  const saved: string[] = [];
+  await client.authorize("offline-relay", (addr) => {
+    expect(data.keys).toHaveLength(0);
+    saved.push(addr);
+  });
+  expect(saved).toEqual([client.sessionAddress]);
+  expect(client.validUntil).toBeGreaterThan(Date.now() / 1000);
+  expect(data.keys).toHaveLength(1);
+  expect(data.keys[0].scopes).toEqual(["CLOB"]);
+  expect(data.keys[0].address).toBe(client.sessionAddress?.toLowerCase());
+  expect(data.relayPaths.length).toBeGreaterThan(0);
+  expect(new Set(data.relayPaths)).toEqual(
+    new Set(["https://relayer-v2.polymarket.com"]),
+  );
+  const res = await client.buy({ ...req, automated: true }, vi.fn());
+  expect(res.status).toEqual("matched");
+  expect(data.reads).toBe(1);
+  expect(data.posted).toHaveLength(1);
+  expect(data.signatures).toEqual(["ClobAuth", "Batch"]);
+  await client.revoke();
+  expect(data.keys).toHaveLength(0);
+  expect(client.validUntil).toBeNull();
+  expect(client.sessionAddress).toBeNull();
+  await expect(
+    client.buy({ ...req, automated: true }, vi.fn()),
+  ).rejects.toThrow("会话");
+  expect(data.posted).toHaveLength(1);
+});
+
+async function automatic() {
+  const { data, events } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  await client.authorize("offline-relay");
+  return {
+    data,
+    events,
+    client,
+    buy: (maxSpend = req.maxSpend) =>
+      client.buy({ ...req, automated: true, maxSpend }, vi.fn()),
+  };
+}
+
+function interrupt(path: string, reply: () => Response | Promise<Response>) {
+  const mock = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      return new URL(request.url).pathname === path ? reply() : mock(request);
+    },
+  );
+  return () => vi.stubGlobal("fetch", mock);
+}
+
+test.each([408, 429, 503])(
+  "a temporary read failure (HTTP %i) pauses only browser session checks",
+  async (status) => {
+    const { client, data, buy } = await automatic();
+    const reset = interrupt(
+      "/balance-allowance",
+      () => new Response("private", { status }),
+    );
+    const err = await client.refresh().catch((e) => e);
+    expect(err).toBeInstanceOf(NetworkPause);
+    expect(err.message).not.toContain("private");
+    await expect(buy()).rejects.toBeInstanceOf(NetworkPause);
+    await expect(client.buy(req, vi.fn())).rejects.toThrow("未提交");
+    expect(data.posted).toHaveLength(0);
+    reset();
+    await client.refresh();
+    expect(client.sessionAddress?.toLowerCase()).toBe(data.keys[0].address);
+    expect(data.posted).toHaveLength(0);
+  },
+);
+
+test.each([
+  new TypeError("failed to fetch"),
+  new DOMException("timeout", "TimeoutError"),
+])("a native GET failure (%s) pauses before signing", async (error) => {
+  const { data, buy } = await automatic();
+  interrupt("/markets-by-token/" + outcome, () => {
+    throw error;
+  });
+  await expect(buy()).rejects.toBeInstanceOf(NetworkPause);
+  expect(data.posted).toHaveLength(0);
+});
+
+test("an SDK GET deadline on the account read can pause", async () => {
+  const { client, data } = await automatic();
+  vi.useFakeTimers();
+  const pending = vi.fn(() => new Promise<Response>(() => {}));
+  interrupt("/balance-allowance", pending);
+  const paused = expect(client.refresh()).rejects.toBeInstanceOf(NetworkPause);
+  await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
+  await vi.advanceTimersByTimeAsync(6100);
+  await paused;
+  expect(data.posted).toHaveLength(0);
+});
+
+test.each(["closed", "revoked", "HTTP 403", "allowance", "disconnect"])(
+  "a GET outage cannot mask %s",
+  async (failure) => {
+    const { events, data, client, buy } = await automatic();
+    if (failure === "allowance") data.allowance = "1";
+    if (failure === "revoked") data.keys = [];
+    if (failure === "closed") data.closed = true;
+    if (failure === "HTTP 403")
+      interrupt(
+        "/v1/user/session-signers",
+        () => new Response("private", { status: 403 }),
+      );
+    interrupt(
+      failure === "allowance"
+        ? "/auth/ban-status/closed-only"
+        : "/balance-allowance",
+      () => {
+        if (failure === "disconnect") events.get("disconnect")!();
+        throw new TypeError("private");
+      },
+    );
+    const error = await buy().catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(NetworkPause);
+    expect(error.message).not.toContain("private");
+    if (failure === "revoked" || failure === "disconnect")
+      expect(client.validUntil).toBeNull();
+    expect(data.posted).toHaveLength(0);
+  },
+);
+
+test.each([1, 2])(
+  "a read-only guard interruption at check %i stays distinguishable before POST",
+  async (at) => {
+    const { client, data } = await automatic();
+    let check = 0;
+    await expect(
+      client.buy(autoReq, async () => {
+        if (++check === at) throw new NetworkPause();
+      }),
+    ).rejects.toBeInstanceOf(NetworkPause);
+    expect(check).toBe(at);
+    expect(data.posted).toHaveLength(0);
+  },
+);
+
+test("unclassified or spoofed guard exceptions never imply an outage", async () => {
+  const { client, data } = await automatic();
+  for (const error of [
+    new TypeError("private"),
+    Object.assign(Error("private"), { name: "NetworkPause" }),
+  ]) {
+    await expect(
+      client.buy(autoReq, async () => {
+        throw error;
+      }),
+    ).rejects.toThrow("未提交");
+  }
+  expect(data.posted).toHaveLength(0);
+});
+
+test("an outage at dispatch is never a resumable read failure", async () => {
+  const { buy } = await automatic();
+  const post = vi.fn(() => {
+    throw new TypeError("failed to fetch");
+  });
+  interrupt("/order", post);
+  await expect(buy()).rejects.toBeInstanceOf(UnknownExecution);
+  expect(post).toHaveBeenCalledOnce();
+});
+
+test("a post-dispatch confirmation failure preserves the accepted order ID", async () => {
+  const { buy, data } = await automatic();
+  interrupt("/data/trades", () => new Response("", { status: 503 }));
+  expect(await buy()).toEqual({ status: "submitted", orderId });
+  expect(data.posted).toHaveLength(1);
+});
+
+test("a manual connection with no active trading session still fails closed offline", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  interrupt("/balance-allowance", () => {
+    throw new TypeError("private");
+  });
+  await expect(client.refresh()).rejects.toThrow("账户核验失败");
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("未提交");
+  expect(data.posted).toHaveLength(0);
+});
+
+test("fee-adjusted automatic principal must match before signature or POST", async () => {
+  const { data, buy } = await automatic();
+  await expect(buy(3)).rejects.toThrow();
+  expect(data.posted).toHaveLength(0);
+  expect(data.reads).toBe(0);
+});
+
+test("an automatic FOK requires every execution to be confirmed for that order", async () => {
+  const { data, buy } = await automatic();
+  const first = { ...fill, size: "4" };
+  const second = {
+    ...fill,
+    size: "2.000000",
+    id: "22222222-2222-4222-8222-222222222222",
+  };
+  data.receipt.tradeIDs.push(second.id);
+  data.fillPages = [
+    [first, { ...second, status: "MINED" }],
+    [first, second, { ...fill, id: "unrelated", taker_order_id: "other" }],
+  ];
+  vi.useFakeTimers();
+  const result = buy();
+  await vi.waitFor(() => expect(data.reads).toBe(1), { interval: 10 });
+  await vi.advanceTimersByTimeAsync(1800);
+  expect(await result).toEqual({ status: "matched", orderId });
+  expect(data.reads).toBe(2);
+  expect(data.posted).toHaveLength(1);
+});
+
+test("a queued order can be identified by the taker order ID after placement", async () => {
+  const { data, buy } = await automatic();
+  Object.assign(data.receipt, {
+    status: "delayed",
+    makingAmount: "0",
+    takingAmount: "0",
+    tradeIDs: [],
+  });
+  data.fillPages.unshift([]);
+  vi.useFakeTimers();
+  const result = buy();
+  await vi.waitFor(() => expect(data.reads).toBe(1), { interval: 10 });
+  await vi.advanceTimersByTimeAsync(1800);
+  expect(await result).toEqual({ status: "matched", orderId });
+  expect(data.reads).toBe(2);
+  expect(data.posted).toHaveLength(1);
+});
+
+test.each(["failed", "partial", "duplicate", "asset", "order", "read error"])(
+  "an unverifiable automatic fill (%s) retains the accepted ID without reposting",
+  async (reason) => {
+    const { data, buy } = await automatic();
+    const row = data.fillPages[0][0];
+    if (reason === "failed") {
+      row.size = "4";
+      data.fillPages[0].push({
+        ...fill,
+        id: "second",
+        size: "2",
+        status: "FAILED",
+      });
+    }
+    if (reason === "partial") data.receipt.makingAmount = "2.999999";
+    if (reason === "duplicate") data.fillPages[0].push(row);
+    if (reason === "asset") row.asset_id = String(BigInt(outcome) + 1n);
+    if (reason === "order") row.taker_order_id = "other";
+    if (reason === "read error") data.fillPages = [];
+    expect(await buy()).toEqual({ status: "submitted", orderId });
+    expect(data.posted).toHaveLength(1);
+  },
+);
+
+test("a missing execution waits at most 25 seconds and never repeats the POST", async () => {
+  const { data, buy } = await automatic();
+  data.receipt.tradeIDs.push("absent");
+  vi.useFakeTimers();
+  const result = buy();
+  await vi.waitFor(() => expect(data.reads).toBe(1), { interval: 10 });
+  await vi.advanceTimersByTimeAsync(1600);
+  await vi.waitFor(() => expect(data.reads).toBe(2), { interval: 10 });
+  await vi.advanceTimersByTimeAsync(23410);
+  expect(await result).toEqual({ status: "submitted", orderId });
+  const reads = data.reads;
+  expect(reads).toBeGreaterThan(1);
+  expect(reads).toBeLessThanOrEqual(17);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(data.reads).toBe(reads);
+  expect(data.posted).toHaveLength(1);
+});
+
+test("disconnect while checking fills stops further reads without losing the ID", async () => {
+  const { data, events, buy } = await automatic();
+  data.fillPages = [[]];
+  vi.useFakeTimers();
+  const result = buy();
+  await vi.waitFor(() => expect(data.reads).toBe(1), { interval: 10 });
+  await vi.advanceTimersByTimeAsync(100);
+  events.get("accountsChanged")!();
+  expect(await result).toEqual({ status: "submitted", orderId });
+  expect(data.reads).toBe(1);
+  expect(data.posted).toHaveLength(1);
+});
+
+test("recovery revokes only the exact CLOB key for this owner", async () => {
+  const { data } = fixture();
+  const session = "0x" + "ab".repeat(20);
+  data.keys.push({
+    address: session,
+    scopes: ["ALL"],
+    valid_until: Math.floor(Date.now() / 1000) + 1000,
+  });
+  const client = await connectOKX(wallet, vi.fn());
+  await expect(client.revokeStored(session, "offline-relay")).rejects.toThrow(
+    "未找到",
+  );
+  expect(data.signatures).toEqual(["ClobAuth"]);
+  data.keys[0].scopes = ["CLOB"];
+  await client.revokeStored(session, "offline-relay");
+  expect(data.keys).toHaveLength(0);
+  expect(data.signatures).toEqual(["ClobAuth", "Batch"]);
+});
+test("session signer fails closed after external revocation or scope change", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  await expect(client.authorize("0x" + "ac".repeat(32))).rejects.toThrow(
+    "私钥",
+  );
+  expect(data.relayPaths).toHaveLength(0);
+  await client.authorize("offline-relay");
+  data.keys[0].scopes = ["ALL"];
+  await expect(
+    client.buy({ ...req, automated: true }, vi.fn()),
+  ).rejects.toThrow("授权");
+  expect(client.validUntil).toBeNull();
+  expect(data.posted).toHaveLength(0);
+  await expect(
+    client.buy({ ...req, automated: true }, vi.fn()),
+  ).rejects.toThrow("会话");
+});
+test("wrong network or no consent before dispatch is fail-closed", async () => {
+  const { data } = fixture();
+  data.chain = "0x1";
+  await expect(connectOKX(wallet, vi.fn())).rejects.toThrow("Polygon");
+  expect(data.paths).toHaveLength(0);
+  data.chain = "0x89";
+  const client = await connectOKX(wallet, vi.fn());
+  await expect(
+    client.buy(req, async () => {
+      throw Error("simulated stop");
+    }),
+  ).rejects.toThrow();
+  expect(data.signatures).toEqual(["ClobAuth"]);
+  expect(data.posted).toHaveLength(0);
+});
+
+test("blocked recovery storage prevents grant dispatch", async () => {
+  const { data } = fixture();
+  const client = await connectOKX(wallet, vi.fn());
+  await expect(
+    client.authorize("offline-relay", () => {
+      throw Error("storage disabled");
+    }),
+  ).rejects.toThrow();
+  expect(data.keys).toHaveLength(0);
+  expect(client.sessionAddress).toBeNull();
+  expect(client.validUntil).toBeNull();
+  client.close();
+});
+
+const autoReq = { ...req, automated: true };
+async function externalGrant() {
+  const { data, events } = fixture();
+  const ownerWallet = await connectOKX(wallet, vi.fn());
+  const grant = await createLocalSigner(owner, wallet);
+  const recorded = vi.fn();
+  await ownerWallet.authorize("offline-relay", recorded, grant.address);
+  expect(recorded).toHaveBeenCalledWith(grant.address);
+  expect(data.keys).toEqual([
+    {
+      address: grant.address.toLowerCase(),
+      scopes: ["CLOB"],
+      valid_until: ownerWallet.validUntil,
+    },
+  ]);
+  expect(ownerWallet.sessionAddress).toBe(grant.address);
+  expect(JSON.parse(JSON.stringify(grant))).toEqual({ address: grant.address });
+  return {
+    data,
+    events,
+    grant,
+    ownerWallet,
+    validUntil: ownerWallet.validUntil!,
+  };
+}
+
+test("owner grants only to the Node public address, Node trades after browser closes", async () => {
+  const { data, grant, ownerWallet, validUntil } = await externalGrant();
+  await expect(ownerWallet.buy(autoReq, vi.fn())).rejects.toThrow("会话");
+  ownerWallet.close();
+  vi.stubGlobal("window", undefined);
+  const count = data.paths.length,
+    relayCount = data.relayPaths.length;
+  const upstream = fetch;
+  const callers = new Set<string>();
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const caller = request.headers.get("POLY_ADDRESS");
+      if (caller) callers.add(caller.toLowerCase());
+      expect(request.redirect).toBe("error");
+      expect(request.credentials).toBe("omit");
+      return upstream(request);
+    },
+  );
+  const client = await grant.connect(validUntil);
+  expect(client.validUntil).toBe(validUntil);
+  expect(client.sessionAddress).toBe(grant.address);
+  expect(client.owner.toLowerCase()).toBe(owner);
+  expect(client.wallet.toLowerCase()).toBe(wallet);
+  expect(client.balance).toBe(4);
+  await expect(client.buy(req, vi.fn())).rejects.toThrow("自动单");
+  await expect(client.authorize("fake-relay")).rejects.toThrow();
+  await expect(client.revoke()).rejects.toThrow();
+  await expect(
+    client.revokeStored(grant.address, "fake-relay"),
+  ).rejects.toThrow();
+  await expect(grant.connect(validUntil)).rejects.toThrow("已使用");
+  const guard = vi.fn(async () => {});
+  expect(await client.buy(autoReq, guard)).toEqual({
+    status: "matched",
+    orderId,
+  });
+  expect(guard).toHaveBeenCalledTimes(2);
+  expect(callers).toEqual(new Set([grant.address.toLowerCase()]));
+  expect(data.posted).toHaveLength(1);
+  expect(data.reads).toBe(1);
+  expect(data.signatures).toEqual(["ClobAuth", "Batch"]);
+  expect(data.paths.slice(count)).not.toContain("/v1/user/session-signers");
+  expect(data.relayPaths.length).toBe(relayCount);
+  grant.close();
+  expect(client.validUntil).toBeNull();
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("断开");
+  expect(data.posted).toHaveLength(1);
+});
+
+test("owner confirms only a matching active CLOB grant and can revoke it after restart", async () => {
+  const { data, ownerWallet, grant } = await externalGrant();
+  data.keys[0].scopes = ["ALL"];
+  await expect(ownerWallet.refresh()).rejects.toThrow("授权");
+  expect(ownerWallet.validUntil).toBeNull();
+  data.keys[0].scopes = ["CLOB"];
+  grant.close();
+  ownerWallet.close();
+  const again = await connectOKX(wallet, vi.fn());
+  await again.revokeStored(grant.address, "offline-relay");
+  expect(data.keys).toHaveLength(0);
+  expect(data.posted).toHaveLength(0);
+});
+
+test("the granting page can revoke a local session directly", async () => {
+  const { data, ownerWallet, grant } = await externalGrant();
+  grant.close();
+  await ownerWallet.revoke();
+  expect(data.keys).toHaveLength(0);
+  expect(ownerWallet.sessionAddress).toBeNull();
+  expect(ownerWallet.validUntil).toBeNull();
+});
+
+test("Node validates both supported Deposit Wallet deployments, refuses unrelated wallets and addresses before login", async () => {
+  const { data } = fixture();
+  const beaconWallet = "0xC9F11F70c330c76864b6cb8F730d9DCA4c4e6531";
+  const first = await createLocalSigner(owner, wallet),
+    second = await createLocalSigner(owner, beaconWallet);
+  expect(first.address).not.toBe(second.address);
+  first.close();
+  second.close();
+  await expect(
+    first.connect(Math.floor(Date.now() / 1000) + 5000),
+  ).rejects.toThrow("关闭");
+  for (const value of [
+    owner,
+    "0x" + "35".repeat(20),
+    "0x" + "00".repeat(20),
+    "invalid",
+  ]) {
+    await expect(createLocalSigner(owner, value)).rejects.toThrow();
+  }
+  expect(data.paths).toHaveLength(0);
+  const w = await connectOKX(wallet, vi.fn());
+  for (const value of [owner, wallet, "0x" + "00".repeat(20), "", "invalid"]) {
+    await expect(w.authorize("offline-relay", vi.fn(), value)).rejects.toThrow(
+      "地址无效",
+    );
+  }
+  expect(data.keys).toHaveLength(0);
+});
+
+test("the local session fails closed on expiry, closed-only, insufficient collateral or missing allowance", async () => {
+  const { data, grant, ownerWallet, validUntil } = await externalGrant();
+  ownerWallet.close();
+  const client = await grant.connect(validUntil);
+  data.closed = true;
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("平仓");
+  data.closed = false;
+  expect(client.closeOnly).toBe(true);
+  await client.refresh();
+  expect(client.closeOnly).toBe(false);
+  data.allowance = "0";
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("额度");
+  data.allowance = "4000000";
+  data.db = "200";
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("余额");
+  data.db = "4000000";
+  vi.useFakeTimers();
+  vi.setSystemTime(validUntil * 1000);
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("过期");
+  expect(data.posted).toHaveLength(0);
+  grant.close();
+});
+
+test("invalid or stale grant lifetimes cannot log in as a session", async () => {
+  const { data } = fixture();
+  const now = Math.floor(Date.now() / 1000);
+  for (const value of [0, NaN, now, now + 150.5, now + 181 * 86400]) {
+    const grant = await createLocalSigner(owner, wallet);
+    await expect(grant.connect(value)).rejects.toThrow("期限");
+  }
+  expect(data.paths).toHaveLength(0);
+});
+
+test("loss of CLOB permission refuses a Node order before signing", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  const upstream = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname === "/balance-allowance")
+        return new Response("mock private error", { status: 403 });
+      return upstream(request);
+    },
+  );
+  const guard = vi.fn();
+  await expect(client.buy(autoReq, guard)).rejects.toThrow("未提交");
+  expect(guard).not.toHaveBeenCalled();
+  expect(data.posted).toHaveLength(0);
+  client.close();
+});
+
+test("temporary account outages do not change Node wallet failure handling", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  interrupt(
+    "/balance-allowance",
+    () => new Response("private", { status: 503 }),
+  );
+  await expect(client.refresh()).rejects.toThrow("账户核验失败");
+  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("未提交");
+  expect(data.posted).toHaveLength(0);
+  grant.close();
+});
+
+test("Node stop interrupts an order even after signature, before HTTP POST", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  let count = 0;
+  await expect(
+    client.buy(autoReq, async () => {
+      if (++count === 2) grant.close();
+    }),
+  ).rejects.toThrow();
+  expect(count).toBe(2);
+  expect(data.posted).toHaveLength(0);
+  expect(client.validUntil).toBeNull();
+});
+
+test("an ambiguous Node order is never re-sent and raises the shared UnknownExecution", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  data.fail = true;
+  await expect(client.buy(autoReq, vi.fn())).rejects.toBeInstanceOf(
+    UnknownExecution,
+  );
+  expect(data.posted).toHaveLength(1);
+  grant.close();
+});
+
+test("a fully failed set of trade receipts is not presumed filled", async () => {
+  const { data, buy } = await automatic();
+  data.fillPages[0][0].status = "TRADE_STATUS_FAILED";
+  expect(await buy()).toEqual({ status: "rejected", orderId });
+  expect(data.posted).toHaveLength(1);
+});
+test.each([401, 403, 451])(
+  "an explicit API refusal (%i) is not an unknown execution",
+  async (status) => {
+    const { buy } = await automatic();
+    const deny = vi.fn(() => Response.json({ error: "denied" }, { status }));
+    interrupt("/order", deny);
+    await expect(buy()).resolves.toMatchObject({ status: "rejected" });
+    expect(deny).toHaveBeenCalledOnce();
+  },
+);
+test.each([401, 403, 503])(
+  "Node credential invalidation requires a definitive unauthorized response (%s)",
+  async (status) => {
+    const { data, grant, validUntil } = await externalGrant();
+    const client = await grant.connect(validUntil);
+    interrupt("/balance-allowance", () =>
+      Response.json({ error: "denied" }, { status }),
+    );
+    await expect(client.refresh()).rejects.toThrow();
+    expect(client.validUntil).toBe(status === 401 ? null : validUntil);
+    expect(data.posted).toHaveLength(0);
+    grant.close();
+  },
+);

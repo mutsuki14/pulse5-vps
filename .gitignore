@@ -1,0 +1,17 @@
+node_modules
+dist/
+.sites-runtime/
+.local/
+.env*
+.wrangler/
+*.log
+.pulse/
+*.sqlite*
+*.key
+*.enc
+*.pem
+*.tar.*
+*.zip
+.openai/
+.DS_Store
+!release/pulse5-linux.tar.gz

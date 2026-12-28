@@ -1,0 +1,216 @@
+// Real packaged server and SQLite. Refuse all upstream requests except a
+// simulated PushPlus acknowledgement. Never create an order or grant.
+import assert from "node:assert/strict";
+import { createServer } from "node:net";
+import { spawn, execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { openVault } from "../selfhost/vault.mjs";
+
+const root = mkdtempSync(join(tmpdir(), "pulse5-linux-"));
+const state = join(root, ".pulse");
+const keyFile = join(root, "recovery.key");
+const script = join(root, "vps.mjs");
+const mock = join(root, "offline.mjs");
+const token = "S".repeat(32);
+const server = createServer();
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const port = server.address().port;
+await new Promise((resolve) => server.close(resolve));
+const url = "http://127.0.0.1:" + port;
+let proc,
+  log = "",
+  cookie = "";
+const children = new Set();
+async function boot(mode = "1", duplicate = false) {
+  const child = spawn(process.execPath, ["--import", mock, script], {
+    env: {
+      PULSE_DATA_DIR: root,
+      CREDENTIALS_DIRECTORY: root,
+      PULSE_PORT: String(port),
+      PULSE_RECOVER_SIGNER: mode,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.add(child);
+  child.on("exit", () => children.delete(child));
+  child.stdout.on("data", (x) => {
+    log += String(x);
+  });
+  child.stderr.on("data", (x) => {
+    log += String(x);
+  });
+  if (duplicate) {
+    assert.equal((await once(child, "exit"))[0], 1);
+    return;
+  }
+  proc = child;
+  for (let n = 0; n < 100; n++) {
+    if (proc.exitCode !== null)
+      throw Error("Startup failed: " + log.slice(-230));
+    try {
+      const r = await fetch(url + "/_pulse/health", {
+        signal: AbortSignal.timeout(500),
+      });
+      if (r.ok && (await r.json()).ok === true) return;
+    } catch {}
+    await delay(60);
+  }
+  throw Error("Startup timeout");
+}
+async function shutdown(signal = "SIGTERM") {
+  const done = once(proc, "exit");
+  proc.kill(signal);
+  const [code, why] = await done;
+  if (signal === "SIGKILL") assert.equal(why, signal);
+  else assert.equal(code, 0);
+}
+async function login() {
+  const key = readFileSync(join(state, "local-key.txt"), "utf8").trim();
+  const res = await fetch(url + "/_pulse/login", {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      Origin: url,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({ key, next: "/live" }),
+  });
+  assert.equal(res.status, 303);
+  cookie = res.headers.get("set-cookie").split(";")[0];
+  assert(!cookie.includes(key));
+  const page = await (
+    await fetch(url + "/live", { headers: { cookie } })
+  ).text();
+  assert.match(page, /meta name="pulse-vps" content="1"/);
+  assert.match(page, /meta name="pulse-private"/);
+  const path = page.match(/src="(\/assets\/index-[^"]+\.js)"/)?.[1];
+  assert(path);
+  assert.equal((await fetch(url + path, { headers: { cookie } })).status, 200);
+}
+const post = (body, path = "vps", headers = {}) =>
+  fetch(url + "/api/live/" + path, {
+    method: "POST",
+    headers: {
+      Origin: url,
+      cookie,
+      "Content-Type": "application/json",
+      "X-Pulse5": "1",
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+const get = async (path = "vps") => (await post({ op: "status" }, path)).json();
+try {
+  execFileSync("sha256sum", ["--check", "--strict", "release/SHA256SUMS"]);
+  execFileSync("tar", ["-xzf", "release/pulse5-linux.tar.gz", "-C", root]);
+  writeFileSync(keyFile, randomBytes(32), { mode: 0o400 });
+  writeFileSync(
+    mock,
+    `globalThis.fetch=async(url,init)=>{
+  if(url==="https://www.pushplus.plus/send" && JSON.parse(init.body).token==="S".repeat(32))return Response.json({code:200});
+  throw Error("Unexpected network"); };`,
+  );
+  await boot();
+  assert.equal((await post({ op: "status" })).status, 401);
+  assert.match(
+    await (await fetch(url + "/live")).text(),
+    /sudo pulse5 admin-key/,
+  );
+  await login();
+  assert.equal(
+    (await post({ op: "status" }, "vps", { Origin: "https://example.com" }))
+      .status,
+    403,
+  );
+  assert.equal(
+    (await post({ op: "status" }, "vps", { "X-Pulse5": "0" })).status,
+    403,
+  );
+  assert.equal((await post({ op: "xxx" })).status, 400);
+  assert.equal((await get()).recoverSigner, true);
+  const save = await post({
+    op: "save",
+    token,
+    enabled: false,
+    service: true,
+    alert: true,
+    trade: false,
+  });
+  assert.equal(save.status, 200);
+  assert(!(await save.text()).includes(token));
+  assert(!readFileSync(join(state, "pushplus.enc")).includes(token));
+  assert.equal((await post({ op: "test" })).status, 200);
+  assert.match((await get()).push.lastResult, /已受理/);
+  await boot("1", true);
+  assert.equal((await get("background")).phase, "idle");
+  await shutdown("SIGKILL");
+  const vault = openVault(state, keyFile)("execution");
+  const now = Math.floor(Date.now() / 1000);
+  const record = {
+    version: 1,
+    owner: "0x" + "1".repeat(40),
+    wallet: "0x" + "2".repeat(40),
+    address: "0x" + "3".repeat(40),
+    country: "JP",
+    plan: {
+      source: "gate",
+      mode: "strict",
+      daily: 1500,
+      limit: 5200,
+      stakes: Array(8).fill(100),
+    },
+    started: now - 650,
+    previousClock: now,
+    end: now - 20,
+    lastOrder: Math.floor(now / 300) * 300 - 300,
+    spent: 124,
+  };
+  vault.save(record);
+  await boot();
+  assert.equal((await post({ op: "status" })).status, 401);
+  await login();
+  assert.equal((await get()).push.configured, true);
+  assert.equal((await get("background")).waiting, "authorization");
+  assert.equal((await get("background")).spent, 124);
+  await shutdown();
+  assert.equal(vault.load().spent, 124);
+  await boot("0");
+  await login();
+  assert.equal((await get()).recoverSigner, false);
+  assert.equal((await get("background")).waiting, "authorization");
+  writeFileSync(join(state, "stop.request"), "");
+  proc.kill("SIGUSR2");
+  for (let i = 0; i < 40 && existsSync(join(state, "stop.request")); i++)
+    await delay(50);
+  assert.equal(vault.load(), null);
+  assert.equal((await get("background")).phase, "stopped");
+  assert.equal((await post({ op: "clear" })).status, 200);
+  await shutdown();
+  await boot();
+  await login();
+  assert.equal((await get("background")).phase, "idle");
+  assert.equal((await get()).push.configured, false);
+  await shutdown();
+  assert(!log.includes(token));
+  assert(
+    !log.includes(readFileSync(join(state, "local-key.txt"), "utf8").trim()),
+  );
+  console.log(
+    "VPS package passed: authentication, locked assets, one process, mock PushPlus, encrypted data, crash, renewal, stop and reboot",
+  );
+} finally {
+  for (const p of children) p.kill("SIGKILL");
+  rmSync(root, { recursive: true, force: true });
+}

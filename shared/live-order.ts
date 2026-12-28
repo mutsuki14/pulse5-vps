@@ -1,0 +1,264 @@
+import type { ReviewVenue } from "./api";
+import type { LiveMarket } from "./live-market";
+import { slot, type Mode, type Round, type Direction } from "./pulse";
+
+// Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
+export type Limits = { cost: number; daily: number; limit: number };
+export type Sequence = {
+  step: number;
+  status: "ready" | "settling" | "locked";
+  // An assumption belongs to strategy sizing only, never the exchange receipt.
+  assumed?: boolean;
+  canReconcile?: boolean;
+  cycled?: boolean;
+  revision: string;
+  t?: number;
+  side?: Direction;
+  winner?: Direction;
+};
+export type OrderIntent = Limits & {
+  account?: string;
+  step?: number;
+  revision?: string;
+  stakes?: number[];
+  cycleAfterEight?: true;
+  t: number;
+  venue: ReviewVenue;
+  mode: Mode;
+  side: Direction;
+  automated: boolean;
+  requireAI: boolean;
+  conditionId: string;
+  assetId: string;
+  price: number;
+  amount: number;
+  shares: number;
+  version: LiveMarket["version"];
+  negRisk: boolean;
+};
+export type OrderRow = Pick<
+  OrderIntent,
+  "t" | "venue" | "mode" | "side" | "price" | "shares" | "cost"
+> & {
+  id: string;
+  step?: number;
+  assumed?: boolean;
+  winner?: Direction | null;
+  status:
+    "reserved" | "aborted" | "unknown" | "matched" | "submitted" | "rejected";
+  orderId: string | null;
+};
+export function isUncertainReceipt(status: OrderRow["status"]) {
+  return (
+    status === "unknown" || status === "submitted" || status === "reserved"
+  );
+}
+export function assumesFill(
+  status: OrderRow["status"],
+  t: number,
+  now: number,
+) {
+  // A reservation may still be in flight until its finish window closes.
+  return (
+    isUncertainReceipt(status) && (status !== "reserved" || now >= t + 300)
+  );
+}
+export type Ledger = { rows: OrderRow[]; today: number; sequence?: Sequence };
+export function cents(s: string) {
+  const match = /^(0|[1-9]\d{0,6})(?:\.(\d{1,2}))?$/.exec(s.trim());
+  return match
+    ? Number(match[1]) * 100 + Number((match[2] ?? "").padEnd(2, "0"))
+    : 0;
+}
+export function badLimits({ cost, daily, limit }: Limits) {
+  if (
+    ![cost, daily, limit].every(Number.isSafeInteger) ||
+    cost <= 0 ||
+    daily <= 0 ||
+    cost > 1000000000 ||
+    daily > 1000000000
+  )
+    return "请填写单笔和每日上限，最多两位小数";
+  if (cost > daily) return "每日上限不能低于单笔上限";
+  if (limit <= 0 || limit >= 10000)
+    return "每份最高买价须大于 0 且低于 100 美分";
+  return "";
+}
+const validStake = (n: unknown): n is number =>
+  typeof n === "number" &&
+  Number.isSafeInteger(n) &&
+  n >= 100 &&
+  n <= 1_000_000_000;
+
+export function badStakes(stakes: unknown, daily: number): string {
+  if (!Number.isSafeInteger(daily) || daily < 100 || daily > 1_000_000_000)
+    return "请设置有效的每日上限";
+  if (!Array.isArray(stakes) || stakes.length !== 8)
+    return "请填写全部八档本金";
+  // A sparse array must not bypass validation by skipping unset indexes.
+  for (const n of stakes) {
+    if (!validStake(n)) return "每档本金至少为 1 美元，最多两位小数";
+    if (n > daily) return "每档本金均不得超过每日上限";
+  }
+  return "";
+}
+
+function feeRate(m: LiveMarket) {
+  const f = m.fee;
+  return f &&
+    f.exponent === 1 &&
+    Number.isFinite(f.rate) &&
+    f.rate >= 0 &&
+    f.rate <= 1
+    ? f.rate
+    : null;
+}
+
+// For exponent 1 the taker fee is bounded by principal × rate.
+// Reserve a full cent for rounding without shrinking the selected principal.
+export function autoCost(principalCents: number, m: LiveMarket): number {
+  if (!validStake(principalCents)) throw Error("自动本金无效");
+  const rate = feeRate(m);
+  if (rate === null) throw Error("未能核验当前场次费率，暂停下单");
+  return principalCents + Math.ceil(principalCents * rate) + 1;
+}
+
+export function signalError(
+  r: Round | undefined | null,
+  mode: Mode,
+  now: number,
+  requireAI: boolean,
+) {
+  const elapsed = now - slot(now);
+  if (elapsed < 2) return "等待新场次的正式开局";
+  if (elapsed >= 55) return "已过开局前 55 秒，等待下一场";
+  if (!r || r.t !== slot(now) || r.source !== "live")
+    return "缺少实时开局，补录和预参考不会触发交易";
+  if (!r.picks[mode]?.side) return "策略观望，本场不下单";
+  if (!requireAI) return "";
+  if (r.ai && r.ai.status !== "support")
+    return r.ai.status === "pending"
+      ? "等待 Gemini 复核"
+      : "Gemini 未通过，本场跳过";
+  if (r.ai?.status !== "support") return "等待同一来源的 Gemini 复核通过";
+  return "";
+}
+export function validateBook(m: LiveMarket | undefined, now: number) {
+  if (
+    !m ||
+    !Number.isFinite(now) ||
+    m.t !== slot(now) ||
+    m.closesAt !== m.t + 300 ||
+    m.slug !== "btc-updown-5m-" + m.t
+  )
+    return "等待当前场次的 Polymarket 盘口";
+  if (
+    ![m.now, m.up.timestamp, m.down.timestamp].every(
+      (n) => Number.isFinite(n) && now - n <= 5 && n <= now + 2,
+    )
+  )
+    return "盘口超过 5 秒或时钟不同步，暂停下单";
+  if (feeRate(m) === null) return "未能核验当前场次费率，暂停下单";
+  return "";
+}
+export function planOrder(
+  m: LiveMarket,
+  now: number,
+  side: Direction,
+  l: Limits,
+  principalCents?: number,
+) {
+  const error = badLimits(l) || validateBook(m, now);
+  if (error) throw Error(error);
+  if (side !== 1 && side !== -1) throw Error("交易方向无效");
+  if (principalCents !== undefined && autoCost(principalCents, m) !== l.cost)
+    throw Error("本档本金或手续费已变化，请重新核对金额");
+  const b = side === 1 ? m.up : m.down;
+  const step = Math.round(Number(m.tick) * 10000);
+  // Round the user limit down, never silently allow a higher price.
+  const limit = Math.floor(l.limit / step) * step;
+  if (!limit || limit >= 10000) throw Error("最高买价低于本场最小报价单位");
+  const price = limit / 10000;
+  if (!b.asks.length || b.asks[0].price > price)
+    throw Error("卖盘为空或当前卖价超过上限");
+  // For exponent 1, taker fee <= notional * rate. Keep one extra cent for rounding.
+  const amountCents =
+    principalCents ?? Math.floor((l.cost - 1) / (1 + m.fee!.rate));
+  const amount = amountCents / 100;
+  const shares = Math.floor((amountCents * 100 * 1e6) / limit) / 1e6;
+  if (amountCents < 100 || shares < m.minSize)
+    throw Error("金额不足以覆盖最低成交额、最小份数和费用");
+  let remaining = amount,
+    estimate = 0;
+  for (const level of b.asks) {
+    if (level.price > price || remaining <= 1e-8) break;
+    const spend = Math.min(remaining, level.price * level.size);
+    estimate += spend / level.price;
+    remaining -= spend;
+  }
+  if (remaining > 1e-8) throw Error("限价内卖盘深度不足，跳过本次交易");
+  return {
+    price,
+    shares,
+    amount,
+    assetId: b.assetId,
+    conditionId: m.conditionId,
+    version: m.version,
+    negRisk: m.negRisk,
+    estimate,
+  };
+}
+export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
+  if (
+    i.t !== m.t ||
+    [now, m.now].some(
+      (clock) =>
+        !Number.isFinite(clock) || clock - i.t < 2 || clock - i.t >= 55,
+    )
+  )
+    throw Error("场次或交易时间窗口已变化");
+  let principalCents: number | undefined;
+  if (i.automated === true) {
+    const { account, revision, step, stakes } = i;
+    if (
+      i.requireAI !== false ||
+      (i.cycleAfterEight !== undefined && i.cycleAfterEight !== true) ||
+      typeof account !== "string" ||
+      !/^[0-9a-f]{64}$/.test(account) ||
+      typeof revision !== "string" ||
+      (revision !== "" &&
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
+          revision,
+        )) ||
+      typeof step !== "number" ||
+      !Number.isSafeInteger(step) ||
+      step < 1 ||
+      step > 8 ||
+      !stakes ||
+      badStakes(stakes, i.daily)
+    )
+      throw Error("自动交易账户、档位或本金设置无效");
+    principalCents = stakes[step - 1];
+  } else if (
+    i.automated !== false ||
+    i.account !== undefined ||
+    i.revision !== undefined ||
+    i.step !== undefined ||
+    i.cycleAfterEight !== undefined ||
+    i.stakes !== undefined
+  ) {
+    throw Error("交易模式或档位参数不匹配");
+  }
+  const next = planOrder(m, now, i.side, i, principalCents);
+  for (const k of [
+    "price",
+    "shares",
+    "amount",
+    "assetId",
+    "conditionId",
+    "version",
+    "negRisk",
+  ] as const) {
+    if (next[k] !== i[k]) throw Error("场次、费用或限价发生变化，已停止提交");
+  }
+}

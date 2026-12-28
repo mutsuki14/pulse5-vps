@@ -1,0 +1,445 @@
+import type { LiveBook, LiveLevel, LiveMarket } from "../shared/live-market";
+
+const GAMMA = "https://gamma-api.polymarket.com/events?slug=";
+const BOOK = "https://clob.polymarket.com/book?token_id=";
+const INVALID = "市场或盘口数据不完整，已暂停实盘";
+const STALE = "盘口已过期或时间不一致，请刷新";
+const TICKS = ["0.1", "0.01", "0.001", "0.0001"] as const;
+type RecordValue = Record<string, unknown>;
+
+export class MarketError extends Error {
+  override name = "MarketError";
+  constructor(
+    message: string,
+    readonly retryable = false,
+  ) {
+    super(message);
+  }
+}
+function ensure(ok: unknown, message = INVALID): asserts ok {
+  if (!ok) throw new MarketError(message);
+}
+function record(x: unknown) {
+  ensure(x && typeof x === "object" && !Array.isArray(x));
+  return x as RecordValue;
+}
+function pair(x: unknown): unknown[] {
+  if (typeof x === "string") {
+    try {
+      x = JSON.parse(x);
+    } catch {
+      throw new MarketError("Gamma 场次的合约标识或方向格式异常");
+    }
+  }
+  ensure(Array.isArray(x) && x.length === 2 && x[0] !== x[1]);
+  return x;
+}
+function decimal(x: unknown) {
+  ensure(
+    typeof x === "number" || (typeof x === "string" && /^\d+(\.\d+)?$/.test(x)),
+  );
+  const n = Number(x);
+  ensure(Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER);
+  return n;
+}
+function asset(x: unknown) {
+  ensure(
+    typeof x === "string" &&
+      /^[1-9]\d{0,77}$/.test(x) &&
+      BigInt(x) < 2n ** 256n,
+  );
+  return x;
+}
+function matches(x: unknown, time: number) {
+  return typeof x === "string" && Date.parse(x) === time * 1000;
+}
+function schedule(m: RecordValue): LiveMarket["fee"] {
+  if (m.feesEnabled === false) return { rate: 0, exponent: 1, takerOnly: true };
+  if (m.feeSchedule == null) return null;
+  const f = record(m.feeSchedule);
+  const rate = decimal(f.rate),
+    exponent = decimal(f.exponent);
+  ensure(rate <= 1 && exponent <= 10 && typeof f.takerOnly === "boolean");
+  return { rate, exponent, takerOnly: f.takerOnly };
+}
+
+// The outcome label and the trading identifier at the SAME array index are a pair.
+// Gamma may supply both fields. Only market.version selects the trading protocol.
+function identify(data: unknown, slug: string, t: number) {
+  ensure(
+    Array.isArray(data) && data.length === 1,
+    "未找到唯一的 BTC 五分钟场次",
+  );
+  const e = record(data[0]);
+  ensure(Array.isArray(e.markets) && e.markets.length === 1);
+  const m = record(e.markets[0]);
+  ensure(
+    e.slug === slug &&
+      m.slug === slug &&
+      matches(e.startTime, t) &&
+      matches(m.eventStartTime, t) &&
+      matches(m.endDate, t + 300) &&
+      matches(e.endDate, t + 300),
+    "场次时间不匹配，暂停实盘",
+  );
+  {
+    const rules = record(m.cryptoMarketConfig);
+    ensure(
+      m.resolutionSource ===
+        "https://data.chain.link/streams/btc-usd-twap-60s-streams" &&
+        rules.asset === "btc" &&
+        rules.duration === "5m" &&
+        rules.twapEnabled === true &&
+        rules.twapLookbackSeconds === 60,
+      "BTC 五分钟事件结算规则有变，请在 Polymarket 核对",
+    );
+  }
+  ensure(
+    [e, m].every(
+      (x) =>
+        x.active === true &&
+        x.closed === false &&
+        x.archived !== true &&
+        x.tradingEligible !== false &&
+        x.pendingDeployment !== true &&
+        x.deploying !== true,
+    ) &&
+      m.enableOrderBook === true &&
+      m.acceptingOrders === true &&
+      e.enableOrderBook !== false &&
+      (!m.resolutionStatus || m.resolutionStatus === "active") &&
+      !m.umaResolutionStatus,
+    "本场暂不接受交易",
+  );
+  ensure(
+    typeof m.negRisk === "boolean" &&
+      (e.negRisk == null || e.negRisk === m.negRisk),
+  );
+  const conditionId = m.conditionId;
+  ensure(
+    typeof conditionId === "string" &&
+      /^0x[0-9a-f]{64}$/i.test(conditionId) &&
+      !/^0x0+$/i.test(conditionId),
+  );
+  const version = m.version ?? "v1";
+  ensure(
+    (version === "v1" || version === "v2") &&
+      (e.version == null || e.version === version),
+    "不支持此市场协议",
+  );
+  const outcomes = pair(m.outcomes);
+  ensure(outcomes.includes("Up") && outcomes.includes("Down"));
+  const ids = pair(version === "v2" ? m.positionIds : m.clobTokenIds).map(
+    asset,
+  );
+  const minSize = decimal(m.orderMinSize);
+  ensure(minSize > 0);
+  return {
+    conditionId,
+    version,
+    minSize,
+    negRisk: m.negRisk,
+    fee: schedule(m),
+    upId: ids[outcomes.indexOf("Up")],
+    downId: ids[outcomes.indexOf("Down")],
+  } as const;
+}
+
+function depth(data: unknown, highest: boolean): LiveLevel[] {
+  ensure(Array.isArray(data) && data.length <= 10_000);
+  const seen = new Set<number>();
+  const levels = data.map((raw) => {
+    const row = record(raw);
+    const price = decimal(row.price),
+      size = decimal(row.size);
+    ensure(price > 0 && price < 1 && size > 0 && !seen.has(price));
+    seen.add(price);
+    return { price, size };
+  });
+  levels.sort((a, b) => (highest ? b.price - a.price : a.price - b.price));
+  return levels;
+}
+
+function readBook(
+  data: unknown,
+  assetId: string,
+  m: ReturnType<typeof identify>,
+) {
+  const b = record(data);
+  ensure(
+    b.asset_id === assetId &&
+      typeof b.market === "string" &&
+      b.market.toLowerCase() === m.conditionId.toLowerCase() &&
+      (b.version == null || b.version === m.version) &&
+      b.neg_risk === m.negRisk &&
+      decimal(b.min_order_size) === m.minSize,
+    "盘口和当前场次不匹配",
+  );
+  const tick = TICKS.find((v) => v === String(b.tick_size));
+  ensure(tick, "不支持盘口报价精度");
+  const stamp = decimal(b.timestamp);
+  ensure(Number.isSafeInteger(stamp), STALE);
+  const timestamp = stamp > 1e12 ? stamp / 1000 : stamp;
+  const bids = depth(b.bids, true),
+    asks = depth(b.asks, false);
+  ensure(
+    !bids.length || !asks.length || bids[0].price < asks[0].price,
+    "盘口买卖价冲突",
+  );
+  const book: LiveBook = { assetId, timestamp, bids, asks };
+  return { tick, book };
+}
+
+// Only public Polymarket reads. Never expose response bodies, arbitrary error
+// text, request headers, the caller's network address or local filesystem paths.
+function networkFailure(name: string, e: unknown, expired: boolean) {
+  const err = e as { name?: string; cause?: { code?: string }; code?: string };
+  const code = err?.cause?.code || err?.code || "";
+  if (
+    expired ||
+    err?.name === "TimeoutError" ||
+    err?.name === "AbortError" ||
+    /TIMEOUT|TIMEDOUT/.test(code)
+  )
+    return new MarketError(name + "连接超时，请检查网络", true);
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN")
+    return new MarketError(
+      name + "域名解析失败（DNS），请检查本机网络",
+      code === "EAI_AGAIN",
+    );
+  if (
+    /CERT|TLS|SSL|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE/.test(code)
+  )
+    return new MarketError(
+      name + "证书验证失败（TLS），请检查系统时间和受信任证书",
+    );
+  if (
+    code === "ECONNREFUSED" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENETUNREACH"
+  )
+    return new MarketError(name + "连接失败，请检查网络和防火墙");
+  if (code === "ECONNRESET" || code === "UND_ERR_SOCKET")
+    return new MarketError(name + "连接中断，请重试", true);
+  return new MarketError(
+    "读取 Polymarket 行情失败（" + name + "网络异常）",
+    true,
+  );
+}
+async function get(
+  url: string,
+  name: string,
+  deadline: number,
+  ids?: string[],
+): Promise<unknown> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new MarketError(name + "请求超时");
+  const signal = AbortSignal.timeout(Math.min(6000, remaining));
+  try {
+    const response = await fetch(url, {
+      method: ids ? "POST" : "GET",
+      credentials: "omit",
+      redirect: "error",
+      signal,
+      headers: {
+        Accept: "application/json",
+        "Cache-Control": "no-cache",
+        ...(ids ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(ids
+        ? { body: JSON.stringify(ids.map((token_id) => ({ token_id }))) }
+        : {}),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      const status = response.status;
+      const reason =
+        status === 429
+          ? "请求频率过高，请稍后刷新"
+          : [401, 403, 451].includes(status)
+            ? "访问被拒绝，请核对平台权限"
+            : status === 404
+              ? "未找到当前市场或盘口"
+              : "公开行情暂不可用";
+      throw new MarketError(
+        name + reason + "（HTTP " + status + "）",
+        status === 408 || status >= 500,
+      );
+    }
+    const reader = response.body?.getReader();
+    if (!reader) throw new MarketError(name + "未返回数据", true);
+    const decoder = new TextDecoder();
+    let count = 0,
+      text = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        count += value.byteLength;
+        ensure(count <= 1_500_000, name + "响应过大，已停止读取");
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      // Do not let an error during cleanup obscure the upstream failure.
+      await reader.cancel().catch(() => {});
+    }
+    if (/^\s*</.test(text))
+      throw new MarketError(
+        name + "返回网页，未收到公开行情数据，请检查访问权限",
+      );
+    try {
+      return JSON.parse(text + decoder.decode());
+    } catch {
+      throw new MarketError(name + "返回的数据格式异常，未获得有效 JSON", true);
+    }
+  } catch (e) {
+    if (e instanceof MarketError) throw e;
+    throw networkFailure(name, e, signal.aborted);
+  }
+}
+
+type EventInfo = ReturnType<typeof identify>;
+// Reuse ONLY validated public event metadata in the display poll for up to
+// ten seconds. All order checks fetch the event again. Books are never cached.
+let displayEvent: { t: number; at: number; info: EventInfo } | undefined;
+async function currentEvent(
+  slug: string,
+  t: number,
+  deadline: number,
+  display: boolean,
+) {
+  if (
+    display &&
+    displayEvent?.t === t &&
+    Date.now() >= displayEvent.at &&
+    Date.now() - displayEvent.at < 10000
+  )
+    return displayEvent.info;
+  let data;
+  try {
+    data = await get(GAMMA + slug, "Gamma 场次", deadline);
+  } catch (e) {
+    if (!(e instanceof MarketError && e.retryable)) throw e;
+    data = [
+      await get(
+        "https://gamma-api.polymarket.com/events/slug/" + slug,
+        "Gamma 场次详情",
+        deadline,
+      ),
+    ];
+  }
+  const info = identify(data, slug, t);
+  if (display) displayEvent = { t, at: Date.now(), info };
+  return info;
+}
+
+function checkBooks(
+  up: ReturnType<typeof readBook>,
+  down: ReturnType<typeof readBook>,
+  t: number,
+  now: number,
+  started: number,
+) {
+  ensure(up.tick === down.tick, "两侧报价精度不一致，请刷新");
+  const elapsed = (Date.now() - started) / 1000;
+  const received = now + (started % 1000) / 1000 + elapsed;
+  ensure(elapsed >= 0 && elapsed <= 15 && received < t + 300, STALE);
+  const a = up.book.timestamp,
+    b = down.book.timestamp;
+  ensure(
+    a <= received + 2 && b <= received + 2,
+    "CLOB 盘口时间超前，请开启本机自动校时",
+  );
+  if (
+    a < t ||
+    b < t ||
+    received - a > 5 ||
+    received - b > 5 ||
+    Math.abs(a - b) > 2
+  )
+    throw new MarketError(STALE, true);
+  return {
+    now: Math.floor(received),
+    tick: up.tick,
+    up: up.book,
+    down: down.book,
+  };
+}
+
+async function currentBooks(
+  m: EventInfo,
+  t: number,
+  now: number,
+  started: number,
+  deadline: number,
+) {
+  const ids = [m.upId, m.downId];
+  try {
+    const results = await Promise.allSettled(
+      ids.map(async (id, i) =>
+        readBook(
+          await get(
+            BOOK + id,
+            i === 0 ? "CLOB 上涨盘口" : "CLOB 下跌盘口",
+            deadline,
+          ),
+          id,
+          m,
+        ),
+      ),
+    );
+    // A hard failure (permission, rate limit, identity mismatch) wins over
+    // any simultaneous network failure. Never mix data across attempts.
+    const failures = results.filter((r) => r.status === "rejected");
+    for (const f of failures)
+      if (!(f.reason instanceof MarketError && f.reason.retryable))
+        throw f.reason;
+    const [up, down] = results;
+    if (up.status === "rejected") throw up.reason;
+    if (down.status === "rejected") throw down.reason;
+    return checkBooks(up.value, down.value, t, now, started);
+  } catch (e) {
+    if (!(e instanceof MarketError && e.retryable) || Date.now() >= deadline)
+      throw e;
+    // The batch endpoint is a public order-book read. It may return the two
+    // sides in reverse order, so match by asset and validate each condition.
+    const batch = await get(
+      "https://clob.polymarket.com/books",
+      "CLOB 双边盘口",
+      deadline,
+      ids,
+    );
+    ensure(Array.isArray(batch) && batch.length === 2, "CLOB 双边盘口不完整");
+    const [up, down] = ids.map((id) =>
+      readBook(
+        batch.find((row) => row?.asset_id === id),
+        id,
+        m,
+      ),
+    );
+    return checkBooks(up, down, t, now, started);
+  }
+}
+export async function loadLiveMarket(
+  now: number,
+  display = false,
+): Promise<LiveMarket> {
+  ensure(Number.isSafeInteger(now) && now >= 1e9 && now < 1e10, STALE);
+  const started = Date.now(),
+    deadline = started + 15000,
+    t = Math.floor(now / 300) * 300;
+  const slug = "btc-updown-5m-" + t;
+  const m = await currentEvent(slug, t, deadline, display);
+  const books = await currentBooks(m, t, now, started, deadline);
+  return {
+    t,
+    closesAt: t + 300,
+    slug,
+    conditionId: m.conditionId,
+    version: m.version,
+    minSize: m.minSize,
+    negRisk: m.negRisk,
+    fee: m.fee,
+    ...books,
+  };
+}
