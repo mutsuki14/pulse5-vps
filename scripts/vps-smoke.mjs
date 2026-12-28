@@ -126,11 +126,35 @@ try {
   );
   await boot();
   assert.equal((await post({ op: "status" })).status, 401);
+  assert.equal((await post({ op: "check" }, "update")).status, 401);
   assert.match(
     await (await fetch(url + "/live")).text(),
     /sudo pulse5 admin-key/,
   );
   await login();
+  assert.equal(
+    (
+      await post({ op: "check" }, "update", {
+        Origin: "https://external.invalid",
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await post({ op: "apply" }, "update", { "X-Pulse5": "0" })).status,
+    403,
+  );
+  assert.equal(
+    (await post({ op: "check", url: "file:///tmp" }, "update")).status,
+    400,
+  );
+  assert.equal(
+    (await post({ op: "apply", version: "1.0.0" }, "update")).status,
+    400,
+  );
+  const updateInfo = await get("update");
+  assert.match(updateInfo.current, /^\d+\.\d+\.\d+$/);
+  assert.equal(updateInfo.phase, "unavailable");
   assert.equal(
     (await post({ op: "status" }, "vps", { Origin: "https://example.com" }))
       .status,

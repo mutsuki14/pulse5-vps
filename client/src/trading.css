@@ -865,3 +865,72 @@
     display: none;
   }
 }
+
+.vp-update {
+  border-top: 1px solid var(--edge);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-top: 10px;
+  margin-top: 4px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.vp-version,
+.vp-release {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  color: var(--soft);
+}
+.vp-version svg {
+  width: 16px;
+  height: 16px;
+  margin-right: -5px;
+}
+.vp-version b {
+  color: var(--white);
+  font: 550 14px var(--mono);
+}
+.vp-version [role="status"] {
+  color: var(--cyan);
+}
+.vp-version [role="status"].vp-failed {
+  color: var(--gold);
+}
+.vp-version small {
+  font-size: 13px;
+}
+.vp-release {
+  justify-content: space-between;
+  background: #0b111a;
+  border-radius: 8px;
+  padding: 11px 14px;
+}
+.vp-release p {
+  white-space: pre-wrap;
+}
+.vp-release a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.vp-release svg {
+  width: 14px;
+  height: 14px;
+}
+.vp-update .pm-button {
+  font-size: 14px;
+  min-height: 36px;
+  padding: 6px 12px;
+}
+@media (max-width: 540px) {
+  .vp-version small,
+  .vp-version svg {
+    display: none;
+  }
+  .vp-update .vp-controls {
+    gap: 12px;
+  }
+}

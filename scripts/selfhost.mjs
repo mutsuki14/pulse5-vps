@@ -101,6 +101,7 @@ export async function buildSelfhost(html, last, vpsOnly = false) {
   }
   for (const name of [
     "vps.mjs",
+    "update-client.mjs",
     "vault.mjs",
     "pushplus.mjs",
     "web.mjs",
@@ -125,6 +126,7 @@ export async function buildSelfhost(html, last, vpsOnly = false) {
       __LAST_ROUND__: JSON.stringify(last),
     },
   });
+  await writeFile("dist/vps/VERSION", await readFile("release/VERSION"));
   if (vpsOnly) return;
   const guide = await readFile("selfhost/guide.md");
   for (const [system, ext] of [

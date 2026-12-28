@@ -1,4 +1,4 @@
-name: Alpine 3.24
+name: Linux VPS
 on:
   push:
     branches: [main]
@@ -9,6 +9,7 @@ on:
       - release/**
       - scripts/alpine-smoke.sh
       - scripts/web-smoke.mjs
+      - scripts/update-*
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,3 +27,13 @@ jobs:
           persist-credentials: false
       - name: Install, recover and authenticate on Alpine 3.24
         run: bash scripts/alpine-smoke.sh
+  systemd:
+    if: github.repository == 'mutsuki14/pulse5-vps' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check and install the exact public release in a disposable VM
+        run: bash scripts/update-systemd-smoke.sh

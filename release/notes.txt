@@ -1,0 +1,1 @@
+Linux VPS 管理页新增 GitHub 版本检查和一键更新。更新前备份配置和交易记录，启动检查失败时回退程序。支持 Alpine、Debian 和 Ubuntu。

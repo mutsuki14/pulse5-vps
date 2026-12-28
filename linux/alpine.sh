@@ -33,7 +33,7 @@ alpine_users() {
 }
 alpine_services() {
   local name
-  for name in pulse5 pulse5-web pulse5-renew; do
+  for name in pulse5 pulse5-web pulse5-renew pulse5-update; do
     install -m 0755 "linux/openrc/$name" "/etc/init.d/$name"
   done
   install -m 0755 linux/openrc/prepare linux/openrc/renew-loop /usr/local/lib/pulse5/

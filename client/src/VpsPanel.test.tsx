@@ -68,12 +68,14 @@ it.each([true, false])(
       "PushPlus 通知",
       "已开启",
       "服务与推送",
+      "检查更新",
       recoverSigner ? "核验后自动执行" : "等待原账户授权",
     ])
       expect(html).toContain(phrase);
     expect(html).not.toMatch(/终端窗口|本机后台/);
     tag(false);
     expect(render()).not.toContain("PushPlus 通知");
+    expect(render()).not.toContain("检查更新");
     expect(render()).not.toContain("任务绑定地区");
     cache.clear();
   },

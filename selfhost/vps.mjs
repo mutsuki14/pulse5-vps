@@ -11,6 +11,7 @@ import { createPushPlus } from "./pushplus.mjs";
 import { openDatabase } from "./sqlite.mjs";
 import { createBackground } from "./background.mjs";
 import worker from "./worker.mjs";
+import { updateCommand } from "./update-client.mjs";
 
 async function start() {
   process.umask(0o077);
@@ -37,7 +38,8 @@ async function start() {
   const execution = vault("execution");
   const push = createPushPlus(vault("pushplus"));
   const since = Math.floor(Date.now() / 1000);
-  async function manage(input) {
+  async function manage(input, update = false) {
+    if (update) return updateCommand(input);
     try {
       const status = await push.command(input);
       return Response.json({ since, recoverSigner, push: status });

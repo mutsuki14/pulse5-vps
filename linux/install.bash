@@ -80,11 +80,13 @@ install -d -m 0755 /usr/local/bin
 install -m 0755 linux/pulse5 /usr/local/bin/pulse5
 install -d -m 0755 /usr/local/lib/pulse5
 install -m 0755 linux/public.sh /usr/local/lib/pulse5/public.sh
-install -m 0644 linux/services.sh /usr/local/lib/pulse5/services.sh
+install -m 0644 linux/services.sh linux/update-*.mjs /usr/local/lib/pulse5/
+install -m 0755 linux/update-apply.sh /usr/local/lib/pulse5/
+install -d -m 0700 -o root -g root /var/lib/pulse5-update
 if [[ $openrc == yes ]]; then
   alpine_services
 else
-  install -m 0644 linux/pulse5.service linux/pulse5-web.service linux/pulse5-renew.service linux/pulse5-renew.timer /etc/systemd/system/
+  install -m 0644 linux/pulse5-update.service linux/pulse5.service linux/pulse5-web.service linux/pulse5-renew.service linux/pulse5-renew.timer /etc/systemd/system/
 fi
 prev=$(readlink -f "$app/current" || true)
 switch_release(){ ln -s "$1" "$app/next.$$"; mv -Tf "$app/next.$$" "$app/current"; }
@@ -104,6 +106,15 @@ restart_backend(){
 }
 if restart_backend; then
   echo 'Pulse5 后台已启动。'
+  service_enable pulse5-update
+  service_restart pulse5-update
+  for i in {1..15}; do
+    if service_running pulse5-update && [[ -S /run/pulse5-update/manager.sock ]]; then break; fi
+    sleep 1
+  done
+  if ! service_running pulse5-update || [[ ! -S /run/pulse5-update/manager.sock ]]; then
+    die '后台已启动，但更新服务不可用，请检查 pulse5 logs。'
+  fi
   if service_enabled pulse5-web; then
     service_restart pulse5-web
     if [[ $openrc == yes && -f "$cfg/web/managed" ]]; then renew_schedule on; fi

@@ -238,7 +238,7 @@ async function handle(req, env, ctx) {
       ))
   )
     return fail(403);
-  if (path === "/api/live/vps") {
+  if (path === "/api/live/vps" || path === "/api/live/update") {
     if (!post || !env.VPS) return fail(404);
     const body = await req.text();
     if (body.length > 1024) return fail(413);
@@ -248,6 +248,7 @@ async function handle(req, env, ctx) {
     } catch {
       return fail(400);
     }
+    if (path === "/api/live/update") return env.VPS(input, true);
     if (!input || !["status", "save", "clear", "test"].includes(input.op))
       return fail(400);
     return env.VPS(input);

@@ -13,6 +13,7 @@ docker run --rm --init -i "${mounts[@]}" -w /src alpine:3.24 sh -ec '
   echo "rc_pulse5_need=\"!localmount\"" >> /etc/rc.conf
   echo "rc_pulse5_web_need=\"!localmount\"" >> /etc/rc.conf
   echo "rc_pulse5_renew_need=\"!localmount\"" >> /etc/rc.conf
+  echo "rc_pulse5_update_need=\"!localmount\"" >> /etc/rc.conf
   openrc default </dev/null
   sh install.sh </dev/null
   exec /bin/bash -se -o pipefail
@@ -39,11 +40,11 @@ pulse5 restart
 wait_for healthy
 
 # Only the backend is running. Never send a signal to the OpenRC supervisor.
-old=$(pidof node)
+old=$(rc-service pulse5 worker_pid)
 [[ $old =~ ^[0-9]+$ && $(awk '/^Uid:/{print $3}' "/proc/$old/status") == "$(id -u pulse5)" ]]
 kill -KILL "$old"
 recovered() {
-  [[ $(pidof node) != "$old" ]] && healthy
+  [[ $(rc-service pulse5 worker_pid) != "$old" ]] && healthy
 }
 wait_for recovered
 
@@ -110,6 +111,7 @@ password=$(openssl rand -hex 24)
 printf '%s\n' "$password" | python3 /tmp/wizard.py passwd
 wait_for login_page
 check_login "$password"
+source scripts/update-smoke.sh
 # Check the renewal service lifecycle, without creating an ACME account.
 touch "$web/managed"
 rc-update add pulse5-renew default
@@ -145,6 +147,7 @@ rc-service pulse5 start
 wait_for healthy
 rc-service pulse5 stop
 
+rc-service pulse5-update stop
 # Exercise the packaged Unix-socket transport and authenticated API directly.
 node scripts/vps-smoke.mjs
 node scripts/web-smoke.mjs

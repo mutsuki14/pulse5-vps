@@ -73,12 +73,12 @@ service_status() {
 service_logs() {
   if [[ $openrc == yes ]]; then
     if [[ -r /var/log/messages ]]; then
-      { grep -E 'pulse5(-web|-renew)?(\[[0-9]+\])?:' /var/log/messages || :; } | tail -n 80
+      { grep -E 'pulse5(-web|-renew|-update)?(\[[0-9]+\])?:' /var/log/messages || :; } | tail -n 80
     else
-      logread | { grep -E 'pulse5(-web|-renew)?(\[[0-9]+\])?:' || :; } | tail -n 80
+      logread | { grep -E 'pulse5(-web|-renew|-update)?(\[[0-9]+\])?:' || :; } | tail -n 80
     fi
   else
-    journalctl -u pulse5.service -u pulse5-web.service -u pulse5-renew.service -n 80 --no-pager
+    journalctl -u pulse5.service -u pulse5-web.service -u pulse5-renew.service -u pulse5-update.service -n 80 --no-pager
   fi
 }
 as_backend() {

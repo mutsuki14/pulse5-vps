@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { LockKeyhole, RefreshCw, SlidersHorizontal, Radio } from "lucide-react";
 import { dateTime } from "./ui";
+import { VpsUpdate } from "./VpsUpdate";
 import {
   publicVps,
   vpsCommand,
@@ -98,6 +99,7 @@ export function VpsPanel({
           {query.error.message}
         </p>
       )}
+      <VpsUpdate recoverSigner={data?.recoverSigner} />
       <div id="vp-settings" hidden={!expanded}>
         {expanded && data && (
           <div className="vp-sheet">

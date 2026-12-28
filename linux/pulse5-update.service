@@ -1,0 +1,29 @@
+[Unit]
+Description=Pulse5 local release manager
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/opt/pulse5/current/node /usr/local/lib/pulse5/update-service.mjs
+RuntimeDirectory=pulse5-update
+RuntimeDirectoryMode=0755
+StateDirectory=pulse5-update
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=yes
+LimitCORE=0
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

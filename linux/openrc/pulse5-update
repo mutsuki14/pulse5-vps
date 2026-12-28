@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+description="Pulse5 local release manager"
+supervisor=supervise-daemon
+command=/opt/pulse5/current/node
+command_args="/usr/local/lib/pulse5/update-service.mjs"
+directory=/
+umask=0077
+respawn_delay=10
+respawn_max=0
+output_logger="logger -t pulse5-update -p daemon.info"
+error_logger="logger -t pulse5-update -p daemon.err"
+
+depend() {
+  need localmount
+  use logger
+  after pulse5 pulse5-web networking
+}
+start_pre() {
+  install -d -m 0755 -o root -g root /run/pulse5-update
+}
