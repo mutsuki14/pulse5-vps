@@ -1,3 +1,4 @@
+import { checkManagementSession } from "./managementSession";
 import { onVps, vpsLogin, vpsStop } from "./vps";
 import { useQuery } from "@tanstack/react-query";
 import type { LocalCommand, LocalState, LocalTicket } from "@shared/background";
@@ -17,9 +18,12 @@ export async function localCommand<T extends LocalCommand>(
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(body.op === "start" ? 95000 : 15000),
   }).catch(() => null);
+  checkManagementSession(res?.status);
   if (res?.status === 401)
     throw Error(
-      onVps() ? vpsLogin : "本机登录已过期，请在终端输入 O 并按回车重新打开。",
+      onVps()
+        ? vpsLogin()
+        : "本机登录已过期，请在终端输入 O 并按回车重新打开。",
     );
   const data = await res?.json().catch(() => null);
   if (!data || !res?.ok)

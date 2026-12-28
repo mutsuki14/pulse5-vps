@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { LockKeyhole, RefreshCw, SlidersHorizontal, Radio } from "lucide-react";
 import { dateTime } from "./ui";
 import {
+  publicVps,
   vpsCommand,
   recoveryText,
   vpsQueryKey,
@@ -113,8 +114,14 @@ export function VpsPanel({
               <details>
                 <summary>登录与紧急停止</summary>
                 <p className="pm-meta">
-                  通过 SSH 隧道访问 <code>127.0.0.1:8787</code>。在 VPS 上执行{" "}
-                  <code>sudo pulse5 admin-key</code> 获取管理密钥。
+                  {publicVps() ? (
+                    "使用配置好的 HTTPS 地址、用户名和密码访问工作台。管理登录自然过期不会停止后台任务。"
+                  ) : (
+                    <>
+                      通过 SSH 隧道访问 <code>127.0.0.1:8787</code>。在 VPS
+                      上执行 <code>sudo pulse5 admin-key</code> 获取管理密钥。
+                    </>
+                  )}
                 </p>
                 <p className="pm-meta">
                   可在 VPS 上执行 <code>sudo pulse5 stop</code>{" "}

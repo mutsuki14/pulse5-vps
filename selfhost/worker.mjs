@@ -70,6 +70,7 @@ button{margin-top:18px;border:none;background:#49e2bd;color:#092420;font-weight:
     {
       status: invalid ? 401 : 200,
       headers: {
+        ...(!logout ? { "X-Pulse-Login": "1" } : {}),
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy":
           "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",

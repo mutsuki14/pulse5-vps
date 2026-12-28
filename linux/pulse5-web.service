@@ -1,0 +1,43 @@
+[Unit]
+Description=Pulse5 HTTPS management gateway
+Wants=network-online.target pulse5.service
+After=network-online.target pulse5.service
+ConditionPathExists=/etc/pulse5/web/endpoint.env
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=pulse5-web
+SupplementaryGroups=pulse5
+WorkingDirectory=/opt/pulse5/current/app
+ExecStart=/opt/pulse5/current/node /opt/pulse5/current/app/web.mjs
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/pulse5/web/endpoint.env
+LoadCredential=login.json:/etc/pulse5/web/login.json
+LoadCredential=fullchain.pem:/etc/pulse5/web/fullchain.pem
+LoadCredential=privkey.pem:/etc/pulse5/web/privkey.pem
+LoadCredential=local-key.txt:/var/lib/pulse5/.pulse/local-key.txt
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+UMask=0077
+LimitCORE=0
+MemoryMax=384M
+TasksMax=64
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -36,7 +36,7 @@
     "build": "node scripts/build.mjs",
     "build:vps": "node scripts/build.mjs --vps",
     "package:vps": "pnpm build:vps && bash scripts/package-vps.sh",
-    "test:vps": "node --test selfhost/*.test.mjs && node scripts/vps-smoke.mjs",
+    "test:vps": "node --test selfhost/*.test.mjs && node scripts/vps-smoke.mjs && node scripts/web-smoke.mjs",
     "check": "tsc --noEmit",
     "test": "vitest run",
     "smoke": "node scripts/smoke.mjs && node scripts/gemini-smoke.mjs && node scripts/venue-review-smoke.mjs && node scripts/auto-smoke.mjs && node scripts/web-run-smoke.mjs && node scripts/selfhost-smoke.mjs && node scripts/background-smoke.mjs"

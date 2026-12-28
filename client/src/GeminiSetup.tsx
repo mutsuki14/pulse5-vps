@@ -1,3 +1,4 @@
+import { checkManagementSession } from "./lib/managementSession";
 import { useEffect, useId, useRef, useState } from "react";
 import { ExternalLink, KeyRound } from "lucide-react";
 import { dateTime } from "./ui";
@@ -93,6 +94,7 @@ export function GeminiSetup({
       const request = fetch("/api/gemini", options);
       delete options.body;
       const res = await request;
+      checkManagementSession(res.status);
       const data = await res.json().catch(() => null);
       if (controller.signal.aborted) return;
       if (!res.ok) {

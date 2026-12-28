@@ -2518,3 +2518,13 @@ tbody tr:hover .more {
 footer .private-install{display:inline-flex;align-items:center;gap:6px;margin-left:auto;color:var(--sub)}
 footer .private-install:hover{color:var(--up)}
 @media(max-width:660px){footer .private-install{margin-left:0}}
+
+.session-expired {
+  max-width: 420px;
+  margin: 12vh auto 0;
+  padding: clamp(22px, 6vw, 36px);
+}
+.session-expired b { color: var(--up); }
+.session-expired h1 { margin: 24px 0 8px; font-size: 24px; }
+.session-expired p { color: var(--sub); line-height: 1.7; }
+.session-expired a { display: block; margin-top: 24px; text-align: center; }

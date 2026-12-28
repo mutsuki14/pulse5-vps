@@ -185,7 +185,11 @@ export function createLocalServer(
         res.end("本机请求被拒绝或服务暂不可用");
       };
       try {
-        const port = server.address().port;
+        // A second, filesystem-protected Unix listener is private to the
+        // Linux HTTPS service. TCP clients must always be loopback peers.
+        const addr = server.address();
+        const ipc = !!vps && typeof addr === "string";
+        const port = ipc ? 8787 : addr.port;
         const host = HOST + ":" + port,
           local = "http://" + host,
           internal = "https://" + host;
@@ -194,7 +198,7 @@ export function createLocalServer(
         const site = h["sec-fetch-site"];
         const post = req.method === "POST";
         if (
-          req.socket.remoteAddress !== HOST ||
+          (!ipc && req.socket.remoteAddress !== HOST) ||
           h.host !== host ||
           req.headersDistinct.host?.length !== 1 ||
           (origin !== undefined && origin !== local) ||

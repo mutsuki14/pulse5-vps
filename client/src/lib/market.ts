@@ -1,3 +1,4 @@
+import { checkManagementSession } from "./managementSession";
 import {
   useMutation,
   useQuery,
@@ -30,6 +31,7 @@ async function request<T>(url: string, payload?: unknown): Promise<T> {
           body: JSON.stringify(payload),
         }),
   });
+  checkManagementSession(result.status);
   if (!result.ok) throw Error("请求失败 " + result.status);
   return result.json();
 }
@@ -38,6 +40,7 @@ function archive() {
   if (!replay)
     replay = (async () => {
       const result = await fetch(__REPLAY__, { credentials: "same-origin" });
+      checkManagementSession(result.status);
       if (!result.ok || !result.body) throw Error("无法获取历史数据");
       const bytes = await result.arrayBuffer();
       const rows: Round[] = await (

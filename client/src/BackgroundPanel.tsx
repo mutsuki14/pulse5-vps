@@ -1,4 +1,4 @@
-import { onVps, vpsStop } from "./lib/vps";
+import { onVps, vpsStop, publicVps } from "./lib/vps";
 import { useState } from "react";
 import { CircleStop, Monitor, Radio } from "lucide-react";
 import type { LocalState } from "@shared/background";
@@ -85,7 +85,7 @@ export function BackgroundPanel({
         <span>
           {failed
             ? vps
-              ? "无法确定 VPS 任务状态。请检查 SSH 隧道。" + vpsStop
+              ? "无法确定 VPS 任务状态，请检查连接。" + vpsStop
               : "无法确定后台是否仍在运行。请在终端输入 O 回车重新登录，或输入 S 回车停止交易。"
             : state?.message}
         </span>
@@ -180,7 +180,12 @@ export function BackgroundPanel({
               ? "可关闭浏览器。任务使用启动时确认的设置，工作台中的改动不会更改本次交易。"
               : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
-          <>断开 SSH 或关闭电脑不会停止 VPS 上的任务。{vpsStop}</>
+          <>
+            {publicVps()
+              ? "关闭浏览器或电脑不会停止 VPS 上的任务。"
+              : "断开 SSH 或关闭电脑不会停止 VPS 上的任务。"}
+            {vpsStop}
+          </>
         ) : (
           <>
             请保持电脑开机、联网且不休眠，保留终端窗口。终端输入 <kbd>S</kbd>{" "}

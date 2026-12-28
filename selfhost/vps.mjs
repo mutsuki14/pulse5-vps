@@ -1,7 +1,7 @@
 // Linux entry point. The private admin gateway and the automatic trader share
 // one process and one SQLite directory lock. No interactive terminal is needed.
 import { once } from "node:events";
-import { existsSync, lstatSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -46,28 +46,48 @@ async function start() {
     }
   }
   let controller;
-  const server = createLocalServer(
-    worker,
-    app,
-    db,
-    key,
-    null,
-    () => ({
-      get active() {
-        return controller?.active ?? true;
-      },
-      stop() {
-        controller?.stop();
-      },
-      handle(input) {
-        return controller?.handle(input) ?? new Response(null, { status: 503 });
-      },
-    }),
-    manage,
-  );
+  const listener = () =>
+    createLocalServer(
+      worker,
+      app,
+      db,
+      key,
+      null,
+      () => ({
+        get active() {
+          return controller?.active ?? true;
+        },
+        stop() {
+          controller?.stop();
+        },
+        handle(input) {
+          return (
+            controller?.handle(input) ?? new Response(null, { status: 503 })
+          );
+        },
+      }),
+      manage,
+    );
+  const server = listener();
   // Bind before restoring. A port conflict must never start a second trader.
   server.listen({ host: "127.0.0.1", port, exclusive: true });
   await once(server, "listening");
+  let bridge;
+  if (process.env.RUNTIME_DIRECTORY) {
+    // The public gateway uses only this socket, never an unverified TCP
+    // listener. A failure here does not prevent local access or recovery.
+    const path = join(process.env.RUNTIME_DIRECTORY, "console.sock");
+    try {
+      if (existsSync(path) && lstatSync(path).isSocket()) unlinkSync(path);
+      bridge = listener();
+      bridge.listen(path);
+      await once(bridge, "listening");
+      chmodSync(path, 0o660);
+    } catch {
+      if (bridge?.listening) bridge.close();
+      console.error("公网管理服务连接失败，本机服务继续运行。");
+    }
+  }
   const stopFile = join(dir, "stop.request");
   const clearStop = () => {
     execution.save(null);
@@ -112,6 +132,7 @@ async function start() {
     clearInterval(poll);
     clearInterval(watchdog);
     push.close();
+    bridge?.close();
     // Restart is distinct from the operator's Stop action.
     try {
       controller.shutdown();

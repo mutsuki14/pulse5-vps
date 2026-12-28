@@ -99,7 +99,14 @@ export async function buildSelfhost(html, last, vpsOnly = false) {
     await mkdir(dest.slice(0, dest.lastIndexOf("/")), { recursive: true });
     await writeFile(dest, bytes);
   }
-  for (const name of ["vps.mjs", "vault.mjs", "pushplus.mjs"])
+  for (const name of [
+    "vps.mjs",
+    "vault.mjs",
+    "pushplus.mjs",
+    "web.mjs",
+    "web-credentials.mjs",
+    "web-login.mjs",
+  ])
     await writeFile("dist/vps/" + name, await readFile("selfhost/" + name));
   await bundle({
     entryPoints: ["server/worker.ts"],

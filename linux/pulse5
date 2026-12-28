@@ -3,6 +3,7 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 state=/var/lib/pulse5/.pulse
 case "${1:-help}" in
+  public|public-off|public-status|passwd) exec /usr/local/lib/pulse5/public.sh "$@" ;;
   status) systemctl status --no-pager pulse5.service ;;
   logs) journalctl -u pulse5.service -n 80 --no-pager ;;
   health) curl -fsS --max-time 6 http://127.0.0.1:8787/_pulse/health; echo ;;
@@ -25,5 +26,5 @@ case "${1:-help}" in
     done
     echo '急停请求已写入，服务尚未确认。请检查 sudo pulse5 status，必要时用 sudo systemctl stop pulse5 并核对平台。' >&2
     exit 1 ;;
-  *) echo '用法：sudo pulse5 {status|health|logs|admin-key|stop|restart}' ;;
+  *) echo '用法：sudo pulse5 {public|public-status|passwd|public-off|status|health|logs|admin-key|stop|restart}' ;;
 esac

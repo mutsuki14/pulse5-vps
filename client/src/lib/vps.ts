@@ -1,17 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 
-export function onVps() {
-  return (
-    typeof document !== "undefined" &&
-    !!document.querySelector("meta[name=pulse-private]") &&
-    document
-      .querySelector("meta[name=pulse-vps]")
-      ?.getAttribute?.("content") === "1"
-  );
+import { checkManagementSession, onVps, publicVps } from "./managementSession";
+export { onVps, publicVps } from "./managementSession";
+export function vpsLogin() {
+  return publicVps()
+    ? "管理登录已过期，请使用用户名和密码重新登录。"
+    : "管理登录已过期，请在 VPS 上执行 sudo pulse5 admin-key，刷新页面并重新登录。";
 }
-
-export const vpsLogin =
-  "管理登录已过期，请在 VPS 上执行 sudo pulse5 admin-key，刷新页面并重新登录。";
 export const vpsStop = "如需停止新订单，请在 VPS 上执行 sudo pulse5 stop。";
 
 export type PushChoices = {
@@ -48,7 +43,8 @@ export async function vpsCommand(
     body: JSON.stringify(body),
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   }).catch(() => null);
-  if (response?.status === 401) throw Error(vpsLogin);
+  checkManagementSession(response?.status);
+  if (response?.status === 401) throw Error(vpsLogin());
   const data = await response?.json().catch(() => null);
   if (!response?.ok || !data) {
     const detail = data?.error;
@@ -58,7 +54,11 @@ export async function vpsCommand(
       !(body.op === "save" && body.token && detail.includes(body.token))
     )
       throw Error(detail);
-    throw Error("未能确认 VPS 响应，请检查 SSH 隧道并刷新状态。");
+    throw Error(
+      publicVps()
+        ? "未能确认 VPS 响应，请检查网络并刷新状态。"
+        : "未能确认 VPS 响应，请检查 SSH 隧道并刷新状态。",
+    );
   }
   if (
     !Number.isSafeInteger(data.since) ||

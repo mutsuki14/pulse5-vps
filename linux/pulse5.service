@@ -14,6 +14,8 @@ Environment=NODE_ENV=production
 Environment=PULSE_RECOVER_SIGNER=1
 EnvironmentFile=-/etc/pulse5/service.env
 LoadCredential=recovery.key:/etc/pulse5/recovery.key
+RuntimeDirectory=pulse5
+RuntimeDirectoryMode=0750
 StateDirectory=pulse5
 StateDirectoryMode=0700
 UMask=0077

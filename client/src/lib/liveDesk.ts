@@ -1,3 +1,4 @@
+import { checkManagementSession } from "./managementSession";
 import { NetworkPause, checkedReads, isTransientStatus } from "./liveNetwork";
 import type { LiveMarket } from "../../../shared/live-market";
 import {
@@ -33,6 +34,7 @@ export const deskMarket = async (display = false): Promise<LiveMarket> => {
     },
   ).catch(() => null);
   if (!res) throw new NetworkPause("行情请求未完成，请检查工作台连接和网络");
+  checkManagementSession(res.status);
   if (res.status === 401) throw Error("登录已过期，请重新登录后读取行情");
   const data = await readBody(res);
   if (isTransientStatus(res.status))
@@ -54,6 +56,7 @@ export async function ledger<T = Ledger>(body: unknown): Promise<T> {
     if (read) throw new NetworkPause("暂时无法连接订单记录");
     throw error;
   });
+  checkManagementSession(res.status);
   if (read && isTransientStatus(res.status))
     throw new NetworkPause("订单记录暂不可用");
   const data = await readBody(res, read);

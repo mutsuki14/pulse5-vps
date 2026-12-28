@@ -5,6 +5,7 @@ import { Toaster } from "sonner";
 import { Route, Switch, Link } from "wouter";
 import { Deploy } from "./Deploy";
 import Home from "./pages/Home";
+import { ManagementSession } from "./ManagementSession";
 import "./index.css";
 
 class Boundary extends Component<{ children: ReactNode }> {
@@ -31,19 +32,21 @@ const client = new QueryClient({
 createRoot(document.getElementById("root")!).render(
   <Boundary>
     <QueryClientProvider client={client}>
-      <Toaster theme="dark" />
-      <Switch>
-        <Route path={/^\/(?:live|history|stats)?$/} component={Home} />
-        {!document.querySelector("meta[name=pulse-private]") && (
-          <Route path="/deploy" component={Deploy} />
-        )}
-        <Route>
-          <main className="workbench">
-            <h1>找不到该页面</h1>
-            <Link href="/">返回工作台</Link>
-          </main>
-        </Route>
-      </Switch>
+      <ManagementSession>
+        <Toaster theme="dark" />
+        <Switch>
+          <Route path={/^\/(?:live|history|stats)?$/} component={Home} />
+          {!document.querySelector("meta[name=pulse-private]") && (
+            <Route path="/deploy" component={Deploy} />
+          )}
+          <Route>
+            <main className="workbench">
+              <h1>找不到该页面</h1>
+              <Link href="/">返回工作台</Link>
+            </main>
+          </Route>
+        </Switch>
+      </ManagementSession>
     </QueryClientProvider>
   </Boundary>,
 );

@@ -1,0 +1,13 @@
+[Unit]
+Description=Check the Pulse5 HTTPS certificate and reload the web gateway if renewed
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/pulse5/web/managed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/pulse5/public.sh renew
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+TimeoutStartSec=8min

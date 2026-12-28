@@ -5,6 +5,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 die(){ printf '%s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die '请运行 sudo bash install.sh'
+setup_public=no
+if [[ ${1:-} == --public ]]; then setup_public=yes; shift; fi
+if [[ $setup_public == no && $# -ne 0 ]] || (( $# > 2 )); then die '用法 sudo bash install.sh [--public [公网IPv4或域名 [端口]]]'; fi
 [[ -d /run/systemd/system && -f /etc/debian_version ]] || die '需要使用 systemd 的 Debian 12+ 或 Ubuntu 22.04+。'
 [[ $(systemctl --version | awk 'NR==1{print $2}') -ge 249 ]] || die '需要 systemd 249 或更新版本。'
 case "$(uname -m)" in
@@ -59,26 +62,49 @@ fi
 [[ $(stat -c %s "$cfg/recovery.key") -eq 32 ]] || die '服务凭据长度不正确。'
 if [[ ! -e "$cfg/service.env" ]]; then echo PULSE_RECOVER_SIGNER=1 > "$cfg/service.env"; fi
 install -m 0755 linux/pulse5 /usr/local/bin/pulse5
-install -m 0644 linux/pulse5.service /etc/systemd/system/pulse5.service
+install -d -m 0755 /usr/local/lib/pulse5
+install -m 0755 linux/public.sh /usr/local/lib/pulse5/public.sh
+install -m 0644 linux/pulse5.service linux/pulse5-web.service linux/pulse5-renew.service linux/pulse5-renew.timer /etc/systemd/system/
 prev=$(readlink -f "$app/current" || true)
 switch_release(){ ln -s "$1" "$app/next.$$"; mv -Tf "$app/next.$$" "$app/current"; }
 switch_release "$stage"
 stage=
 systemctl daemon-reload
 systemctl enable pulse5.service
-systemctl restart pulse5.service
-for i in {1..35}; do
-  if systemctl is-active --quiet pulse5.service && [[ "$(readlink -f /proc/$(systemctl show -p MainPID --value pulse5.service)/exe || true)" = "$(readlink -f "$app/current/node")" ]] && curl -fsS --max-time 2 http://127.0.0.1:8787/_pulse/health 2>/dev/null | grep -q '"ok":true'; then
-    echo 'Pulse5 已启动。通过 sudo pulse5 admin-key 在服务器上查看管理密钥。'
-    echo '在个人电脑运行 ssh -NT -L 127.0.0.1:8787:127.0.0.1:8787 用户名@VPS地址'
-    echo '保持 SSH 连接，在本机浏览器访问 http://127.0.0.1:8787/live'
-    exit 0
+restart_backend(){
+  systemctl restart pulse5.service || return 1
+  for i in {1..35}; do
+    if systemctl is-active --quiet pulse5.service && [[ "$(readlink -f /proc/$(systemctl show -p MainPID --value pulse5.service)/exe || true)" = "$(readlink -f "$app/current/node")" ]] && curl -fsS --max-time 2 http://127.0.0.1:8787/_pulse/health 2>/dev/null | grep -q '"ok":true'; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+if restart_backend; then
+  echo 'Pulse5 后台已启动。'
+  if systemctl is-enabled --quiet pulse5-web.service; then
+    systemctl restart pulse5-web.service
+    echo '已保留 HTTPS 设置，执行 sudo pulse5 public-status 查看地址和状态。'
+  elif [[ "$setup_public" == no && -t 0 && -t 1 && ! -e "$cfg/web/endpoint.env" ]]; then
+    read -rp '现在配置公网 HTTPS 管理入口？[Y/n] ' answer
+    if [[ "${answer,,}" != n && "${answer,,}" != no ]]; then setup_public=yes; fi
   fi
-  sleep 1
-done
+  if [[ "$setup_public" == yes ]]; then
+    /usr/local/bin/pulse5 public "$@"
+  elif ! systemctl is-enabled --quiet pulse5-web.service; then
+    echo '公网入口未开启。执行 sudo pulse5 public 设置 HTTPS 地址和账号。'
+    echo '本机备用地址 http://127.0.0.1:8787/live ，使用 sudo pulse5 admin-key 查阅本机管理密钥。'
+  fi
+  exit 0
+fi
 if [[ "$prev" == "$app"/releases/* && -f "$prev/app/vps.mjs" ]]; then
   switch_release "$prev"
-  systemctl restart pulse5.service
-  echo '新版健康检查失败，已切回上一版程序，请核对服务状态和日志。' >&2
+  if restart_backend; then
+    if systemctl is-enabled --quiet pulse5-web.service; then systemctl restart pulse5-web.service || true; fi
+    echo '新版健康检查失败，已切回上一版程序，请核对服务状态和日志。' >&2
+  else
+    echo '上一版也未通过健康检查，请检查日志。' >&2
+  fi
 fi
 die '健康检查未通过，请运行 sudo pulse5 logs。'
