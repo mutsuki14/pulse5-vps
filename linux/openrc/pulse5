@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+description="Pulse5 private console and background execution"
+supervisor=supervise-daemon
+command=/opt/pulse5/current/node
+command_args="/opt/pulse5/current/app/vps.mjs"
+command_user="pulse5:pulse5"
+directory=/opt/pulse5/current/app
+umask=0077
+retry="TERM/20/KILL/5"
+respawn_delay=10
+respawn_max=0
+healthcheck_delay=90
+healthcheck_timer=60
+output_logger="logger -t pulse5 -p daemon.info"
+error_logger="logger -t pulse5 -p daemon.err"
+extra_started_commands="worker_pid"
+
+depend() {
+  need localmount
+  use net dns logger
+  after networking
+}
+start_pre() {
+  /usr/local/lib/pulse5/prepare pulse5 || return 1
+  export NODE_ENV=production RUNTIME_DIRECTORY=/run/pulse5
+  export CREDENTIALS_DIRECTORY=/run/pulse5-credentials
+  PULSE_RECOVER_SIGNER=$(sed -n 's/^PULSE_RECOVER_SIGNER=//p' /etc/pulse5/service.env)
+  case "$PULSE_RECOVER_SIGNER" in 0|1) export PULSE_RECOVER_SIGNER ;; *) return 1 ;; esac
+}
+healthcheck() {
+  curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8787/_pulse/health | grep -q '"ok":true'
+}
+worker_pid() {
+  service_get_value child_pid
+}
+stop_post() {
+  rm -f /run/pulse5-credentials/recovery.key
+}

@@ -8,15 +8,17 @@ umask 077
 die(){ printf '%s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die '请使用 sudo pulse5 public'
 cd /
+source /usr/local/lib/pulse5/services.sh
 cfg=/etc/pulse5
 web=$cfg/web
 run=/opt/pulse5/current
 node=$run/node
 acme=/opt/pulse5/certbot/bin/certbot
+if [[ $openrc == yes ]]; then acme=/usr/bin/certbot; fi
 store=$cfg/acme
 command=${1:-public}
 shift || true
-exec 8>/run/lock/pulse5-web.lock
+exec 8>/run/pulse5-web.lock
 flock -w 60 8 || die '公网配置正在更新，请稍后重试。'
 stage=$(mktemp -d "$cfg/web-setup.XXXXXXXX")
 cleanup(){
@@ -50,7 +52,11 @@ read_endpoint(){
   validate_endpoint
 }
 setup_acme() {
-  if [[ ! -x "$acme" ]]; then
+  if [[ $openrc == yes ]]; then
+    (umask 022; apk add --no-cache 'certbot>=5.4') ||
+      die '无法安装 Certbot，请检查 Alpine 3.24 的 community 软件源是否启用。也可选择导入现有证书。'
+    [[ -x "$acme" ]] || die '未找到 /usr/bin/certbot。'
+  elif [[ ! -x "$acme" ]]; then
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-venv ca-certificates
     python3 -m venv /opt/pulse5/certbot
@@ -73,7 +79,7 @@ managed_certs() {
 healthy(){
   local i
   for i in {1..12}; do
-    if systemctl is-active --quiet pulse5-web.service &&
+    if service_running pulse5-web &&
       curl --noproxy '*' -fsS --max-time 3 --connect-to "$host:$port:127.0.0.1:$port" "https://$host:$port/_pulse/login" 2>/dev/null | grep -q 'name="username"'; then
       return 0
     fi
@@ -83,32 +89,32 @@ healthy(){
 }
 set_timer(){
   if [[ -f "$web/managed" ]]; then
-    systemctl enable --now pulse5-renew.timer
+    renew_schedule on
   else
-    systemctl disable --now pulse5-renew.timer
+    renew_schedule off
   fi
 }
 enable_web(){
   local enabled=no
-  if systemctl is-enabled --quiet pulse5-web.service; then enabled=yes; fi
+  if service_enabled pulse5-web; then enabled=yes; fi
   install -d -m 0700 "$stage/next"
   install -m 0600 "$stage"/{endpoint.env,login.json,fullchain.pem,privkey.pem} "$stage/next/"
   if [[ -f "$stage/managed" ]]; then touch "$stage/next/managed"; fi
   if [[ -d "$web" ]]; then mv "$web" "$stage/previous"; fi
   mv "$stage/next" "$web"
-  if systemctl enable pulse5-web.service && systemctl restart pulse5-web.service && healthy; then
-    set_timer
+  if service_enable pulse5-web && service_restart pulse5-web && healthy && set_timer; then
     echo "公网管理地址 https://$host:$port/live"
     echo "请在云安全组和防火墙放行 TCP $port。8787 仅供本机使用。"
     return
   fi
-  systemctl disable --now pulse5-web.service || true
+  service_disable pulse5-web || true
+  renew_schedule off || true
   mv "$web" "$stage/failed"
   if [[ -d "$stage/previous" ]]; then
     mv "$stage/previous" "$web"
-    if [[ $enabled == yes ]]; then systemctl enable --now pulse5-web.service; fi
+    if [[ $enabled == yes ]]; then service_enable pulse5-web && service_restart pulse5-web && set_timer; fi
   fi
-  die 'HTTPS 验证未通过。请检查证书链、端口或 sudo journalctl -u pulse5-web。'
+  die 'HTTPS 验证未通过。请检查证书链、端口及 pulse5 logs 的日志。'
 }
 case "$command" in
   public)
@@ -153,24 +159,25 @@ case "$command" in
     if ! cmp -s "$stage/fullchain.pem" "$web/fullchain.pem" || ! cmp -s "$stage/privkey.pem" "$web/privkey.pem"; then
       mv "$stage/privkey.pem" "$web/privkey.pem"
       mv "$stage/fullchain.pem" "$web/fullchain.pem"
-      systemctl try-restart pulse5-web.service
+      restart_active_web
     fi
     ;;
   passwd)
     read_endpoint
     read_login
     mv "$stage/login.json" "$web/login.json"
-    systemctl try-restart pulse5-web.service
+    restart_active_web
     echo '已更新公网账号和密码，旧网页登录会话已失效。'
     ;;
   public-off)
-    systemctl disable --now pulse5-web.service pulse5-renew.timer
+    service_disable pulse5-web
+    renew_schedule off
     echo '已关闭公网入口和证书续期。后台交易不受影响。'
     ;;
   public-status)
     read_endpoint
     echo "https://$host:$port/live"
-    systemctl status pulse5-web.service --no-pager
+    service_status pulse5-web
     ;;
   *) die '不支持的命令。' ;;
 esac

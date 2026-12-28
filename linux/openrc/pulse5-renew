@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+description="Pulse5 managed TLS certificate checks"
+supervisor=supervise-daemon
+command=/usr/local/lib/pulse5/renew-loop
+umask=0077
+respawn_delay=60
+respawn_max=0
+output_logger="logger -t pulse5-renew -p daemon.info"
+error_logger="logger -t pulse5-renew -p daemon.err"
+
+depend() {
+  need localmount
+  use net dns logger
+  after pulse5-web networking
+}
+start_pre() {
+  test -f /etc/pulse5/web/managed
+}

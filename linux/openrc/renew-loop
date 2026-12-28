@@ -1,0 +1,19 @@
+#!/bin/sh
+# Independent schedule, including VPS images without an enabled cron daemon.
+set -eu
+umask 077
+delay=60
+sleeper=
+trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null || :; fi; exit 0' INT TERM
+while :; do
+  sleep "$delay" &
+  sleeper=$!
+  wait "$sleeper"
+  sleeper=
+  if /usr/local/lib/pulse5/public.sh renew; then
+    delay=21600
+  else
+    echo 'Pulse5 证书检查失败，1 小时后重试。' >&2
+    delay=3600
+  fi
+done

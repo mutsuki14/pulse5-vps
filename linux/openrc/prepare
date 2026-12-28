@@ -1,0 +1,25 @@
+#!/bin/bash
+# OpenRC start_pre runs as root. Runtime credentials live outside writable state.
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case "$1" in
+  pulse5|pulse5-web) ;;
+  *) exit 1 ;;
+esac
+target=/run/$1-credentials
+install -d -m 0711 -o root -g root "$target"
+if [[ $1 == pulse5 ]]; then
+  install -d -o pulse5 -g pulse5 -m 0750 /run/pulse5
+  install -o pulse5 -g pulse5 -m 0400 /etc/pulse5/recovery.key "$target/recovery.key"
+  grep -qx 'PULSE_RECOVER_SIGNER=[01]' /etc/pulse5/service.env
+else
+  prefix=/etc/pulse5/web
+  install -o pulse5-web -g pulse5-web -m 0400 "$prefix"/{login.json,fullchain.pem,privkey.pem} "$target/"
+  # Read mutable state only as its owner. Do not follow a local symlink as root.
+  su-exec pulse5 cat /var/lib/pulse5/.pulse/local-key.txt >"$target/key.new"
+  grep -qxE '[a-f0-9]{64}' "$target/key.new"
+  chmod 0400 "$target/key.new"
+  chown pulse5-web:pulse5-web "$target/key.new"
+  mv -f "$target/key.new" "$target/local-key.txt"
+fi
