@@ -1,10 +1,11 @@
 // VPS only. A private, bounded notification queue independent of the trading loop.
-// Only these audited event descriptions can leave the server. In particular,
-// never forward exceptions, HTTP response bodies, account IDs or wallet details.
+// Only audited descriptions and bounded daily counts can leave the server.
+// Never forward exceptions, HTTP response bodies, account IDs or wallet details.
 const labels = {
   service: "服务状态",
   alert: "异常提醒",
   trade: "交易动态",
+  daily: "自动执行日报",
   test: "推送测试",
 };
 const events = {
@@ -34,6 +35,7 @@ const events = {
     "账户核验暂不可用，等待恢复",
     "任务记录保存失败，请检查服务器存储",
     "预留结果未确认，本场不重试",
+    "预留进度与账本不一致，请核对累计额度",
     "本场有信号，技术核验未通过，请查看开局诊断",
     "订单仍需人工核对，请检查成交与档位",
     "对账确认未成交，请核对下一档",
@@ -53,6 +55,31 @@ const defaults = { enabled: false, service: true, trade: true, alert: true };
 const MINUTE = 60_000;
 const SPACING = 10_000;
 const DAY = 24 * 60 * MINUTE;
+const UTC8 = 8 * 60 * MINUTE;
+const midnight = () => Math.floor((Date.now() + UTC8) / DAY) * DAY - UTC8;
+const due = (end) => Date.now() >= end + 5 * MINUTE;
+function dailyText(stats, end) {
+  const { attempts, matched, settled, wins, pending, uncertain, unfilled } =
+    stats.total;
+  // A UTC+8 day has 288 unique five-minute slots. Rebuild all text locally,
+  // never accepting user text or interpolating fields of an upstream response.
+  if (
+    stats.end !== end / 1000 ||
+    ![attempts, matched, settled, wins, pending, uncertain, unfilled].every(
+      (count) => Number.isSafeInteger(count) && count >= 0 && count <= 288,
+    ) ||
+    attempts !== matched + uncertain + unfilled ||
+    matched !== settled + pending ||
+    wins > settled
+  )
+    throw Error("日报数据无效");
+  const date = new Date(end - DAY + UTC8).toISOString().slice(0, 10);
+  return [
+    date + "（UTC+8）",
+    `预留 ${attempts} 笔，已撮合 ${matched} 笔，未成交 ${unfilled} 笔，回执未明 ${uncertain} 笔。`,
+    `已撮合中，官方已结算 ${settled} 笔，命中 ${wins} 笔，待结算 ${pending} 笔。`,
+  ].join("\n");
+}
 // On a failing server both the boot notice and the recovery decision can
 // repeat across process boundaries. Track the three separately so a reboot
 // still sends the important re-authorization decision after the boot notice.
@@ -86,6 +113,10 @@ function settings(input, previous) {
       throw Error("请核对推送开关和通知类别");
     config[name] = input[name];
   }
+  if (input.daily !== undefined && typeof input.daily !== "boolean")
+    throw Error("请核对推送开关和通知类别");
+  config.daily =
+    input.daily ?? (previous?.token === token && previous.daily === true);
   return config;
 }
 
@@ -96,6 +127,8 @@ export function createPushPlus({
 }) {
   let config, lastAt, lastResult;
   let mutedUntil = 0,
+    lastDailyEnd = 0,
+    summarizing = false,
     restartUntil = {},
     nextAt = 0;
   let timer,
@@ -111,6 +144,8 @@ export function createPushPlus({
     const stored = load();
     if (stored != null) {
       config = settings(stored);
+      if (Number.isSafeInteger(stored.lastDailyEnd))
+        lastDailyEnd = stored.lastDailyEnd;
       if (Number.isSafeInteger(stored.mutedUntil))
         mutedUntil = stored.mutedUntil;
       for (const text of restartEvents) {
@@ -131,6 +166,7 @@ export function createPushPlus({
       service,
       trade,
       alert,
+      ...(config?.daily ? { daily: true } : {}),
       ...(lastResult ? { lastAt, lastResult } : {}),
     };
   }
@@ -151,9 +187,16 @@ export function createPushPlus({
   // problem cannot stop the background process or enter the trading ledger.
   function persistGuard() {
     try {
-      save({ ...config, mutedUntil, restartUntil: { ...restartUntil } });
+      save({
+        ...config,
+        mutedUntil,
+        lastDailyEnd,
+        restartUntil: { ...restartUntil },
+      });
+      return true;
     } catch {
       record(UNSAVED);
+      return false;
     }
   }
   async function transmit(item) {
@@ -200,9 +243,7 @@ export function createPushPlus({
             result = RETRY;
             break;
           case 900:
-            mutedUntil =
-              (Math.floor((Date.now() + 8 * 3600000) / DAY) + 1) * DAY -
-              8 * 3600000;
+            mutedUntil = midnight() + DAY;
             result = LIMITED;
             break;
           case 903:
@@ -247,6 +288,17 @@ export function createPushPlus({
     const item = queue.shift();
     if (!item) return;
     if (Date.now() - item.at < 5 * MINUTE) {
+      if (item.kind === "daily" && item.tries === 0) {
+        // Mark before dispatch. An ambiguous network result must not trigger
+        // another day's worth of sends on every service restart.
+        const previous = lastDailyEnd;
+        lastDailyEnd = item.end;
+        if (!persistGuard()) {
+          lastDailyEnd = previous;
+          schedule();
+          return;
+        }
+      }
       if (restartEvents.includes(item.text) && item.tries === 0) {
         restartUntil[item.text] = Date.now() + 10 * MINUTE;
         persistGuard();
@@ -266,6 +318,46 @@ export function createPushPlus({
       }
     }
     schedule();
+  }
+  async function reportDaily(read) {
+    const end = midnight();
+    if (
+      closed ||
+      !config?.enabled ||
+      !config.daily ||
+      summarizing ||
+      !due(end) ||
+      lastDailyEnd >= end ||
+      blockMessage() ||
+      queue.length >= 10 ||
+      queue.some((item) => item.kind === "daily")
+    )
+      return;
+    const current = config;
+    summarizing = true;
+    try {
+      const stats = await read(end / 1000);
+      if (
+        closed ||
+        current !== config ||
+        blockMessage() ||
+        queue.length >= 10 ||
+        end !== midnight()
+      )
+        return;
+      queue.push({
+        kind: "daily",
+        end,
+        text: dailyText(stats, end),
+        at: Date.now(),
+        tries: 0,
+      });
+      schedule();
+    } catch {
+      if (!closed && current === config) record("日报读取失败，稍后重试");
+    } finally {
+      summarizing = false;
+    }
   }
   function notify(kind, text) {
     if (
@@ -317,11 +409,23 @@ export function createPushPlus({
     if (op !== "save" && op !== "clear") throw Error("推送请求无效");
     const next = op === "save" ? settings(input, config) : undefined;
     const same = !!next && next.token === config?.token;
+    // New subscribers start on the next scheduled report. Existing subscribers
+    // can still receive yesterday's report after a late start or a restart.
+    let cursor = same ? lastDailyEnd : 0;
+    const end = midnight();
+    if (
+      next?.enabled &&
+      next.daily &&
+      !(same && config.enabled && config.daily) &&
+      due(end)
+    )
+      cursor = Math.max(cursor, end);
     try {
       save(
         next
           ? {
               ...next,
+              lastDailyEnd: cursor,
               mutedUntil: same ? mutedUntil : 0,
               restartUntil: same ? { ...restartUntil } : {},
             }
@@ -332,6 +436,7 @@ export function createPushPlus({
     }
     reset();
     config = next;
+    lastDailyEnd = cursor;
     if (!same) {
       mutedUntil = 0;
       restartUntil = {};
@@ -344,5 +449,5 @@ export function createPushPlus({
     reset();
     config = undefined;
   }
-  return { notify, status, command, close };
+  return { notify, reportDaily, status, command, close };
 }

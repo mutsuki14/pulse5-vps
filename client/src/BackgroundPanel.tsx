@@ -1,10 +1,15 @@
 import { onVps, vpsStop, publicVps } from "./lib/vps";
-import { useMemo, useState } from "react";
+import { memo, useState } from "react";
 import { CircleStop, Monitor, Radio } from "lucide-react";
 import type { LocalState, OpeningCheck } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
-import { clock, dateTime, num, Side } from "./ui";
+import { clock, dateTime, num, pct, Side } from "./ui";
+import {
+  ExecutionStatistics,
+  OpeningTimeline,
+  SystemHealth,
+} from "./ExecutionDashboard";
 import { isRunning, localCommand } from "./lib/localBackground";
 import {
   EntryWindow,
@@ -29,45 +34,55 @@ const checkLabels = {
   attempted: "已尝试",
 };
 
-function OpeningHistory({
+// The desk clock ticks every second even when the diagnostics are closed.
+const OpeningHistory = memo(function OpeningHistory({
   rows,
   stale,
 }: {
   rows: OpeningCheck[];
   stale: boolean;
 }) {
-  // The desk clock ticks every second even when the diagnostics are closed.
-  const items = useMemo(
-    () =>
-      rows.map((r) => (
-        <li key={r.t}>
-          <div className="pm-opening-meta">
-            <b>{dateTime(r.t)}</b>
-            <span data-status={r.status}>{checkLabels[r.status]}</span>
-            <span className="pm-opening-signal">
-              <span>
-                {r.venue
-                  ? reviewLabel[r.venue]
-                  : "配置来源 " +
-                    (r.source === "auto" ? "自动选择" : reviewLabel[r.source])}
-                {" · "}
-                {labels[r.mode]}
-              </span>
-              {r.side && <Side value={r.side} />}
-            </span>
-            <span className="pm-opening-time">
-              核验 {r.checks} 轮 · 末次 +{r.at - r.t} 秒
-            </span>
-          </div>
-          <p>{r.reason}</p>
-        </li>
-      )),
-    [rows],
+  const [onlyMisses, setOnlyMisses] = useState(false);
+  const tagged = rows.filter(
+    (r) => r.side && r.status !== "checking" && r.technical != null,
   );
+  const misses = tagged.filter((r) => r.technical);
+  const items = (onlyMisses ? misses : rows).map((r) => (
+    <li key={r.t}>
+      <div className="pm-opening-meta">
+        <b>{dateTime(r.t)}</b>
+        <span data-status={r.status}>{checkLabels[r.status]}</span>
+        {r.technical && <strong className="pm-caution">技术漏单</strong>}
+        <span className="pm-opening-signal">
+          <span>
+            {r.venue
+              ? reviewLabel[r.venue]
+              : "配置来源 " +
+                (r.source === "auto" ? "自动选择" : reviewLabel[r.source])}
+            {" · "}
+            {labels[r.mode]}
+          </span>
+          {r.side && <Side value={r.side} />}
+        </span>
+        <span className="pm-opening-time">
+          核验 {r.checks} 轮 · 末次 +{r.at - r.t} 秒
+        </span>
+      </div>
+      <p>{r.reason}</p>
+      <OpeningTimeline row={r} />
+    </li>
+  ));
   return (
     <details className="pm-openings">
       <summary>
         开局诊断 · 最近 {rows.length} 场 · UTC+8{stale && " · 上次读取"}
+        {!!tagged.length && (
+          <span className={misses.length ? "pm-caution" : ""}>
+            {" · 技术漏单 "}
+            {misses.length} / {tagged.length}（
+            {pct(misses.length, tagged.length)}）
+          </span>
+        )}
       </summary>
       {stale && <p className="pm-note">连接中断，以下记录可能已过时。</p>}
       {rows.length ? (
@@ -76,6 +91,24 @@ function OpeningHistory({
             每场汇总核验轮数和最后结果。「已尝试」不代表订单已发送或成交，请核对本站提交记录和
             Polymarket 持仓。
           </p>
+          {(!!tagged.length || onlyMisses) && (
+            <div className="pm-flex">
+              <p className="pm-meta">
+                漏单率仅统计已标记、有信号且核验结束的场次。
+              </p>
+              <button
+                className="pm-text"
+                type="button"
+                aria-pressed={onlyMisses}
+                onClick={() => setOnlyMisses(!onlyMisses)}
+              >
+                {onlyMisses ? "查看全部场次" : "仅看技术漏单"}
+              </button>
+            </div>
+          )}
+          {onlyMisses && !misses.length && (
+            <p className="pm-meta">近期没有标记为技术漏单的场次。</p>
+          )}
           <ol
             className="pm-scroll"
             aria-label="按开局时间倒序排列"
@@ -89,7 +122,7 @@ function OpeningHistory({
       )}
     </details>
   );
-}
+});
 
 export function BackgroundPanel({
   state,
@@ -304,6 +337,12 @@ export function BackgroundPanel({
             : state?.message}
         </span>
       </p>
+      {state?.reservationWarning && (
+        <p className="pm-alert" role="alert">
+          {failed && "上次读取 · "}
+          {state.reservationWarning}
+        </p>
+      )}
       {!failed &&
         state?.phase === "running" &&
         !state.pending &&
@@ -424,9 +463,11 @@ export function BackgroundPanel({
           订单对账{failed ? "（上次读取）" : ""} · {state.reconciliation}
         </p>
       )}
+      {state?.health && <SystemHealth items={state.health} stale={failed} />}
       {state?.openings && (
         <OpeningHistory rows={state.openings} stale={failed} />
       )}
+      {state && <ExecutionStatistics stale={failed} />}
       {p && (
         <details>
           <summary>查看已确认的八笔本金</summary>

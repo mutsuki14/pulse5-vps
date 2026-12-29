@@ -159,3 +159,22 @@ it("never silently guesses the recovery mode", async () => {
   );
   await expect(vpsCommand({ op: "status" })).rejects.toThrow("不完整");
 });
+it("accepts only a boolean daily opt-in and never caches the persisted digest cursor", async () => {
+  tag();
+  let daily: unknown = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        ...server,
+        push: { ...server.push, daily, lastDailyEnd: 1800000000 },
+      }),
+    ),
+  );
+  await expect(vpsCommand({ op: "status" })).resolves.toEqual({
+    ...server,
+    push: { ...server.push, daily: true },
+  });
+  daily = "yes";
+  await expect(vpsCommand({ op: "status" })).rejects.toThrow("不完整");
+});

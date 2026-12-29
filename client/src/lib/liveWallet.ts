@@ -85,7 +85,7 @@ export type LiveWallet = {
   revoke(): Promise<void>;
   revokeStored(address: string, relayerKey: string): Promise<void>;
   close(): void;
-  buy(req: Buy, guard: Guard): Promise<Outcome>;
+  buy(req: Buy, guard: Guard, onDispatch?: () => void): Promise<Outcome>;
 };
 
 export class UnknownExecution extends Error {
@@ -570,6 +570,7 @@ export function findOKX(): Provider {
 }
 
 type Trade = {
+  onDispatch?: () => void;
   req: Buy;
   guard: Guard;
   signed: boolean;
@@ -787,6 +788,11 @@ async function openWallet(
             (session && validUntil && validUntil > now() + 5)),
       );
       order.dispatched = true;
+      try {
+        order.onDispatch?.();
+      } catch {
+        /* Diagnostics never block a POST. */
+      }
     } else if (
       request.method === "POST" &&
       relay &&
@@ -1181,7 +1187,7 @@ async function openWallet(
         "撤销未确认，请检查原账户授权记录",
       );
     },
-    async buy(request, guard) {
+    async buy(request, guard, onDispatch) {
       const req = { ...request };
       const placeOrder = async (): Promise<Outcome> => {
         allowOpening();
@@ -1200,6 +1206,7 @@ async function openWallet(
         const client = req.automated ? session : primary();
         check(client, "没有可用的交易会话");
         const current: Trade = {
+          onDispatch,
           req,
           guard,
           ready: false,

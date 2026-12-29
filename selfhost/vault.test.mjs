@@ -65,3 +65,19 @@ test("cannot load corrupt, insecure or misplaced records", (t) => {
   symlinkSync(key, symlink);
   assert.throws(() => openVault(dir, symlink));
 });
+
+test("keeps all 72 bounded timelines encrypted without raising the signing or notification limits", (t) => {
+  const { dir, key, vault } = fixture(t);
+  const rows = Array.from({ length: 72 }, () => ({
+    timeline: Array.from({ length: 36 }, () => ({
+      at: 1797670100.123,
+      text: "核".repeat(120),
+      ms: 1250,
+    })),
+  }));
+  vault("openings").save(rows);
+  assert.deepEqual(openVault(dir, key)("openings").load(), rows);
+  for (const kind of ["execution", "pushplus"])
+    assert.throws(() => vault(kind).save(rows));
+  assert.throws(() => vault("openings").save([...rows, ...rows]));
+});

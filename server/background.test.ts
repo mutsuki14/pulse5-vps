@@ -2238,10 +2238,12 @@ it("warms the next slot at -60 without reusing a balance or submitting before +2
   expect(book).toHaveBeenCalledOnce();
   expect(f.sent).not.toHaveBeenCalled();
   wake(first + 300, 0.5, 0.5);
-  await advance(1);
+  // The next price leaves the band before the queued check becomes due.
+  await advance(0.4);
   expect(book).toHaveBeenCalledOnce();
   wake(first, 0.49, 0.5);
   wake(first + 300, 0.51, 0.45);
+  await advance(0.7);
   expect(book).toHaveBeenCalledOnce();
   wake(first + 300, 0.49, 0.51);
   await advance(0.3);
@@ -2688,4 +2690,475 @@ it("uses late in-band stream wakes only to recheck the selected side over HTTP",
   await advance(0.1);
   expect(f.sent).toHaveBeenCalledOnce();
   f.engine.stop();
+});
+
+// Simulate power loss immediately after the encrypted precharge or the
+// conditional SQLite commit. Recovery must not reach the dispatcher.
+async function interruptedHold(
+  committed: boolean,
+  total = 526,
+  allowSigner = true,
+) {
+  const store = runtimeFixture(allowSigner);
+  const f = fixture("CA", store);
+  await f.start({ total });
+  const save = store.save.getMockImplementation()!;
+  if (committed) store.save.mockImplementationOnce(save);
+  store.save.mockImplementationOnce((record) => {
+    if (!committed) save(record);
+    f.engine.shutdown();
+    throw Error("power loss");
+  });
+  await advance(20);
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(store.load()).toMatchObject({
+    spent: 526,
+    lastOrder: first,
+    pendingReservation: { before: 0, cost: 526, t: first, step: 1 },
+  });
+  expect(await orders()).toHaveLength(committed ? 1 : 0);
+  return store;
+}
+
+it("corrects only an orphan precharge before applying the total cap", async () => {
+  const store = await interruptedHold(false);
+  const f = fixture("CA", store);
+  await flushRecovery();
+  await flushRecovery();
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  expect(store.load()?.lastOrder).toBeUndefined();
+  expect(await f.status()).toMatchObject({
+    phase: "running",
+    spent: 0,
+    first: first + 300,
+    reservationWarning: expect.stringContaining("还原累计额度"),
+  });
+  expect(store.notify).toHaveBeenCalledWith(
+    "alert",
+    "预留进度与账本不一致，请核对累计额度",
+  );
+  await advance(200);
+  expect(f.buy).not.toHaveBeenCalled();
+  await advance(100);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ t: first + 300, cost: 526 }]);
+  expect((await f.status()).phase).toBe("stopped");
+});
+
+it("keeps a committed hold even if its acknowledgement was never checkpointed", async () => {
+  const store = await interruptedHold(true);
+  const f = fixture("CA", store);
+  await flushRecovery();
+  await advance(360);
+  expect(await f.status()).toMatchObject({
+    phase: "stopped",
+    spent: 526,
+    lastOrder: first,
+  });
+  expect((await f.status()).reservationWarning).toBeUndefined();
+  expect(store.load()).toBeNull();
+  expect(f.io.makeSigner).not.toHaveBeenCalled();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ t: first, status: "reserved" }]);
+});
+
+it("keeps the charge and review warning on a replacement database across reboots", async () => {
+  const store = await interruptedHold(false, 947, false);
+  await db.prepare("DELETE FROM pulse_state WHERE id=-1701").run();
+  const f = fixture("CA", store);
+  await flushRecovery();
+  expect(await f.status()).toMatchObject({
+    waiting: "authorization",
+    spent: 526,
+    reservationWarning: expect.stringContaining("核对累计额度"),
+  });
+  expect(store.load()?.reservationReview).toBe("review");
+  expect(f.io.makeSigner).not.toHaveBeenCalled();
+  f.engine.shutdown();
+  const again = fixture("CA", store);
+  await flushRecovery();
+  expect(await again.status()).toMatchObject({
+    spent: 526,
+    reservationWarning: expect.stringContaining("核对累计额度"),
+  });
+  again.engine.stop();
+});
+
+it("never refunds a conflicting account's row in the same owner slot", async () => {
+  const store = await interruptedHold(true);
+  await db
+    .prepare("UPDATE pulse_live_orders SET account=? WHERE t=?")
+    .bind("e".repeat(64), first)
+    .run();
+  const f = fixture("CA", store);
+  await flushRecovery();
+  expect(await f.status()).toMatchObject({
+    phase: "stopped",
+    spent: 526,
+    reservationWarning: expect.stringContaining("核对累计额度"),
+  });
+  expect(f.io.makeSigner).not.toHaveBeenCalled();
+  expect(f.sent).not.toHaveBeenCalled();
+});
+
+it("waits for a durable correction before accepting renewal without a saved key", async () => {
+  const store = await interruptedHold(false, 526, false);
+  store.save.mockImplementationOnce(() => {
+    throw Error("unavailable");
+  });
+  const f = fixture("CA", store);
+  await flushRecovery();
+  expect(await f.status()).toMatchObject({ spent: 526, waiting: "network" });
+  expect(store.load()?.pendingReservation).toBeDefined();
+  expect((await f.handle({ ...preparation, renew: true })).status).toBe(409);
+  await advance(3);
+  await flushRecovery();
+  expect(await f.status()).toMatchObject({
+    waiting: "authorization",
+    spent: 0,
+  });
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  expect(store.load()?.sessionKey).toBeUndefined();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("manual stop cancels the pending read without resurrecting the grant", async () => {
+  const store = await interruptedHold(false);
+  const f = fixture("CA", store);
+  f.engine.stop();
+  await flushRecovery();
+  await advance(400);
+  expect(store.load()).toBeNull();
+  expect(f.io.makeSigner).not.toHaveBeenCalled();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect((await f.status()).phase).toBe("stopped");
+});
+
+it("rejects a malformed pending marker before interpreting the budget", async () => {
+  const store = await interruptedHold(false);
+  const data = store.load()!;
+  store.save({
+    ...data,
+    pendingReservation: { ...(data.pendingReservation as object), cost: 1 },
+  });
+  expect(() => fixture("CA", store)).toThrow("任务恢复记录无效");
+});
+
+it("rolls back only the interrupted second hold across UTC+8 midnight", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start({ total: 947 });
+  await advance(20);
+  expect(f.sent).toHaveBeenCalledOnce();
+  official.mockResolvedValue(
+    new Map([[first, { side: -1, start: null, end: null }]]),
+  );
+  const save = store.save.getMockImplementation()!;
+  store.save.mockImplementationOnce((record) => {
+    save(record);
+    f.engine.shutdown();
+    throw Error("power loss");
+  });
+  await advance(300);
+  expect(store.load()).toMatchObject({
+    spent: 947,
+    pendingReservation: { before: 526, previous: first, step: 2, cost: 421 },
+  });
+  const resumed = fixture("CA", store);
+  await flushRecovery();
+  await flushRecovery();
+  expect(await resumed.status()).toMatchObject({
+    spent: 526,
+    today: 0,
+    lastOrder: first,
+    first: first + 600,
+  });
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  await advance(300);
+  expect(resumed.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([
+    { t: first, step: 1 },
+    { t: first + 600, step: 2, cost: 421 },
+  ]);
+  expect(await resumed.status()).toMatchObject({
+    phase: "stopped",
+    spent: 947,
+  });
+});
+
+it("preserves a pause while correcting a pending marker without exposing it", async () => {
+  const store = await interruptedHold(false);
+  const data = store.load()!;
+  store.save({
+    ...data,
+    sessionKey: undefined,
+    pausedAt: first + 3,
+    pausedKey: data.sessionKey,
+  });
+  const f = fixture("CA", store);
+  await flushRecovery();
+  await flushRecovery();
+  await advance(350);
+  const status = await f.status();
+  expect(status).toMatchObject({ paused: true, spent: 0, phase: "running" });
+  expect(JSON.stringify(status)).not.toContain("pendingReservation");
+  expect(store.load()?.sessionKey).toBeUndefined();
+  expect(store.load()?.pausedKey).toBe(data.sessionKey);
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("never retries a lost reservation reply and preserves a confirmed charge on reboot", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start({ total: 947 });
+  f.client.refresh.mockImplementationOnce(async () => {
+    vi.spyOn(Response.prototype, "json").mockRejectedValueOnce(
+      Error("ack lost"),
+    );
+  });
+  try {
+    await advance(80);
+    expect(f.buy).not.toHaveBeenCalled();
+    expect(store.load()?.spent).toBe(526);
+    expect(store.load()?.pendingReservation).toBeUndefined();
+    f.engine.shutdown();
+    const resumed = fixture("CA", store);
+    await flushRecovery();
+    expect((await resumed.status()).spent).toBe(526);
+    await advance(100);
+    expect(await orders()).toMatchObject([{ t: first, status: "reserved" }]);
+    expect(resumed.sent).not.toHaveBeenCalled();
+    resumed.engine.stop();
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it("rolls back a 503 before INSERT only with intact evidence and never retries that slot", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await db
+    .prepare(
+      `CREATE TRIGGER abort_hold BEFORE INSERT ON pulse_live_orders
+       WHEN NEW.t=${first} BEGIN SELECT RAISE(ABORT,'simulated'); END`,
+    )
+    .run();
+  await f.start({ total: 526 });
+  await advance(80);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(store.load()?.spent).toBe(0);
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  expect((await f.status()).reservationWarning).toContain("还原累计额度");
+  await advance(250);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ t: first + 300 }]);
+});
+
+it("does not consume budget if the entry window closes during the precharge", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start({ total: 526 });
+  const save = store.save.getMockImplementation()!;
+  store.save.mockImplementationOnce((record) => {
+    save(record);
+    vi.setSystemTime((first + 55) * 1000);
+  });
+  await advance(80);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  expect(store.load()?.pendingReservation).toBeUndefined();
+  expect(await f.status()).toMatchObject({ phase: "running", spent: 0 });
+  f.engine.stop();
+});
+
+it.each(["busy", "cooldown"] as const)(
+  "coalesces %s price changes into one HTTP recheck before the normal polling interval",
+  async (phase) => {
+    let wake: (t: number, up?: number, down?: number) => void = () => {};
+    const pending = Promise.withResolvers<LiveMarket>();
+    const book = vi
+      .fn(async (now: number) => ask(now, 0.53))
+      .mockReturnValueOnce(pending.promise);
+    const f = fixture(
+      "CA",
+      { ...runtimeFixture(), prewarm: true },
+      {
+        prime: async () => {},
+        stream: (cb) => {
+          wake = cb!;
+          return {
+            warm: async () => {},
+            book,
+            status: () => ({ connected: true, fresh: true, t: first }),
+            close() {},
+          };
+        },
+      },
+    );
+    await f.start(extended());
+    await advance(first - begin + 2.2);
+    expect(book).toHaveBeenCalledOnce();
+    if (phase === "cooldown") {
+      pending.resolve(ask(first + 2, 0.62));
+      await advance(0.1);
+    }
+    for (let i = 0; i < 30; i++) wake(first, 0.51 + (i % 5) / 100, 0.43);
+    if (phase === "busy") pending.resolve(ask(first + 2, 0.63));
+    await advance(0.5);
+    expect(book).toHaveBeenCalledOnce();
+    await advance(0.6);
+    expect(f.sent).toHaveBeenCalledOnce();
+    expect((await f.status()).openings?.[0]).toMatchObject({
+      checks: 2,
+      technical: false,
+      status: "attempted",
+    });
+    for (let i = 0; i < 30; i++) wake(first, 0.51, 0.49);
+    await advance(180);
+    expect(f.sent).toHaveBeenCalledOnce();
+    expect(await orders()).toHaveLength(1);
+    f.engine.stop();
+  },
+);
+
+it("discards a queued wake when a pending HTTP read outlives the price window", async () => {
+  let wake: (t: number, up?: number, down?: number) => void = () => {};
+  const pending = Promise.withResolvers<LiveMarket>();
+  const book = vi
+    .fn(async (now: number) => quote(now))
+    .mockReturnValueOnce(pending.promise);
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    {
+      prime: async () => {},
+      stream: (cb) => {
+        wake = cb!;
+        return {
+          warm: async () => {},
+          book,
+          status: () => ({ connected: true, fresh: true, t: first }),
+          close() {},
+        };
+      },
+    },
+  );
+  await f.start();
+  await advance(first - begin + 54.9);
+  wake(first, 0.45, 0.55);
+  await advance(0.2);
+  pending.resolve(quote(first + 55));
+  await advance(10);
+  expect(book).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect((await f.status()).openings?.[0]?.technical).toBe(true);
+  f.engine.stop();
+});
+
+it("tracks concurrent account and country failures independently and never submits on recovery", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start();
+  f.io.country.mockRejectedValue(new NetworkPause("secret1"));
+  f.client.refresh.mockRejectedValue(new NetworkPause("secret2"));
+  await advance(first - begin + 60);
+  const state = await f.status();
+  expect(
+    state.health
+      ?.filter((item) => item.status === "error")
+      .map((i) => i.key)
+      .sort(),
+  ).toEqual(["country", "wallet"]);
+  expect(state.openings?.[0]?.technical).toBe(true);
+  expect(JSON.stringify(state)).not.toMatch(/secret1|secret2/);
+  const signals = f.io.signal.mock.calls.length;
+  f.io.country.mockResolvedValue("CA");
+  await advance(61);
+  const partial = await f.status();
+  expect(partial.waiting).toBe("network");
+  expect(partial.health?.find((i) => i.key === "country")?.status).toBe("ok");
+  expect(partial.health?.find((i) => i.key === "wallet")?.status).toBe("error");
+  expect(store.notify).not.toHaveBeenCalledWith("service", "交易核验已恢复");
+  f.client.refresh.mockResolvedValue(undefined);
+  await advance(62);
+  expect((await f.status()).waiting).toBeUndefined();
+  expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect(f.io.signal).toHaveBeenCalledTimes(signals);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("pings the failed feed without creating a late signal, reservation or order", async () => {
+  const ticker = vi.fn(async () => true);
+  const f = fixture("CA", runtimeFixture(), { ticker });
+  f.io.signal.mockRejectedValue(Error("offline"));
+  await f.start();
+  await advance(first - begin + 60);
+  const signals = f.io.signal.mock.calls.length;
+  expect((await f.status()).waiting).toBe("network");
+  await advance(65);
+  expect(ticker).toHaveBeenCalledExactlyOnceWith("gate");
+  expect((await f.status()).waiting).toBeUndefined();
+  expect(f.io.signal).toHaveBeenCalledTimes(signals);
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+
+it("persists observation times, original price band and dispatch but no secrets; compact poll reads details on demand", async () => {
+  let rows: unknown;
+  const runtime = {
+    ...runtimeFixture(),
+    history: {
+      load: () => rows,
+      save: (data: unknown) => {
+        rows = structuredClone(data);
+      },
+    },
+  };
+  const f = fixture("CA", runtime);
+  f.buy.mockImplementationOnce(async (_order, guard, dispatch) => {
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  await f.start();
+  await advance(first - begin + 7);
+  const state = await f.status();
+  const entry = state.openings![0];
+  expect(entry).toMatchObject({
+    technical: false,
+    maxDepth: 50,
+    reason: "已撮合",
+  });
+  expect(entry.firstInRange).toBeGreaterThanOrEqual(first + 2);
+  expect(entry.lastInRange).toBeGreaterThanOrEqual(entry.firstInRange!);
+  expect(entry.sentAt).toBeGreaterThanOrEqual(entry.claimedAt!);
+  expect(entry.timeline?.at(-1)?.text).toBe("已撮合");
+  expect(JSON.stringify(rows)).not.toMatch(
+    /0x|token|wallet|owner|orderId|receipt|session/i,
+  );
+  expect(state.health?.find((i) => i.key === "storage")?.status).toBe("ok");
+  const compact = await (
+    await f.handle({ op: "status", compact: true })
+  ).json();
+  expect(compact.openings[0].timeline).toBeUndefined();
+  expect(compact.openings[0].timelineCount).toBe(entry.timeline!.length);
+  expect(await (await f.handle({ op: "timeline", t: first })).json()).toEqual({
+    t: first,
+    timeline: entry.timeline,
+  });
+  expect((await f.handle({ op: "timeline", t: first + 300 })).status).toBe(409);
+  expect(
+    await (await f.handle({ op: "statistics", days: 1 })).json(),
+  ).toMatchObject({ total: { matched: 1, pending: 1 } });
+  expect((await f.handle({ op: "statistics", days: 365 as 7 })).status).toBe(
+    409,
+  );
+  f.engine.stop();
+  const next = fixture("CA", runtime);
+  expect((await next.status()).openings?.[0]).toEqual(entry);
+  next.engine.stop();
 });

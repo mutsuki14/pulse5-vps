@@ -160,6 +160,7 @@ export async function execute(
   localGuard: () => void,
   expectedCountry: string,
   deps = { ledger, region, deskMarket },
+  hooks?: { refresh(): Promise<void>; dispatch(): void },
 ) {
   let id: string | undefined,
     result: {
@@ -197,7 +198,7 @@ export async function execute(
   const [, market] = await checkedReads(
     // A hard account refusal or rate limit takes precedence over a
     // simultaneous transient public quote or price change.
-    wallet.refresh().then(() => {
+    (hooks ? hooks.refresh() : wallet.refresh()).then(() => {
       const issue = openingIssue(expectedCountry, wallet);
       if (issue) throw new RegionError(issue);
     }),
@@ -231,6 +232,7 @@ export async function execute(
         automated: i.automated,
       },
       async () => validate(await readMarket()),
+      ...(hooks ? ([hooks.dispatch] as const) : []),
     );
   } catch (err) {
     const { UnknownExecution } = await import("./liveWallet");

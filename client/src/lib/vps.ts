@@ -14,6 +14,7 @@ export type PushChoices = {
   service: boolean;
   trade: boolean;
   alert: boolean;
+  daily?: boolean;
 };
 export type VPSState = {
   since: number;
@@ -65,6 +66,7 @@ export async function vpsCommand(
     data.since <= 0 ||
     typeof data.recoverSigner !== "boolean" ||
     !data.push ||
+    (data.push.daily !== undefined && typeof data.push.daily !== "boolean") ||
     !["configured", "enabled", "service", "alert", "trade"].every(
       (key) => typeof data.push[key] === "boolean",
     )
@@ -85,6 +87,7 @@ export async function vpsCommand(
       service,
       trade,
       alert,
+      ...(data.push.daily === true ? { daily: true } : {}),
       ...(Number.isSafeInteger(lastAt) && lastAt > 0 ? { lastAt } : {}),
       ...(typeof lastResult === "string" ? { lastResult } : {}),
     },

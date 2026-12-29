@@ -54,11 +54,11 @@ function remove(path) {
     if (e.code !== "ENOENT") throw e;
   }
 }
-const maxBytes = 65536;
 export function openVault(dir, credential) {
   const key = privateFile(credential, 32);
   if (key.length !== 32) throw Error("Invalid service credential");
   return function file(name) {
+    const maxBytes = name === "openings" ? 1536 * 1024 : 65536;
     if (!["execution", "pushplus", "openings"].includes(name))
       throw Error("Unknown purpose");
     const path = join(dir, name + ".enc");

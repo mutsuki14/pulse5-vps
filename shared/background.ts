@@ -31,6 +31,7 @@ export type LocalCommand =
       renew?: true;
     }
   | LocalStart
+  | { op: "statistics"; days: 1 | 7 | 30 }
   | { op: "pause"; session: string }
   | {
       op: "resume";
@@ -39,7 +40,9 @@ export type LocalCommand =
       confirmed: true;
       late?: LateEntry | null;
     }
-  | { op: "status" | "stop" };
+  | { op: "timeline"; t: number }
+  | { op: "status"; compact?: boolean }
+  | { op: "stop" };
 export type OpeningCheck = {
   t: number;
   at: number;
@@ -50,8 +53,36 @@ export type OpeningCheck = {
   side?: 1 | -1;
   status: "checking" | "skipped" | "attempted";
   reason: string;
+  timeline?: { at: number; text: string; ms?: number }[];
+  timelineCount?: number;
+  firstInRange?: number;
+  lastInRange?: number;
+  maxDepth?: number;
+  claimedAt?: number;
+  sentAt?: number;
+  technical?: boolean;
+};
+export type HealthItem = {
+  key:
+    | "signal"
+    | "ledger"
+    | "book"
+    | "country"
+    | "wallet"
+    | "clock"
+    | "stream"
+    | "storage"
+    | "loop";
+  status: "ok" | "error" | "checking" | "idle";
+  at?: number;
+  ms?: number;
+  failures?: number;
+  next?: number;
+  note?: string;
 };
 export type LocalState = {
+  health?: HealthItem[];
+  reservationWarning?: string;
   phase: "idle" | "preparing" | "prepared" | "starting" | "running" | "stopped";
   waiting?: "network" | "permission" | "authorization";
   message: string;

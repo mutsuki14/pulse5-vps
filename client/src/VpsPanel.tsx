@@ -143,6 +143,7 @@ const options = [
   ["alert", "异常提醒"],
   ["trade", "交易动态"],
   ["service", "服务状态"],
+  ["daily", "自动执行日报"],
 ] as const;
 function PushSettings({ push }: { push: VPSState["push"] }) {
   const cache = useQueryClient();
@@ -153,7 +154,7 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
   const [error, setError] = useState("");
-  const { enabled, service, alert, trade } = draft ?? push;
+  const { enabled, service, alert, trade, daily = false } = draft ?? push;
   const dirty = changed || !!draft;
   async function apply(body: VPSCommand) {
     if (busy) return;
@@ -195,6 +196,7 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
       service,
       alert,
       trade,
+      daily,
       ...(value ? { token: value } : {}),
     });
   }
@@ -208,7 +210,13 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
             checked={enabled}
             disabled={busy || !!confirm}
             onChange={(e) =>
-              setDraft({ enabled: e.target.checked, service, alert, trade })
+              setDraft({
+                enabled: e.target.checked,
+                service,
+                alert,
+                trade,
+                daily,
+              })
             }
           />
           开启推送
@@ -242,7 +250,7 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
           <label key={key} className="pm-check">
             <input
               type="checkbox"
-              checked={(draft ?? push)[key]}
+              checked={(draft ?? push)[key] ?? false}
               disabled={busy || !!confirm}
               onChange={(e) =>
                 setDraft({
@@ -250,6 +258,7 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
                   service,
                   trade,
                   alert,
+                  daily,
                   [key]: e.target.checked,
                 })
               }
@@ -258,6 +267,12 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
           </label>
         ))}
       </div>
+      {daily && (
+        <p className="pm-meta">
+          每日 00:05
+          左右（UTC+8）推送前一日自动订单的预留、撮合和结算笔数。日报不含账户和金额。
+        </p>
+      )}
       {confirm ? (
         <div className="vp-confirm">
           <p>
@@ -304,7 +319,7 @@ function PushSettings({ push }: { push: VPSState["push"] }) {
           )}
         </div>
       )}
-      {enabled && !service && !trade && !alert && (
+      {enabled && !service && !trade && !alert && !daily && (
         <p className="pm-meta">未选择通知类别，将不会收到自动推送。</p>
       )}
       {dirty && <p className="pm-meta">设置尚未保存。请保存后再测试推送。</p>}

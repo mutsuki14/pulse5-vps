@@ -1,13 +1,47 @@
 import { checkManagementSession } from "./managementSession";
 import { onVps, vpsLogin, vpsStop } from "./vps";
 import { useQuery } from "@tanstack/react-query";
-import type { LocalCommand, LocalState, LocalTicket } from "@shared/background";
+import type { RunCounts, RunStats } from "@shared/run-stats";
+import type {
+  LocalCommand,
+  LocalState,
+  LocalTicket,
+  OpeningCheck,
+} from "@shared/background";
+
+type TimelineResponse = {
+  t: number;
+  timeline: NonNullable<OpeningCheck["timeline"]>;
+};
+
+function hasCounts(row: RunCounts | null) {
+  return (
+    row &&
+    [
+      row.attempts,
+      row.matched,
+      row.settled,
+      row.wins,
+      row.pending,
+      row.uncertain,
+      row.unfilled,
+    ].every((n) => Number.isSafeInteger(n) && n >= 0)
+  );
+}
 
 export const onDevice = () =>
   !!document.querySelector("meta[name=pulse-private]");
 export async function localCommand<T extends LocalCommand>(
   body: T,
-): Promise<T extends { op: "prepare" } ? LocalTicket : LocalState> {
+): Promise<
+  T extends { op: "prepare" }
+    ? LocalTicket
+    : T extends { op: "statistics" }
+      ? RunStats
+      : T extends { op: "timeline" }
+        ? TimelineResponse
+        : LocalState
+> {
   if (!onDevice()) throw Error("后台功能仅限本机版");
   const res = await fetch("/api/live/background", {
     method: "POST",
@@ -35,6 +69,35 @@ export async function localCommand<T extends LocalCommand>(
           ? "未能确认后台状态。" + vpsStop
           : "未能确认后台状态。请在终端输入 S 并按回车停止新订单。"),
     );
+  if (
+    body.op === "timeline" &&
+    (data.t !== body.t ||
+      !Array.isArray(data.timeline) ||
+      !data.timeline.every(
+        (event: TimelineResponse["timeline"][number]) =>
+          Number.isFinite(event?.at) &&
+          typeof event.text === "string" &&
+          (event.ms == null || Number.isFinite(event.ms)),
+      ))
+  )
+    throw Error("本场执行时间线不可用。");
+  // An outdated controller may still reply with an ordinary status snapshot.
+  // Keep malformed reports from taking down the live controls.
+  if (
+    body.op === "statistics" &&
+    (data.days !== body.days ||
+      !Number.isSafeInteger(data.start) ||
+      !Number.isSafeInteger(data.end) ||
+      data.start < 0 ||
+      !Number.isFinite(new Date((data.end + 28800) * 1000).getTime()) ||
+      data.end - data.start !== body.days * 86400 ||
+      !Number.isSafeInteger(data.longestLoss) ||
+      !hasCounts(data.total) ||
+      ![data.windows, data.venues, data.steps].every(
+        (rows) => Array.isArray(rows) && rows.every(hasCounts),
+      ))
+  )
+    throw Error("统计数据不完整，请刷新重试。");
   return data;
 }
 
@@ -42,7 +105,7 @@ export function useBackground(enable: boolean) {
   return useQuery({
     enabled: enable && onDevice(),
     queryKey: ["local-background"],
-    queryFn: () => localCommand({ op: "status" }),
+    queryFn: () => localCommand({ op: "status", compact: true }),
     retry: false,
     networkMode: "always",
     refetchOnWindowFocus: "always",

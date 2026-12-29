@@ -126,6 +126,10 @@ try {
   );
   await boot();
   assert.equal((await post({ op: "status" })).status, 401);
+  assert.equal(
+    (await post({ op: "statistics", days: 1 }, "background")).status,
+    401,
+  );
   assert.equal((await post({ op: "check" }, "update")).status, 401);
   assert.match(
     await (await fetch(url + "/live")).text(),
@@ -181,6 +185,27 @@ try {
   assert.match((await get()).push.lastResult, /已受理/);
   await boot("1", true);
   assert.equal((await get("background")).phase, "idle");
+  const compact = await (
+    await post({ op: "status", compact: true }, "background")
+  ).json();
+  assert.equal(compact.health.length, 9);
+  assert.deepEqual(compact.openings, []);
+  for (const days of [1, 7, 30]) {
+    const stats = await (
+      await post({ op: "statistics", days }, "background")
+    ).json();
+    assert.equal(stats.total.attempts, 0);
+    assert.equal(stats.windows.length, 5);
+    assert.equal(stats.steps.length, 8);
+  }
+  assert.equal(
+    (await post({ op: "statistics", days: 90 }, "background")).status,
+    409,
+  );
+  assert.equal(
+    (await post({ op: "timeline", t: 0 }, "background")).status,
+    409,
+  );
   // The controller bundled in the release must use the server's own check,
   // ignoring a country sent by the client as evidence of VPS eligibility.
   const prepare = {

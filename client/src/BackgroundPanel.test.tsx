@@ -2,9 +2,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { EntryWindow, entryDraft, readEntry } from "./EntryWindow";
-import { localCommand } from "./lib/localBackground";
+import { localCommand, useBackground } from "./lib/localBackground";
 import { pairKey } from "./lib/walletMemory";
-import type { LocalState } from "@shared/background";
+import { StatisticsReport } from "./ExecutionDashboard";
+import type { RunStats } from "@shared/run-stats";
+import type { LocalState, OpeningCheck } from "@shared/background";
 const idle: LocalState = {
   phase: "idle",
   message: "未启动",
@@ -329,4 +331,271 @@ it("validates late entry prices and exclusive seconds before a real launch or re
   expect(
     readEntry({ ...fields, enabled: false, until: "55" }, 6000).error,
   ).toBe("");
+});
+
+const ten = Date.UTC(2026, 11, 29, 2) / 1000;
+it("prioritizes unhealthy checks and the reservation warning, and hides stale retry times", () => {
+  const state: LocalState = {
+    ...running,
+    reservationWarning: "请核对预留金额。",
+    health: [
+      { key: "book", status: "ok", at: ten + 1, ms: 0 },
+      {
+        key: "ledger",
+        status: "error",
+        at: ten,
+        failures: 2,
+        ms: 125,
+        next: ten + 9,
+      },
+      { key: "stream", status: "idle", note: "等待订阅" },
+    ],
+  };
+  const view = html(state);
+  expect(view).toContain("系统健康中心");
+  expect(view).toContain("订单账本异常");
+  expect(view).toContain("请核对预留金额。");
+  expect(view.indexOf("请核对预留金额。")).toBeLessThan(
+    view.indexOf("系统健康中心"),
+  );
+  expect(view.indexOf(">订单账本<")).toBeLessThan(view.indexOf(">盘口查询<"));
+  expect(view).toContain("10:00:00 · 125 ms · 连续失败 2 次 · 下次 10:00:09");
+  expect(view).toContain("10:00:01 · 0 ms");
+  expect(view).toContain("等待订阅");
+  const stale = html(state, true);
+  expect(stale).not.toContain("下次 10:00:09");
+  expect(stale).toContain("连接中断，显示上次读取");
+});
+
+it("uses explicit technical classifications, retaining old, paused and in-progress rows outside the rate", () => {
+  const base: OpeningCheck = {
+    t: ten,
+    at: ten + 56,
+    checks: 5,
+    mode: "normal",
+    source: "auto",
+    venue: "gate",
+    side: -1,
+    status: "skipped",
+    reason: "已超过窗口",
+  };
+  const view = html({
+    ...running,
+    openings: [
+      {
+        ...base,
+        technical: true,
+        timeline: [{ at: ten + 54.019, text: "读取盘口" }],
+        firstInRange: ten + 54.019,
+        lastInRange: ten + 55.733,
+        maxDepth: 0,
+      },
+      {
+        ...base,
+        t: ten - 300,
+        status: "attempted",
+        technical: false,
+        claimedAt: ten - 297,
+        sentAt: ten - 296.9,
+        maxDepth: 5.26,
+      },
+      { ...base, t: ten - 600 },
+      { ...base, t: ten - 900, status: "checking", technical: false },
+      { ...base, t: ten - 1200, side: undefined, technical: false },
+      { ...base, t: ten - 1500, reason: "已暂停" },
+    ],
+  });
+  for (const phrase of [
+    "开局诊断 · 最近 6 场",
+    "技术漏单 1 / 2（50.0%）",
+    "仅看技术漏单",
+    "首次符合价格 +54.019 秒",
+    "限价内最大深度 $0.00",
+    "限价内最大深度 $5.26",
+    "最后符合价格 +55.733 秒",
+    "预留 +3 秒 · 发送 +3.1 秒",
+  ])
+    expect(view).toContain(phrase);
+  expect(html({ ...idle, openings: [base] })).not.toMatch(
+    /技术漏单|执行时间线/,
+  );
+});
+
+const counts = {
+  attempts: 10,
+  matched: 6,
+  settled: 4,
+  wins: 3,
+  pending: 2,
+  uncertain: 1,
+  unfilled: 3,
+};
+const stats: RunStats = {
+  days: 7,
+  start: ten - 7 * 86400,
+  end: ten,
+  longestLoss: 1,
+  total: counts,
+  windows: [{ from: 55, until: 90, ...counts }],
+  venues: [{ venue: "gate", ...counts }],
+  steps: [{ step: 2, ...counts }],
+};
+it("shows fill, confirmed hit and unresolved counts separately, with no guessed outcomes or P/L", () => {
+  const props = { group: "windows" as const, setGroup: vi.fn() };
+  const view = renderToStaticMarkup(
+    <StatisticsReport {...props} data={stats} />,
+  );
+  expect(
+    renderToStaticMarkup(
+      <StatisticsReport {...props} data={stats} group="venues" />,
+    ),
+  ).toContain("Gate.io");
+  expect(
+    renderToStaticMarkup(
+      <StatisticsReport {...props} data={stats} group="steps" />,
+    ),
+  ).toContain("第 2 笔");
+  for (const phrase of [
+    "12-22 10:00 至 12-29 10:00",
+    "成交率",
+    "60.0%",
+    "75.0%",
+    "55–90 秒",
+    "单账户最长连错",
+    "撮合待结算 2",
+    "成交待确认 1",
+    "未成交 3",
+  ])
+    expect(view).toContain(phrase);
+  expect(view).not.toMatch(/利润|盈亏|收益/);
+  const noResults = { ...counts, settled: 0, wins: 0, pending: 6 };
+  const unknown = renderToStaticMarkup(
+    <StatisticsReport
+      {...props}
+      data={{
+        ...stats,
+        total: noResults,
+        windows: [{ from: 55, until: 90, ...noResults }],
+      }}
+    />,
+  );
+  expect(unknown).toContain("命中率</small><b>—</b>");
+  expect(unknown).not.toMatch(/NaN|Infinity/);
+  const empty = renderToStaticMarkup(
+    <StatisticsReport
+      {...props}
+      data={{
+        ...stats,
+        total: {
+          attempts: 0,
+          matched: 0,
+          settled: 0,
+          wins: 0,
+          pending: 0,
+          uncertain: 0,
+          unfilled: 0,
+        },
+      }}
+    />,
+  );
+  expect(empty).toContain("这段时间没有自动订单预留记录");
+});
+
+it("keeps statistics dormant on initial render and requests only the selected range via the authenticated route", async () => {
+  vi.stubGlobal("document", { querySelector: () => ({}) });
+  const request = vi.fn(async () => Response.json(stats));
+  vi.stubGlobal("fetch", request);
+  expect(html(running)).toContain("实盘统计");
+  expect(request).not.toHaveBeenCalled();
+  const reply = await localCommand({ op: "statistics", days: 7 });
+  expect(reply.days).toBe(7);
+  expect(request).toHaveBeenCalledWith(
+    "/api/live/background",
+    expect.objectContaining({
+      method: "POST",
+      cache: "no-store",
+      redirect: "error",
+      credentials: "same-origin",
+      body: JSON.stringify({ op: "statistics", days: 7 }),
+    }),
+  );
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it("rejects an incompatible statistics snapshot without exposing a raw payload", async () => {
+  vi.stubGlobal("document", { querySelector: () => ({}) });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ ...stats, windows: [null] })),
+  );
+  await expect(localCommand({ op: "statistics", days: 7 })).rejects.toThrow(
+    "统计数据不完整",
+  );
+});
+
+it("requests compact status on the polling path, retaining expandable rows for history without fetching them", async () => {
+  const snapshot: LocalState = {
+    ...running,
+    openings: [
+      {
+        t: ten,
+        at: ten + 50,
+        checks: 5,
+        mode: "normal",
+        source: "auto",
+        status: "skipped",
+        reason: "核验超时",
+        timelineCount: 4,
+      },
+    ],
+  };
+  vi.stubGlobal("document", { querySelector: () => ({}) });
+  const request = vi.fn(async () => Response.json(snapshot));
+  vi.stubGlobal("fetch", request);
+  const cache = new QueryClient();
+  let refresh!: ReturnType<typeof useBackground>["refetch"];
+  function Poll() {
+    refresh = useBackground(true).refetch;
+    return null;
+  }
+  renderToStaticMarkup(
+    <QueryClientProvider client={cache}>
+      <Poll />
+    </QueryClientProvider>,
+  );
+  const { data } = await refresh();
+  expect(request).toHaveBeenCalledWith(
+    "/api/live/background",
+    expect.objectContaining({
+      body: JSON.stringify({ op: "status", compact: true }),
+    }),
+  );
+  // Rendering the collapsed history must not need a QueryClient or query all slots.
+  expect(html(data)).toContain("执行时间线 · 4 条");
+  expect(request).toHaveBeenCalledOnce();
+  cache.clear();
+});
+
+it("requests one opening and rejects mismatched or damaged execution timelines", async () => {
+  vi.stubGlobal("document", { querySelector: () => ({}) });
+  const timeline = [{ at: ten + 2.019, text: "读取盘口", ms: 0 }];
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ t: ten, timeline }))
+    .mockResolvedValueOnce(Response.json({ t: ten - 300, timeline }))
+    .mockResolvedValueOnce(Response.json({ t: ten, timeline: [null] }));
+  vi.stubGlobal("fetch", request);
+  const command = { op: "timeline", t: ten } as const;
+  const reply = await localCommand(command);
+  expect(reply.timeline).toEqual(timeline);
+  expect(request).toHaveBeenCalledWith(
+    "/api/live/background",
+    expect.objectContaining({
+      body: JSON.stringify(command),
+      cache: "no-store",
+      credentials: "same-origin",
+    }),
+  );
+  await expect(localCommand(command)).rejects.toThrow("执行时间线不可用");
+  await expect(localCommand(command)).rejects.toThrow("执行时间线不可用");
 });

@@ -9,7 +9,7 @@ import { createLocalServer, localKey, lockDirectory } from "./local.mjs";
 import { openVault } from "./vault.mjs";
 import { createPushPlus } from "./pushplus.mjs";
 import { openDatabase } from "./sqlite.mjs";
-import { createBackground } from "./background.mjs";
+import { createBackground, runStats } from "./background.mjs";
 import worker from "./worker.mjs";
 import { updateCommand } from "./update-client.mjs";
 
@@ -122,6 +122,11 @@ async function start() {
     },
   );
   push.notify("service", "VPS 服务已启动，正在核对后台任务。");
+  // Independent of the trading loop. Disabled subscriptions skip the query.
+  const digest = () => void push.reportDaily((end) => runStats(db, 1, end));
+  const dailyTimer = setInterval(digest, 60_000);
+  dailyTimer.unref();
+  digest();
   let closing = false,
     watchdog;
   const halt = () => {
@@ -144,6 +149,7 @@ async function start() {
     if (closing) return;
     closing = true;
     clearInterval(poll);
+    clearInterval(dailyTimer);
     clearInterval(watchdog);
     push.close();
     bridge?.close();

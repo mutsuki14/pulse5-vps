@@ -56,12 +56,13 @@ test("approved pause, resumption, reconciliation and missed opening events reach
     ["alert", "本场有信号，技术核验未通过，请查看开局诊断"],
     ["alert", "订单仍需人工核对，请检查成交与档位"],
     ["alert", "对账确认未成交，请核对下一档"],
+    ["alert", "预留进度与账本不一致，请核对累计额度"],
   ]) {
     service.notify(kind, text);
     await tick(11000);
     assert.ok(JSON.parse(calls.at(-1).body).content.includes(text));
   }
-  assert.equal(calls.length, 7);
+  assert.equal(calls.length, 8);
 });
 
 test("setup, unchanged token, categories, disabled test and clear never disclose credentials", async (t) => {
@@ -372,4 +373,137 @@ test("only allows fixed read-stage alerts and never forwards extra details", asy
   await tick(11000);
   assert.ok(!calls.at(-1)?.body.includes("sensitive"));
   assert.ok(calls.at(-1)?.body.includes("请登录工作台核对"));
+});
+
+const dayEnd = Date.parse("2026-12-26T16:00:00Z") / 1000;
+const toReport = (4 * 60 + 5) * 60_000;
+const report = (end) => ({
+  end,
+  total: {
+    attempts: 7,
+    matched: 4,
+    settled: 3,
+    wins: 2,
+    pending: 1,
+    uncertain: 2,
+    unfilled: 1,
+    account: "private data",
+    amount: 2027,
+  },
+});
+
+test("daily report is opt-in, uses previous UTC+8 date at 00:05 and deduplicates across restarts", async (t) => {
+  const { service, open, calls, tick, stored } = fixture(t);
+  let reads = 0;
+  function read(end) {
+    reads++;
+    return report(end);
+  }
+  await service.reportDaily(read);
+  assert.equal(reads, 0);
+  await assert.rejects(
+    service.command({ op: "save", ...config, daily: "yes" }),
+    /推送开关/,
+  );
+  const state = await service.command({ op: "save", ...config, daily: true });
+  assert.equal(state.daily, true);
+  await tick(toReport - 1);
+  await service.reportDaily(read);
+  assert.equal(reads, 0);
+  await tick(1);
+  await Promise.all([service.reportDaily(read), service.reportDaily(read)]);
+  await service.reportDaily(read);
+  service.notify("daily", "private data");
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(stored().lastDailyEnd, dayEnd * 1000);
+  assert.ok(!JSON.stringify(service.status()).includes("lastDailyEnd"));
+  const body = JSON.parse(calls[0].body);
+  assert.match(body.title, /自动执行日报/);
+  assert.match(body.content, /2026-12-26（UTC\+8）/);
+  assert.match(
+    body.content,
+    /预留 7 笔，已撮合 4 笔，未成交 1 笔，回执未明 2 笔/,
+  );
+  assert.match(body.content, /官方已结算 3 笔，命中 2 笔，待结算 1 笔/);
+  assert.doesNotMatch(body.content, /private|2027|1111111/);
+  service.close();
+  const restarted = open();
+  await restarted.command({ op: "save", ...config });
+  assert.equal(restarted.status().daily, true);
+  await restarted.reportDaily(read);
+  await tick(60_000);
+  assert.equal(calls.length, 1);
+  assert.equal(reads, 1);
+  await tick(86400_000);
+  await restarted.reportDaily(read);
+  await tick();
+  assert.equal(reads, 2);
+  assert.equal(calls.length, 2);
+  assert.match(JSON.parse(calls[1].body).content, /2026-12-27（UTC\+8）/);
+});
+
+test("daily summary rejects unexpected counts, retrying after safe reads and a persisted guard", async (t) => {
+  const { service, open, calls, tick } = fixture(t);
+  await service.command({ op: "save", ...config, daily: true });
+  service.close();
+  await tick(toReport + 3 * 3600000);
+  const broken = open({
+    save() {
+      throw Error("private error");
+    },
+  });
+  await broken.reportDaily(report);
+  await tick();
+  assert.equal(calls.length, 0);
+  assert.match(broken.status().lastResult, /无法保存/);
+  broken.close();
+  const restarted = open();
+  for (const bad of ["private data", -1, 1.1, 289, undefined, 4]) {
+    await restarted.reportDaily((end) => {
+      const stats = report(end);
+      stats.total.wins = bad;
+      return stats;
+    });
+    await tick();
+    assert.equal(calls.length, 0);
+    assert.match(restarted.status().lastResult, /日报读取失败/);
+  }
+  await restarted.reportDaily(() => {
+    throw Error("private error");
+  });
+  assert.doesNotMatch(JSON.stringify(restarted.status()), /private/);
+  await restarted.reportDaily(report);
+  await tick();
+  assert.equal(calls.length, 1);
+});
+
+test("changing the token cancels a pending read and does not send old stats to a new recipient", async (t) => {
+  const { service, calls, tick } = fixture(t);
+  await service.command({ op: "save", ...config, daily: true });
+  await tick(toReport);
+  let release;
+  const pending = service.reportDaily(
+    (end) =>
+      new Promise((resolve) => {
+        release = () => resolve(report(end));
+      }),
+  );
+  await service.command({
+    op: "save",
+    ...config,
+    daily: true,
+    token: "b".repeat(32),
+  });
+  release();
+  await pending;
+  await service.reportDaily(report);
+  await tick();
+  assert.equal(calls.length, 0);
+  await service.command({ op: "save", ...config, enabled: false, daily: true });
+  await tick(86400_000);
+  await service.reportDaily(report);
+  await tick();
+  assert.equal(calls.length, 0);
 });
