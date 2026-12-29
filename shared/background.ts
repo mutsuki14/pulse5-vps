@@ -29,6 +29,8 @@ export type LocalCommand =
       renew?: true;
     }
   | LocalStart
+  | { op: "pause"; session: string }
+  | { op: "resume"; session: string; pausedAt: number; confirmed: true }
   | { op: "status" | "stop" };
 export type OpeningCheck = {
   t: number;
@@ -48,6 +50,13 @@ export type LocalState = {
   checked: number;
   spent: number;
   pending: boolean;
+  paused?: boolean;
+  pausedAt?: number;
+  balance?: number;
+  balanceAt?: number;
+  stream?: { connected: boolean; fresh: boolean; at?: number; t?: number };
+  warmAt?: number;
+  reconciliation?: string;
   openings?: OpeningCheck[];
   nextCheck?: number;
   session?: string;

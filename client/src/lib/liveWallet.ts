@@ -24,6 +24,7 @@ import {
 } from "@polymarket/client";
 import {
   fetchBalanceAllowance,
+  fetchMarketInfo,
   isWalletDeployed,
 } from "@polymarket/client/actions";
 import { privateKey, signerFrom } from "@polymarket/client/viem";
@@ -54,6 +55,18 @@ type Outcome = {
   status: "matched" | "submitted" | "rejected";
   orderId?: string;
 };
+export type ReceiptCheck = {
+  t: number;
+  claimed: number;
+  orderId: string;
+  conditionId: string;
+  side: 1 | -1;
+  price: number;
+  shares: number;
+  cost: number;
+};
+export type ReceiptResult =
+  "matched" | "unfilled" | "pending" | "unavailable" | "review";
 export type LiveWallet = {
   readonly owner: string;
   readonly wallet: string;
@@ -62,6 +75,7 @@ export type LiveWallet = {
   readonly sessionAddress: string | null;
   readonly validUntil: number | null;
   refresh(): Promise<void>;
+  verifyReceipt?(request: ReceiptCheck): Promise<ReceiptResult>;
   authorize(
     relayerKey: string,
     beforeGrant?: (address: string) => void,
@@ -368,6 +382,132 @@ async function confirmAutomatic(
   return false;
 }
 
+// Read a single known order. A queue acknowledgment, empty trade page or
+// transport failure alone never proves either settlement or cancellation.
+async function readReceipt(
+  client: SecureClient,
+  wallet: string,
+  expected: ReceiptCheck,
+): Promise<ReceiptResult> {
+  const { orderId, conditionId, side, price, shares, cost, t, claimed } =
+    expected;
+  if (
+    !/^0x[0-9a-f]{64}$/i.test(orderId) ||
+    !/^0x[0-9a-f]{64}$/i.test(conditionId) ||
+    !(side === 1 || side === -1) ||
+    !Number.isSafeInteger(t) ||
+    t % 300 ||
+    !Number.isSafeInteger(claimed) ||
+    claimed < t + 2 ||
+    claimed >= t + 55 ||
+    !Number.isSafeInteger(cost) ||
+    cost <= 0 ||
+    price <= 0 ||
+    price >= 1 ||
+    !(shares > 0)
+  )
+    return "review";
+  // Bound the entire lookup, even when several pages are needed.
+  const read = { ...options, signal: AbortSignal.timeout(8000) };
+  const order = await client.fetchOrder({ orderId }, read);
+  const outcome = side === 1 ? "Up" : "Down";
+  const at = Date.parse(order.createdAt) / 1000;
+  const cap = micros(price);
+  if (
+    !same(order.id, orderId) ||
+    !same(order.conditionId, conditionId) ||
+    !same(order.makerAddress, wallet) ||
+    order.owner !== client.credentials.key ||
+    order.outcome !== outcome ||
+    order.side !== OrderSide.BUY ||
+    order.orderType !== OrderType.FOK ||
+    !(at >= claimed - 5 && at < t + 65) ||
+    fillUnits(order.price) <= 0n ||
+    fillUnits(order.price) > cap ||
+    fillUnits(order.originalSize) <= 0n
+  )
+    return "review";
+  // The legacy ledger stores the condition and direction, not a token ID.
+  // Resolve their exact mapping from CLOB, including V2 position IDs.
+  const { tokens } = await fetchMarketInfo(client, { conditionId }, read);
+  if (
+    tokens.length !== 2 ||
+    tokens[0].assetId === tokens[1].assetId ||
+    !tokens.some((token) => token.outcome === "Up") ||
+    !tokens.some((token) => token.outcome === "Down") ||
+    tokens.find((token) => token.outcome === outcome)?.assetId !== order.assetId
+  )
+    return "review";
+
+  const sizeMatched = fillUnits(order.sizeMatched);
+  const state = order.status.toUpperCase().replace(/^ORDER_STATUS_/, "");
+  const cancelled =
+    state === "CANCELED" || state === "CANCELLED" || state === "REJECTED";
+  if (!cancelled && state !== "MATCHED") return "pending";
+  const seen = new Set<string>();
+  const linked = new Set(order.associateTrades);
+  let pages = 0,
+    confirmed = 0,
+    failed = 0,
+    units = 0n,
+    notional = 0n;
+  for await (const page of client.listAccountTrades(
+    { assetId: order.assetId, market: conditionId },
+    read,
+  )) {
+    if (page.limitReached || (++pages >= 3 && page.hasMore)) return "review";
+    for (const fill of page.items) {
+      if (!same(fill.takerOrderId, orderId)) {
+        if (linked.has(fill.id)) return "review";
+        continue;
+      }
+      const size = fillUnits(fill.size),
+        paid = fillUnits(fill.price);
+      if (
+        !fill.id ||
+        seen.has(fill.id) ||
+        !same(fill.makerAddress, wallet) ||
+        fill.owner !== order.owner ||
+        !same(fill.conditionId, conditionId) ||
+        fill.assetId !== order.assetId ||
+        fill.outcome !== outcome ||
+        fill.side !== OrderSide.BUY ||
+        fill.traderSide !== "TAKER" ||
+        size <= 0n ||
+        paid <= 0n ||
+        paid > cap
+      )
+        return "review";
+      seen.add(fill.id);
+      units += size;
+      notional += size * paid;
+      if (fill.status === "TRADE_STATUS_FAILED") failed++;
+      else if (fill.status === "TRADE_STATUS_CONFIRMED") confirmed++;
+      else return "pending";
+    }
+  }
+  if (order.associateTrades.some((id) => !seen.has(id))) return "pending";
+  if (cancelled)
+    return sizeMatched === 0n && !seen.size ? "unfilled" : "review";
+  if (!sizeMatched || units < sizeMatched) return "pending";
+  if (units !== sizeMatched || (failed && confirmed)) return "review";
+  // Automatic attempts reserve principal plus fee. Recover the principal
+  // in integer cents from the six-place minimum share amount and price cap.
+  const minimum = micros(shares);
+  const cents = (minimum * cap + 5_000_000_000n) / 10_000_000_000n;
+  const target = cents * 10_000_000_000n;
+  if (
+    units < minimum ||
+    cents < 100n ||
+    cents > BigInt(cost) ||
+    target / cap !== minimum ||
+    notional > target ||
+    target - notional > BigInt(seen.size) * 1_000_000n
+  )
+    return "review";
+  return failed ? "unfilled" : "matched";
+}
+
 function onlyClob(key: SessionKey) {
   return key.scopes.length === 1 && key.scopes[0] === SessionKeyKnownScope.CLOB;
 }
@@ -387,7 +527,7 @@ type Provider = EIP1193Provider & {
   isOkxWallet?: boolean;
   isOKExWallet?: boolean;
 };
-function findOKX(): Provider {
+export function findOKX(): Provider {
   const host = window as Window & {
     okxwallet?: Provider & { ethereum?: Provider };
     ethereum?: Provider;
@@ -944,6 +1084,22 @@ async function openWallet(
       return validUntil;
     },
     close,
+    async verifyReceipt(request) {
+      if (!local || !session || closed) return "review";
+      try {
+        await connected();
+        const verdict = await readReceipt(primary(), wallet, request);
+        await connected();
+        return verdict;
+      } catch (error) {
+        if (rateLimited(error)) return "review";
+        if (error instanceof RequestRejectedError) {
+          if (error.status === 404) return "pending";
+          if (!isTransientStatus(error.status)) return "review";
+        }
+        return error instanceof WalletError ? "review" : "unavailable";
+      }
+    },
     async refresh() {
       try {
         await inspect(undefined, true);

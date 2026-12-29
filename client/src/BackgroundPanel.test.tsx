@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { localCommand } from "./lib/localBackground";
+import { pairKey } from "./lib/walletMemory";
 import type { LocalState } from "@shared/background";
 const idle: LocalState = {
   phase: "idle",
@@ -153,8 +154,33 @@ it("makes stop available on a reopened desk before connecting any wallet", () =>
   const fresh = render();
   expect(fresh).toContain("连接 OKX 并验证账户");
   expect(fresh).toContain("本机后台");
+  expect(fresh).toContain("用 OKX 识别地址");
+  expect(fresh).toContain("验证通过后在此浏览器记住账户");
+  const pair = { wallet: "0x" + "a".repeat(40), owner: "0x" + "b".repeat(40) };
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => (k === pairKey ? JSON.stringify(pair) : null),
+  });
+  const saved = render();
+  expect(saved).toContain("忘记配对");
+  expect(saved).toContain('value="' + pair.wallet + '"');
+  expect(saved).not.toContain(pair.owner);
+  expect(saved).toContain("连接 OKX 并验证账户");
+  expect(saved).not.toContain("用 OKX 识别地址");
+  expect(saved).not.toContain("已连接 · 待命");
+  cache.setQueryData(["local-background"], {
+    ...running,
+    paused: true,
+    pausedAt: idle.checked,
+  });
+  const paused = render();
+  expect(paused).toContain("本机后台已暂停");
+  expect(paused).not.toContain("连接 OKX 并验证账户");
+  expect(paused).not.toContain("Relayer API Key");
+  expect(paused).toContain("继续执行");
+  expect(paused).not.toContain("核对本场实盘订单");
   vi.stubGlobal("document", { querySelector: () => null });
   expect(render()).not.toContain("本机后台 · 持续运行");
+  expect(render()).not.toContain(pair.wallet);
   cache.clear();
 });
 
@@ -178,4 +204,71 @@ it("shows the next budget reset separately from the platform grant expiry", () =
   });
   for (const text of ["平台授权到期", "等待次日额度", "累计已预留", "恢复时间"])
     expect(view).toContain(text);
+});
+
+const running: LocalState = {
+  ...idle,
+  message: "已核验",
+  phase: "running",
+  session: "0x" + "3".repeat(40),
+  walletLabel: "0xaaaa…bbb",
+  end: idle.checked + 7200,
+  balance: 31.05,
+  balanceAt: idle.checked - 30,
+  warmAt: idle.checked - 15,
+  stream: { connected: true, fresh: true, at: idle.checked - 1 },
+  reconciliation: "已核对订单",
+  plan: {
+    source: "coinbase",
+    mode: "normal",
+    daily: 8000,
+    total: 20000,
+    limit: 6000,
+    stakes: Array(8).fill(500),
+  },
+  spent: 600,
+};
+
+it("displays the protected account snapshot, preheat and reconciliation without browser credentials", () => {
+  const view = html(running);
+  for (const phrase of [
+    "后台账户",
+    "0xaaaa…bbb",
+    "$31.05",
+    "可用余额快照",
+    "平台授权到期",
+    "暂停新单",
+    "停止后台",
+    "WebSocket 实时",
+    "最近预热",
+    "已核对订单",
+  ])
+    expect(view).toContain(phrase);
+  expect(view).not.toContain("Relayer API Key");
+  expect(
+    html({ ...running, stream: { connected: true, fresh: false } }),
+  ).toContain("HTTP 核验 · 等待实时盘口");
+  expect(html({ ...running, balance: 0 })).toContain("$0.00");
+  expect(html({ ...running, balanceAt: undefined })).not.toContain("$31.05");
+});
+
+it("requires an explicit second step before resuming a paused live session and keeps stop available", () => {
+  const paused = { ...running, paused: true, pausedAt: idle.checked };
+  const view = html(paused);
+  expect(view).toContain("已暂停新单");
+  expect(view).toContain(">继续执行</button>");
+  expect(view).not.toContain("确认继续实盘");
+  expect(view).toContain("停止后台");
+  expect(view).toContain("平台授权需单独撤销");
+  for (const invalid of [
+    html(paused, true),
+    html({ ...paused, pausedAt: undefined }),
+    html({ ...paused, session: undefined }),
+    html({ ...paused, waiting: "authorization" }),
+  ]) {
+    expect(invalid).not.toContain(">继续执行</button>");
+    expect(invalid).toContain("停止后台");
+  }
+  expect(html(paused, true)).toContain("已过时");
+  expect(html(paused, true)).not.toContain("WebSocket 实时");
 });

@@ -46,6 +46,24 @@ function fixture(t, fetch = ok, initial = config) {
   return { service: open(), open, calls, tick, stored: () => stored };
 }
 
+test("approved pause, resumption, reconciliation and missed opening events reach the selected channel", async (t) => {
+  const { service, calls, tick } = fixture(t);
+  for (const [kind, text] of [
+    ["service", "已暂停新单，保留交易会话"],
+    ["service", "已确认继续，从下一场执行"],
+    ["service", "后台已恢复，仍暂停新单"],
+    ["trade", "对账已确认成交，等待官方结算"],
+    ["alert", "本场有信号，技术核验未通过，请查看开局诊断"],
+    ["alert", "订单仍需人工核对，请检查成交与档位"],
+    ["alert", "对账确认未成交，请核对下一档"],
+  ]) {
+    service.notify(kind, text);
+    await tick(11000);
+    assert.ok(JSON.parse(calls.at(-1).body).content.includes(text));
+  }
+  assert.equal(calls.length, 7);
+});
+
 test("setup, unchanged token, categories, disabled test and clear never disclose credentials", async (t) => {
   const { service: s, calls, tick, stored } = fixture(t, ok, null);
   assert.deepEqual(s.status(), {

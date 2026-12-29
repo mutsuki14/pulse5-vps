@@ -110,6 +110,7 @@ const advance = (s: number) => vi.advanceTimersByTimeAsync(s * 1000);
 function fixture(
   country: string = preparation.country,
   runtime?: import("./background").BackgroundRuntime,
+  extra: Parameters<typeof createBackground>[1] = {},
 ) {
   const sent = vi.fn<() => ReturnType<LiveWallet["buy"]>>(async () => ({
     status: "matched" as const,
@@ -143,7 +144,7 @@ function fixture(
     ),
     book: vi.fn(async (now: number) => quote(now)),
   };
-  const engine = createBackground(db, io, runtime);
+  const engine = createBackground(db, { ...io, ...extra }, runtime);
   const { handle } = engine;
   const status = async (): Promise<LocalState> =>
     (await handle({ op: "status" })).json();
@@ -2053,5 +2054,326 @@ it("does not clear a post-reservation region outage with a ledger read", async (
   expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
   expect(f.buy).toHaveBeenCalledOnce();
   expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+const hold = { op: "pause", session: address } as const;
+const go = (state: LocalState) =>
+  ({
+    op: "resume",
+    session: address,
+    pausedAt: state.pausedAt!,
+    confirmed: true,
+  }) as const;
+it("retains a paused grant across reboot, preserves the step and never catches up", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start();
+  await advance(14);
+  expect((await f.handle({ ...hold, session: owner })).status).toBe(409);
+  const paused = await (await f.handle(hold)).json();
+  expect(paused).toMatchObject({
+    paused: true,
+    spent: 526,
+    balance: 500,
+    pausedAt: first + 6,
+  });
+  const key = store.load()!.pausedKey;
+  expect(key).toMatch(/^0x[0-9a-f]{64}$/i);
+  expect(store.load()!.sessionKey).toBeUndefined();
+  expect(JSON.stringify(paused)).not.toContain(key);
+  f.engine.shutdown();
+  official.mockResolvedValue(
+    new Map([[first, { side: -1, start: null, end: null }]]),
+  );
+  const g = fixture("CA", store);
+  await advance(1);
+  await flushRecovery();
+  g.client.balance = 111;
+  await advance(660);
+  const saved = await g.status();
+  expect(saved).toMatchObject({
+    paused: true,
+    step: 2,
+    balance: 111,
+    spent: 526,
+    pausedAt: paused.pausedAt,
+  });
+  expect(g.io.signal).not.toHaveBeenCalled();
+  expect(g.sent).not.toHaveBeenCalled();
+  expect(
+    (await g.handle({ ...go(saved), confirmed: false } as any)).status,
+  ).toBe(409);
+  expect((await g.handle({ ...go(saved), pausedAt: 1 })).status).toBe(409);
+  g.io.country.mockResolvedValueOnce("CH");
+  expect((await g.handle(go(saved))).status).toBe(409);
+  expect((await g.status()).paused).toBe(true);
+  g.client.balance = 0;
+  expect((await g.handle(go(saved))).status).toBe(409);
+  g.client.balance = 500;
+  expect((await g.handle(go(saved))).status).toBe(200);
+  expect(store.load()?.sessionKey).toBe(key);
+  expect(store.load()?.pausedKey).toBeUndefined();
+  await advance(240);
+  expect(g.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([
+    { t: first, step: 1 },
+    { t: first + 900, step: 2 },
+  ]);
+  expect((await g.status()).spent).toBe(947);
+  g.engine.stop();
+  expect(store.load()).toBeNull();
+});
+
+it("stops a read before reserve and rejects a previous resume after a second pause", async () => {
+  const f = fixture();
+  await f.start();
+  const wait = Promise.withResolvers<LiveMarket>();
+  f.io.book.mockReturnValueOnce(wait.promise);
+  await advance(11);
+  await f.handle(hold);
+  const paused = await f.status();
+  expect(paused.paused).toBe(true);
+  expect((await f.handle(go(paused))).status).toBe(409);
+  wait.resolve(quote(first + 3));
+  await advance(1);
+  expect((await f.handle(go(paused))).status).toBe(200);
+  await f.handle(hold);
+  expect((await f.handle(go(paused))).status).toBe(409);
+  await advance(605);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+it("never sends after pausing a reserved order, leaving a durable single claim", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  const wait = Promise.withResolvers<void>();
+  f.buy.mockImplementationOnce(async (_req, guard) => {
+    await wait.promise;
+    await guard();
+    return f.sent();
+  });
+  await f.start();
+  await advance(11);
+  expect(await orders()).toMatchObject([{ t: first, status: "reserved" }]);
+  await f.handle(hold);
+  wait.resolve();
+  await advance(120);
+  expect(await f.status()).toMatchObject({ paused: true, spent: 526 });
+  expect(store.load()?.pausedAt).toBeTruthy();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ t: first, status: "aborted" }]);
+  f.engine.stop();
+});
+it("a stop while resume is checking cannot write back the paused credential", async () => {
+  const store = runtimeFixture(),
+    f = fixture("CA", store);
+  await f.start();
+  await f.handle(hold);
+  const wait = Promise.withResolvers<string>();
+  f.io.country.mockReturnValueOnce(wait.promise);
+  const request = f.handle(go(await f.status()));
+  f.engine.stop();
+  wait.resolve("CA");
+  expect((await request).status).toBe(409);
+  await advance(360);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(store.load()).toBeNull();
+});
+it("invalidates a run if persisting the pause fails", async () => {
+  const store = runtimeFixture(),
+    f = fixture("CA", store);
+  await f.start();
+  store.save.mockImplementationOnce(() => {
+    throw Error("disk");
+  });
+  expect((await f.handle(hold)).status).toBe(409);
+  expect(store.load()).toBeNull();
+  await advance(610);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect((await f.status()).phase).toBe("stopped");
+});
+it("warms the next slot at -60 without reusing a balance or submitting before +2", async () => {
+  const store = { ...runtimeFixture(), prewarm: true };
+  const warm = vi.fn(async (_t: number) => {}),
+    prime = vi.fn(async () => {});
+  const book = vi.fn(async (now: number) => quote(now));
+  let wake: (t: number, up?: number, down?: number) => void = () => {};
+  const close = vi.fn();
+  const f = fixture("CA", store, {
+    prime,
+    stream: (callback) => {
+      wake = callback!;
+      return {
+        warm,
+        book,
+        status: () => ({
+          connected: true,
+          fresh: true,
+          t: first,
+          at: first + 2,
+        }),
+        close,
+      };
+    },
+  });
+  await f.start();
+  await f.handle(hold);
+  await advance(9);
+  expect((await f.handle(go(await f.status()))).status).toBe(200);
+  await advance(238);
+  expect(prime).not.toHaveBeenCalled();
+  await advance(2);
+  expect(prime).toHaveBeenCalledExactlyOnceWith(db, "gate", first + 300);
+  expect(warm).toHaveBeenCalledWith(first + 300);
+  expect((await f.status()).warmAt).toBe(first + 240);
+  expect(f.io.signal).not.toHaveBeenCalled();
+  expect(book).not.toHaveBeenCalled();
+  const count = f.client.refresh.mock.calls.length;
+  const high = quote(first + 302);
+  high.up.asks[0].price = 0.51;
+  book.mockResolvedValueOnce(high);
+  await advance(61.2);
+  expect(book).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  wake(first + 300, 0.5, 0.5);
+  await advance(1);
+  expect(book).toHaveBeenCalledOnce();
+  wake(first, 0.49, 0.5);
+  wake(first + 300, 0.51, 0.45);
+  expect(book).toHaveBeenCalledOnce();
+  wake(first + 300, 0.49, 0.51);
+  await advance(0.3);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.client.refresh.mock.calls.length).toBeGreaterThan(count);
+  expect(book.mock.calls.length).toBeGreaterThan(3);
+  expect(await orders()).toMatchObject([{ status: "matched", t: first + 300 }]);
+  f.engine.stop();
+  expect(close).toHaveBeenCalledOnce();
+});
+it("checks an ambiguous receipt after 5/15/30/60 seconds, also while paused, without replay", async () => {
+  const store = runtimeFixture();
+  const at: number[] = [];
+  const reconcile = vi.fn(async () => {
+    at.push(Date.now());
+    return "pending" as const;
+  });
+  const f = fixture("CA", store, { reconcile });
+  f.sent.mockResolvedValue({ status: "submitted", orderId: "pending-order" });
+  await f.start();
+  await advance(12);
+  await f.handle(hold);
+  await advance(65);
+  expect(at.map((t) => t - at[0])).toEqual([0, 10000, 25000, 55000]);
+  expect(at[0]).toBe(first * 1000 + 7100);
+  expect(reconcile.mock.calls[0].at(-1)).toBe("pending-order");
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect((await f.status()).reconciliation).toContain("证据不足");
+  expect(store.notify).toHaveBeenCalledWith(
+    "alert",
+    "订单仍需人工核对，请检查成交与档位",
+  );
+  f.engine.stop();
+});
+it("recovers outstanding read-only reconciliation after restart and stops on a definite result", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  f.sent.mockResolvedValue({ status: "submitted", orderId: "pending-order" });
+  await f.start();
+  await advance(11);
+  f.engine.shutdown();
+  const reconcile = vi.fn(async () => "matched" as const);
+  const g = fixture("CA", store, { reconcile });
+  await advance(1);
+  await flushRecovery();
+  await advance(80);
+  expect(reconcile).toHaveBeenCalledOnce();
+  expect((await g.status()).reconciliation).toContain("已核实成交");
+  expect(g.sent).not.toHaveBeenCalled();
+  g.engine.stop();
+});
+it.each(["outage", "limit", "abstain", "recovered"] as const)(
+  "reports only technical opening misses, once: %s",
+  async (kind) => {
+    const store = runtimeFixture(),
+      f = fixture("CA", store);
+    if (kind === "abstain") f.io.signal.mockResolvedValue(null);
+    else if (kind === "limit")
+      f.io.book.mockImplementation(async (now) => {
+        const b = quote(now);
+        b.up.asks = [];
+        return b;
+      });
+    else if (kind === "recovered")
+      f.io.book.mockRejectedValueOnce(new MarketError("连接失败", true));
+    else f.io.book.mockRejectedValue(new MarketError("连接失败", true));
+    await f.start();
+    await advance(210);
+    expect(
+      store.notify.mock.calls.filter(
+        ([, text]) => text === "本场有信号，技术核验未通过，请查看开局诊断",
+      ),
+    ).toHaveLength(kind === "outage" ? 1 : 0);
+    f.engine.stop();
+  },
+);
+
+it("cancelled reconciliation is not displayed as busy after a stop or cap", async () => {
+  const f = fixture();
+  f.sent.mockResolvedValue({ status: "submitted", orderId: "pending-order" });
+  await f.start({ total: 526 });
+  await advance(30);
+  expect(await f.status()).toMatchObject({
+    phase: "stopped",
+    reconciliation: expect.stringContaining("自动对账已停止"),
+  });
+  expect(f.sent).toHaveBeenCalledOnce();
+});
+it("releases a revoked signer during pause while keeping the pause durable", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start();
+  await f.handle(hold);
+  f.client.refresh.mockRejectedValueOnce(new InvalidSession());
+  await advance(70);
+  expect(await f.status()).toMatchObject({
+    paused: true,
+    waiting: "authorization",
+  });
+  expect(store.load()!.pausedKey).toBeUndefined();
+  expect(store.load()!.sessionKey).toBeUndefined();
+  expect(store.load()!.pausedAt).toBeTruthy();
+  f.engine.stop();
+});
+it("can start shortly before the opening and proceeds over HTTP even if the stream is unavailable", async () => {
+  const warm = vi.fn(async () => {
+    throw Error("offline");
+  });
+  const book = vi.fn(async (now: number) => quote(now));
+  const prime = vi.fn(async () => {
+    throw Error("offline");
+  });
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    {
+      prime,
+      stream: () => ({
+        warm,
+        book,
+        status: () => ({ connected: false, fresh: false }),
+        close() {},
+      }),
+    },
+  );
+  await f.start();
+  await advance(1);
+  expect(warm).toHaveBeenCalledWith(first);
+  expect(book).not.toHaveBeenCalled();
+  await advance(12);
+  expect(f.io.signal.mock.calls[0][3]).toEqual(first + 2);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(book).toHaveBeenCalled();
   f.engine.stop();
 });

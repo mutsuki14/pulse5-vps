@@ -86,6 +86,10 @@
 .pm-status.ready {
   color: var(--cyan);
 }
+.pm-status.paused,
+.pm-bg.paused .pm-bg-info strong {
+  color: #edc27c;
+}
 .pm-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(352px, 1fr);
@@ -104,6 +108,20 @@
   display: grid;
   gap: 13px;
   grid-template-columns: minmax(0, 1fr);
+}
+.pm-wallet-pair {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  background: #101f27;
+  border: 1px solid #294451;
+  border-radius: 10px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.pm-wallet-pair .pm-flex {
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
 .pm-desk a,
 .pm-desk .pm-text,
@@ -670,6 +688,27 @@
   border-color: #297662;
   background: linear-gradient(118deg, #102829, #101a24 76%);
 }
+.pm-bg.paused {
+  border-color: #625238;
+  background: linear-gradient(118deg, #25221c, #101a24 76%);
+}
+.pm-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pm-run-actions .pm-button {
+  width: auto;
+  min-height: 40px;
+}
+.pm-continue .pm-run-actions {
+  justify-content: flex-end;
+  gap: 20px;
+}
+.pm-continue p {
+  color: var(--white);
+}
 .pm-bg .pm-flex {
   flex-wrap: wrap;
 }
@@ -708,6 +747,10 @@
 .pm-bg-grid small {
   color: var(--soft);
   margin-bottom: 6px;
+}
+.pm-bg-grid b + small {
+  margin: 4px 0 0;
+  font-size: 12px;
 }
 .pm-bg summary {
   font-size: 14px;
@@ -765,6 +808,12 @@
   }
   .pm-bg {
     padding: 14px;
+  }
+  .pm-bg > .pm-flex > .pm-run-actions:not(:empty) {
+    width: 100%;
+  }
+  .pm-bg > .pm-flex > .pm-run-actions button {
+    flex: 1 auto;
   }
   .pm-bg-grid {
     grid-template-columns: 1fr 1fr;

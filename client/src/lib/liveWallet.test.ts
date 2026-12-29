@@ -1045,3 +1045,174 @@ test.each([401, 403, 503])(
     grant.close();
   },
 );
+
+const receipt = {
+  t: 1_800_000_000,
+  claimed: 1_800_000_003,
+  conditionId: condition,
+  orderId,
+  side: 1 as const,
+  price: 0.53,
+  shares: 5.660377,
+  cost: 325,
+};
+async function receiptFixture() {
+  const { data, grant, ownerWallet, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  const order = {
+    id: orderId,
+    created_at: receipt.claimed + 1,
+    expiration: "0",
+    maker_address: wallet,
+    owner: token,
+    market: condition,
+    asset_id: outcome,
+    side: "BUY",
+    price: "0.53",
+    order_type: "FOK",
+    outcome: "Up",
+    original_size: "5.660377",
+    size_matched: "6",
+    status: "MATCHED",
+    associate_trades: [] as string[],
+  };
+  const quotes = {
+    mts: 0.01,
+    nr: false,
+    fd: { r: 0.07, e: 1 },
+    t: [
+      { t: "111", o: "Down" },
+      { t: outcome, o: "Up" },
+    ],
+  };
+  const requests: Request[] = [];
+  const get = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      const path = new URL(request.url).pathname;
+      if (path === "/data/order/" + orderId) return Response.json(order);
+      if (path === "/clob-markets/" + condition) return Response.json(quotes);
+      return get(request);
+    },
+  );
+  const run = () => client.verifyReceipt!(receipt);
+  const end = () => {
+    expect(data.posted).toHaveLength(0);
+    expect(
+      requests.every(
+        (r) => r.method === "GET" && !r.headers.has("RELAYER_API_KEY"),
+      ),
+    ).toBe(true);
+    grant.close();
+    ownerWallet.close();
+  };
+  return { requests, run, end, data, order, quotes, grant, ownerWallet };
+}
+
+test("Node verifies a complete FOK fill with only authenticated order and trade reads", async () => {
+  const { run, end, requests, grant, ownerWallet } = await receiptFixture();
+  expect(await ownerWallet.verifyReceipt!(receipt)).toBe("review");
+  expect(requests).toHaveLength(0);
+  expect(await run()).toBe("matched");
+  expect(requests.map((r) => new URL(r.url).pathname)).toEqual([
+    "/data/order/" + orderId,
+    "/clob-markets/" + condition,
+    "/data/trades",
+  ]);
+  for (const i of [0, 2]) {
+    expect(requests[i].headers.get("POLY_ADDRESS")?.toLowerCase()).toBe(
+      grant.address.toLowerCase(),
+    );
+    expect(requests[i].headers.has("POLY_SIGNATURE")).toBe(true);
+  }
+  const params = new URL(requests[2].url).searchParams;
+  expect(params.get("market")).toBe(condition);
+  expect(params.get("asset_id")).toBe(outcome);
+  end();
+});
+
+test("only terminal zero-fill cancellation or entirely failed linked trades count as non-fills", async () => {
+  const { run, end, order, data } = await receiptFixture();
+  data.fillPages = [[{ ...fill, status: "TRADE_STATUS_FAILED" }]];
+  expect(await run()).toBe("unfilled");
+  data.fillPages = [[]];
+  expect(await run()).toBe("pending");
+  order.status = "DELAYED";
+  order.size_matched = "0";
+  expect(await run()).toBe("pending");
+  order.status = "CANCELED";
+  expect(await run()).toBe("unfilled");
+  data.fillPages = [[{ ...fill }]];
+  expect(await run()).toBe("review");
+  end();
+});
+
+test("cannot promote an order or trade from a different account, contract, asset, intent or incomplete settlement", async () => {
+  const { run, end, order, data, quotes } = await receiptFixture();
+  const original = { ...order };
+  for (const patch of [
+    { id: "0x" + "ca".repeat(32) },
+    { maker_address: owner },
+    { owner: "other" },
+    { market: "0x" + "cd".repeat(32) },
+    { asset_id: "111" },
+    { side: "SELL" },
+    { outcome: "Down" },
+    { order_type: "GTC" },
+    { price: "0.54" },
+    { created_at: receipt.t + 300 },
+  ]) {
+    Object.assign(order, original, patch);
+    expect(await run()).toBe("review");
+  }
+  Object.assign(order, original);
+  for (const patch of [
+    { maker_address: owner },
+    { owner: "other" },
+    { market: "0x" + "cd".repeat(32) },
+    { asset_id: "111" },
+    { side: "SELL" },
+    { trader_side: "MAKER" },
+    { outcome: "Down" },
+    { price: "0.54" },
+    { price: "0.49" },
+  ]) {
+    data.fillPages = [[{ ...fill, ...patch }]];
+    expect(await run()).toBe("review");
+  }
+  data.fillPages = [[{ ...fill }, { ...fill }]];
+  expect(await run()).toBe("review");
+  data.fillPages = [[{ ...fill, status: "TRADE_STATUS_MINED" }]];
+  expect(await run()).toBe("pending");
+  data.fillPages = [[{ ...fill, size: "2" }]];
+  expect(await run()).toBe("pending");
+  data.fillPages = [[{ ...fill }]];
+  order.associate_trades = ["missing"];
+  expect(await run()).toBe("pending");
+  order.associate_trades = [];
+  quotes.t.reverse();
+  quotes.t[0].o = "Down";
+  quotes.t[1].o = "Up";
+  expect(await run()).toBe("review");
+  end();
+});
+test("read failures are never non-fill evidence and rate limits stop polling", async () => {
+  const { run, end } = await receiptFixture();
+  for (const [code, result] of [
+    [404, "pending"],
+    [503, "unavailable"],
+    [401, "review"],
+    [429, "review"],
+  ] as const) {
+    const restore = interrupt(
+      "/data/order/" + orderId,
+      () => new Response("untrusted", { status: code }),
+    );
+    expect(await run()).toBe(result);
+    restore();
+  }
+  end();
+});

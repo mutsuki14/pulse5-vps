@@ -104,6 +104,7 @@ export async function collect(
   lastArchive: Round,
   now: number,
   priorBars: Bar[],
+  stopAt?: number,
 ): Promise<{ bars: Bar[]; feedOk: boolean; added: number }> {
   const minute = Math.floor(now / 60) * 60;
   const current = slot(now);
@@ -133,6 +134,7 @@ export async function collect(
         format === "recent" ? Math.max(start, minute - 239 * 60) : start,
         minute + 60,
         format,
+        stopAt,
       );
       if ((data.at(-1)?.t ?? 0) < minute - 60)
         console.warn("Stale candles", format, data.length, data.at(-1)?.t ?? 0);

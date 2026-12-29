@@ -145,7 +145,7 @@ function identify(data: unknown, slug: string, t: number) {
   } as const;
 }
 
-function depth(data: unknown, highest: boolean): LiveLevel[] {
+export function readDepth(data: unknown, highest: boolean): LiveLevel[] {
   ensure(Array.isArray(data) && data.length <= 10_000);
   const seen = new Set<number>();
   const levels = data.map((raw) => {
@@ -180,8 +180,8 @@ function readBook(
   const stamp = decimal(b.timestamp);
   ensure(Number.isSafeInteger(stamp), STALE);
   const timestamp = stamp > 1e12 ? stamp / 1000 : stamp;
-  const bids = depth(b.bids, true),
-    asks = depth(b.asks, false);
+  const bids = readDepth(b.bids, true),
+    asks = readDepth(b.asks, false);
   ensure(
     !bids.length || !asks.length || bids[0].price < asks[0].price,
     "盘口买卖价冲突",
@@ -228,10 +228,12 @@ async function get(
   name: string,
   deadline: number,
   ids?: string[],
+  stop?: AbortSignal,
 ): Promise<unknown> {
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new MarketError(name + "请求超时", true);
-  const signal = AbortSignal.timeout(Math.min(6000, remaining));
+  const timeout = AbortSignal.timeout(Math.min(6000, remaining));
+  const signal = stop ? AbortSignal.any([stop, timeout]) : timeout;
   try {
     const response = await fetch(url, {
       method: ids ? "POST" : "GET",
@@ -310,6 +312,7 @@ async function currentEvent(
   t: number,
   deadline: number,
   display: boolean,
+  stop?: AbortSignal,
 ) {
   if (
     display &&
@@ -320,20 +323,39 @@ async function currentEvent(
     return displayEvent.info;
   let data;
   try {
-    data = await get(GAMMA + slug, "Gamma 场次", deadline);
+    data = await get(GAMMA + slug, "Gamma 场次", deadline, undefined, stop);
   } catch (e) {
-    if (!(e instanceof MarketError && e.retryable)) throw e;
+    if (stop?.aborted || !(e instanceof MarketError && e.retryable)) throw e;
     data = [
       await get(
         "https://gamma-api.polymarket.com/events/slug/" + slug,
         "Gamma 场次详情",
         deadline,
+        undefined,
+        stop,
       ),
     ];
   }
   const info = identify(data, slug, t);
   if (display) displayEvent = { t, at: Date.now(), info };
   return info;
+}
+
+// A warmup may discover the next slot's public subscription identifiers.
+// No prices, eligibility checks, or order metadata are inherited from it.
+export async function subscriptionIds(t: number, stop: AbortSignal) {
+  ensure(
+    Number.isSafeInteger(t) && t >= 1e9 && t < 1e10 && t % 300 === 0,
+    STALE,
+  );
+  const { conditionId, upId, downId } = await currentEvent(
+    "btc-updown-5m-" + t,
+    t,
+    Date.now() + 5000,
+    false,
+    stop,
+  );
+  return { conditionId, upId, downId };
 }
 
 function checkBooks(

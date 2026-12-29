@@ -311,3 +311,40 @@ it("refuses early, late and invalid requests and checks the clock again after a 
   });
   expect(await sample("gate")).toBeNull();
 });
+
+it("bounds prewarm across Coinbase formats, releases the lease and never turns a preview into a signal", async () => {
+  const { warmSignalFeed } = await import("./prewarm");
+  now = t - 60;
+  vi.mocked(fetchBars).mockResolvedValue([]);
+  await warmSignalFeed(db, "coinbase", t);
+  expect(fetchBars).toHaveBeenCalled();
+  for (const call of vi.mocked(fetchBars).mock.calls)
+    expect(call[3]).toEqual((t - 8) * 1000);
+  expect(
+    await db.prepare("SELECT lease FROM pulse_state WHERE id=1").first(),
+  ).toEqual({ lease: 0 });
+  expect(
+    await db
+      .prepare("SELECT count(*) AS n FROM pulse_rounds WHERE t>=?")
+      .bind(t)
+      .first(),
+  ).toEqual({ n: 0 });
+  expect(fetchReferenceBars).not.toHaveBeenCalled();
+  now = t + 2;
+  vi.mocked(fetchBars).mockResolvedValue(bars(-1));
+  const opening = await sample("coinbase");
+  expect(opening?.round.t).toBe(t);
+  expect(opening?.round.source).toBe("live");
+});
+
+it("warms the selected backup only and skips last-second history downloads", async () => {
+  const { warmSignalFeed } = await import("./prewarm");
+  now = t - 60;
+  await warmSignalFeed(db, "gate", t);
+  expect(fetchReferenceBars).toHaveBeenCalledWith("gate");
+  expect(fetchReferenceQuote).toHaveBeenCalledWith("gate");
+  now = t - 10;
+  await warmSignalFeed(db, "auto", t);
+  expect(fetchBars).not.toHaveBeenCalled();
+  expect(fetchQuote).not.toHaveBeenCalled();
+});

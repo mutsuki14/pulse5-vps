@@ -37,6 +37,14 @@ import type { LiveProps } from "./Forecast";
 import { clock, dateTime, range, num, Side, timer, Panel, aiLabel } from "./ui";
 import { readDraft, draftKey, budgetFor, walletTag } from "./lib/livePlan";
 import {
+  changedOwner,
+  forgetPair,
+  pairKey,
+  readPair,
+  rememberPair,
+  type WalletPair,
+} from "./lib/walletMemory";
+import {
   onDevice,
   useBackground,
   isRunning,
@@ -307,12 +315,60 @@ export default function Trading({
     local &&
     isRunning(background.data) &&
     (!renewingLocal || background.data?.phase === "starting");
+  const paused = localActive && !!background.data?.paused;
   const ticket = useRef<LocalTicket | null>(null);
   const owner = local || board?.canReview === true;
   const round = !offline && board?.current?.t === t ? board.current : null;
   const side = round?.picks[mode]?.side ?? 0;
-  const [address, setAddress] = useState(""),
+  const [pair, setPair] = useState(() => (owner ? readPair() : null));
+  const [address, setAddress] = useState(pair?.wallet ?? ""),
+    [saveOnVerify, setSaveOnVerify] = useState(false),
+    [memoryIssue, setMemoryIssue] = useState(""),
     [legal, setLegal] = useState(false);
+  const remembered =
+    owner && pair?.wallet.toLowerCase() === address.trim().toLowerCase();
+  useEffect(() => {
+    if (!owner) {
+      setPair(null);
+      setAddress("");
+      setSaveOnVerify(false);
+      return;
+    }
+    const sync = (event?: StorageEvent) => {
+      if (event && event.key !== pairKey && event.key !== null) return;
+      const next = readPair();
+      setPair(next);
+      // Never silently swap an address during verification or while editing.
+      if (!event && next) setAddress((value) => value || next.wallet);
+      if (event) setSaveOnVerify(false);
+    };
+    sync();
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [owner]);
+
+  function saveVerified({ owner, wallet }: WalletPair) {
+    const verified = rememberPair({ owner, wallet });
+    setSaveOnVerify(false);
+    if (!verified) {
+      setMemoryIssue("本浏览器无法记住地址，账户连接不受影响。");
+      return;
+    }
+    setPair(verified);
+    setAddress(verified.wallet);
+    setMemoryIssue("");
+  }
+
+  function clearPair() {
+    if (!forgetPair()) {
+      setMemoryIssue("无法清除已记住的地址，请检查浏览器存储权限。");
+      return;
+    }
+    if (remembered) setAddress("");
+    setPair(null);
+    setSaveOnVerify(false);
+    setMemoryIssue("");
+  }
   const [budget, setBudget] = useState(""),
     [day, setDay] = useState(""),
     [totalText, setTotalText] = useState(""),
@@ -490,7 +546,7 @@ export default function Trading({
       : renewing
         ? "任务保留 · 等待重新授权"
         : localActive
-          ? runtimeName + "执行"
+          ? runtimeName + (paused ? "已暂停" : "执行")
           : armed
             ? waiting
               ? "任务保留 · 等待恢复"
@@ -935,6 +991,29 @@ export default function Trading({
       }
     }
   }
+  async function discover() {
+    if (
+      !owner ||
+      lock.current ||
+      wallet.current ||
+      localActive ||
+      address.trim()
+    )
+      return;
+    const gen = ++generation.current;
+    await work("正在识别地址", async () => {
+      const { discoverWallet } = await import("./lib/discoverWallet");
+      if (!live.current || generation.current !== gen) return;
+      const candidate = await discoverWallet();
+      if (!live.current || generation.current !== gen || wallet.current) return;
+      if (!/^0x[0-9a-f]{40}$/i.test(candidate))
+        throw Error("无法识别已部署的钱包，请手动填写 Deposit Wallet 地址。");
+      setAddress((value) => (value.trim() ? value : candidate));
+      setFeedback(
+        "已填入候选地址，请与 Polymarket 个人菜单核对，再点「连接 OKX 并验证账户」。",
+      );
+    });
+  }
   async function connect() {
     if (!owner || wallet.current || localActive) return;
     if (!/^0x[0-9a-fA-F]{40}$/.test(address.trim())) {
@@ -953,6 +1032,12 @@ export default function Trading({
         w.close();
         return;
       }
+      if (changedOwner(pair, w)) {
+        w.close();
+        throw Error(
+          "当前 OKX 与记住的签名账户不一致，请切回原账户或先忘记配对后重新核验。",
+        );
+      }
       const previous = running.current?.plan;
       if (
         previous &&
@@ -967,6 +1052,7 @@ export default function Trading({
         previous?.country ?? (geoCheck.isError ? "" : (geoCheck.data ?? ""));
       setAccountId(tag);
       setClient(w);
+      if (saveOnVerify && !remembered) saveVerified(w);
       try {
         const last = localStorage.getItem(recoveryKey(w));
         if (last && /^0x[0-9a-f]{40}$/i.test(last)) setRecovery(last);
@@ -1327,7 +1413,13 @@ export default function Trading({
           <span
             className={
               "pm-status " +
-              (armed || localActive ? "hot" : client ? "ready" : "")
+              (paused
+                ? "paused"
+                : armed || localActive
+                  ? "hot"
+                  : client
+                    ? "ready"
+                    : "")
             }
           >
             <i />
@@ -1343,9 +1435,15 @@ export default function Trading({
       </div>
       {local && (
         <BackgroundPanel
+          key={background.data?.session}
           state={background.data}
           failed={background.isError}
           stop={stopLocal}
+          refresh={async () => {
+            const snapshot = await background.refetch();
+            void logs.refetch();
+            if (snapshot.isError) throw Error("无法核对后台状态");
+          }}
         />
       )}
       {vps && <VpsPanel query={service} now={now} />}
@@ -1520,9 +1618,57 @@ export default function Trading({
                 <span className="pm-meta">OKX Wallet · Polygon</span>
               )}
             </div>
+            {owner && pair && (
+              <div className="pm-wallet-pair">
+                <div className="pm-flex">
+                  <b>本浏览器已记住</b>
+                  <button
+                    type="button"
+                    className="pm-text"
+                    disabled={pending}
+                    onClick={clearPair}
+                  >
+                    忘记配对
+                  </button>
+                </div>
+                <p className="pm-meta">
+                  OKX {abbr(pair.owner)} · Deposit Wallet {abbr(pair.wallet)}
+                </p>
+                {!client && !localActive && (
+                  <div className="pm-flex">
+                    <span className="pm-meta">
+                      {remembered
+                        ? "连接时仍需用原 OKX 验证。"
+                        : "需重新验证账户。"}
+                    </span>
+                    <button
+                      type="button"
+                      className="pm-text"
+                      disabled={pending || !!armed || renewingLocal}
+                      onClick={() => {
+                        setSaveOnVerify(false);
+                        setFeedback("");
+                        setAddress(remembered ? "" : pair.wallet);
+                      }}
+                    >
+                      {remembered ? "切换账户" : "填入已记住的地址"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {memoryIssue && (
+              <p role="alert" className="pm-field-error">
+                {memoryIssue}
+              </p>
+            )}
             {localActive ? (
               <p className="pm-meta">
-                后台正在独立执行。无需保持钱包扩展连接。先在上方停止后台，再核对账户、变更方案或撤销会话授权。
+                {background.isError
+                  ? "账户状态未确认，请检查后台连接。"
+                  : "可在上方查看后台账户和余额快照，无需重新连接 OKX。"}
+                {pair && "忘记配对只清除本浏览器保存的地址。"}
+                如需更换账户或撤销授权，请先停止后台。
               </p>
             ) : !client ? (
               <>
@@ -1540,21 +1686,51 @@ export default function Trading({
                   Polymarket 账户钱包地址
                   <span>
                     <input
-                      value={address}
-                      disabled={pending}
+                      value={owner ? address : ""}
+                      disabled={!owner || pending}
                       autoComplete="off"
                       autoCapitalize="none"
                       spellCheck={false}
                       maxLength={42}
                       placeholder="0x…"
-                      onChange={(e) => setAddress(e.target.value)}
+                      onChange={(e) => {
+                        setAddress(e.target.value);
+                        if (remembered) setSaveOnVerify(false);
+                      }}
                     />
                   </span>
                 </label>
-                <p className="pm-meta">
-                  从 Polymarket 个人菜单复制 Deposit Wallet 地址。用原 OKX
-                  钱包连接并签名验证。请勿填写私钥、助记词或交易所密钥。
-                </p>
+                {owner && !address.trim() && (
+                  <button
+                    type="button"
+                    className="pm-button alt"
+                    onClick={discover}
+                    disabled={pending}
+                  >
+                    {busy === "正在识别地址" ? busy : "用 OKX 识别地址"}
+                  </button>
+                )}
+                {!remembered && (
+                  <>
+                    <p className="pm-meta">
+                      只识别已部署的钱包。也可从 Polymarket 个人菜单复制 Deposit
+                      Wallet 地址。用原 OKX
+                      钱包连接并签名验证。请勿填写私钥、助记词或交易所密钥。
+                    </p>
+                    <label className="pm-check">
+                      <input
+                        type="checkbox"
+                        checked={saveOnVerify}
+                        disabled={!owner || pending}
+                        onChange={(e) => setSaveOnVerify(e.target.checked)}
+                      />
+                      {pair
+                        ? "验证通过后替换本浏览器记住的账户"
+                        : "验证通过后在此浏览器记住账户"}
+                      ，只保存两个公开地址。共用设备请勿勾选。
+                    </label>
+                  </>
+                )}
                 <button
                   className="pm-button"
                   disabled={!address || !owner || pending}
@@ -1571,6 +1747,21 @@ export default function Trading({
               <>
                 <Line name="Deposit Wallet">{abbr(client.wallet)}</Line>
                 <Line name="OKX 签名地址">{abbr(client.owner)}</Line>
+                {owner &&
+                  (!pair ||
+                    pair.wallet.toLowerCase() !== client.wallet.toLowerCase() ||
+                    changedOwner(pair, client)) && (
+                    <button
+                      type="button"
+                      className="pm-text"
+                      disabled={pending}
+                      onClick={() => saveVerified(client)}
+                    >
+                      {pair
+                        ? "用当前账户替换已记住的配对"
+                        : "在此浏览器记住两个公开地址"}
+                    </button>
+                  )}
                 <Line name="可用余额">
                   <button
                     className="pm-text"
@@ -2127,6 +2318,7 @@ export default function Trading({
                   <span>
                     <input
                       ref={keyField}
+                      name="polymarket-relayer-api-key"
                       autoComplete="off"
                       type="password"
                       placeholder="仅用于本次会话"
@@ -2138,6 +2330,12 @@ export default function Trading({
                   在 Polymarket 设置的 API Keys 中创建，签名地址须与当前 OKX
                   一致。只在本页内存中使用，直接发送给 Polymarket。不要填写 OKX
                   私钥。
+                </p>
+                <p>
+                  可从密码管理器中单独保存的 Relayer
+                  条目手动填入，请勿使用管理页登录密码。
+                  {local &&
+                    "临时休息请选择「暂停新单」，会话有效时继续执行无需再次填写。"}
                 </p>
               </>
             )}

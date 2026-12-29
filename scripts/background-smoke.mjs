@@ -320,6 +320,18 @@ try {
   assert.equal(running.first, initial);
   assert(reads.geo >= 2);
   assert(reads.permissions > 0);
+  // A pause holds the existing session. A stale tab or a request without
+  // explicit confirmation cannot resume it. No second wallet ticket is used.
+  const paused = await command({ op: "pause", session: address });
+  assert.equal(paused.paused, true);
+  const resume = { op: "resume", session: address, pausedAt: paused.pausedAt };
+  await command(resume, 409);
+  assert.equal((await command(status)).paused, true);
+  const runningAgain = await command({ ...resume, confirmed: true });
+  assert.equal(runningAgain.first, initial);
+  assert.equal(runningAgain.session, address);
+  assert.ok(!runningAgain.paused);
+  await command({ ...resume, confirmed: true }, 409);
   const beforeDisconnect = { ...reads };
   await command(start, 409);
   await command({ op: "reserve", automated: false }, 409, "ledger");

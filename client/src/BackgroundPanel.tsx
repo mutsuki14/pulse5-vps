@@ -5,7 +5,7 @@ import type { LocalState, OpeningCheck } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, Side } from "./ui";
-import { isRunning } from "./lib/localBackground";
+import { isRunning, localCommand } from "./lib/localBackground";
 
 const money = (x: number) => "$" + num(x / 100);
 const captions = {
@@ -89,13 +89,18 @@ export function BackgroundPanel({
   state,
   failed,
   stop,
+  refresh,
 }: {
   state?: LocalState;
   failed: boolean;
   stop: () => Promise<void>;
+  refresh?: () => Promise<void>;
 }) {
   const vps = onVps();
   const [busy, setBusy] = useState(false);
+  const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
+  const [confirmation, setConfirmation] = useState("");
+  const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
   const hot = isRunning(state) || !!state?.waiting,
     p = state?.plan;
@@ -104,9 +109,64 @@ export function BackgroundPanel({
     failed ||
     state?.phase === "preparing" ||
     state?.phase === "prepared";
+  const paused = state?.phase === "running" && state.paused;
+  const canChange =
+    !failed &&
+    state?.phase === "running" &&
+    state.waiting !== "authorization" &&
+    !!state.session &&
+    !!p &&
+    (!paused || !!state.pausedAt);
+  const pauseKey =
+    canChange && paused ? state.session + "/" + state.pausedAt : "";
+  const confirming = !!pauseKey && confirmation === pauseKey;
+  const changingDisabled = busy || !!switching || !!(paused && state?.pending);
+  async function change() {
+    if (!state?.session || !canChange || changingDisabled) return;
+    if (paused && !confirming) {
+      setConfirmation(pauseKey);
+      return;
+    }
+    setConfirmation("");
+    setSwitchError("");
+    setSwitching(paused ? "resume" : "pause");
+    try {
+      const reply = await localCommand(
+        paused
+          ? {
+              op: "resume",
+              confirmed: true,
+              session: state.session,
+              pausedAt: state.pausedAt!,
+            }
+          : { op: "pause", session: state.session },
+      );
+      if (
+        reply.phase !== "running" ||
+        !!reply.paused !== !paused ||
+        reply.session !== state.session
+      )
+        throw Error("unconfirmed");
+    } catch (cause) {
+      const detail =
+        cause instanceof Error && /[\u4e00-\u9fff]/.test(cause.message)
+          ? cause.message
+          : "请核对后台最新状态及订单记录。";
+      setSwitchError((paused ? "继续执行" : "暂停") + "未确认。" + detail);
+    } finally {
+      try {
+        await refresh?.();
+      } catch {
+        setSwitchError("未能刷新状态，请重新登录并核对任务状态。");
+      }
+      setSwitching(null);
+    }
+  }
   async function halt() {
     if (busy) return;
     setBusy(true);
+    setConfirmation("");
+    setSwitchError("");
     setError("");
     try {
       await stop();
@@ -121,19 +181,75 @@ export function BackgroundPanel({
     }
   }
   return (
-    <section className={"surface pm-bg" + (hot ? " active" : "")}>
+    <section
+      className={
+        "surface pm-bg" + (hot ? " active" : "") + (paused ? " paused" : "")
+      }
+    >
       <div className="pm-flex">
         <h2>
           <Monitor />
           {vps ? "VPS 自动执行" : "本机后台 · 持续运行"}
         </h2>
-        {canStop && (
-          <button className="pm-stop" onClick={halt} disabled={busy}>
-            <CircleStop />
-            {busy ? "正在停止" : hot || failed ? "停止后台" : "取消准备"}
-          </button>
-        )}
+        <div className="pm-run-actions">
+          {canChange && !confirming && (
+            <button
+              type="button"
+              className="pm-button alt"
+              onClick={change}
+              disabled={changingDisabled}
+            >
+              {switching === "pause"
+                ? "正在暂停"
+                : switching === "resume"
+                  ? "正在核验"
+                  : paused && state?.pending
+                    ? "等待核验"
+                    : paused
+                      ? "继续执行"
+                      : "暂停新单"}
+            </button>
+          )}
+          {canStop && (
+            <button className="pm-stop" onClick={halt} disabled={busy}>
+              <CircleStop />
+              {busy ? "正在停止" : hot || failed ? "停止后台" : "取消准备"}
+            </button>
+          )}
+        </div>
       </div>
+      {confirming && state && p && (
+        <div
+          className="pm-step-state waiting pm-continue"
+          role="group"
+          aria-label="确认继续实盘"
+        >
+          <strong>确认继续使用 {state.walletLabel} 的原实盘任务？</strong>
+          <p>
+            {p.source === "auto" ? "自动选择" : reviewLabel[p.source]} ·{" "}
+            {labels[p.mode]} · 最高买价 {p.limit / 100}¢ · 每日上限{" "}
+            {money(p.daily)}。
+            将沿用已确认的八档本金和已用额度，复核通过后从后续开局执行，不补发暂停期间的订单。
+          </p>
+          <div className="pm-run-actions">
+            <button
+              type="button"
+              className="pm-text"
+              onClick={() => setConfirmation("")}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="pm-button"
+              disabled={changingDisabled}
+              onClick={change}
+            >
+              确认继续实盘
+            </button>
+          </div>
+        </div>
+      )}
       <p className="pm-bg-info" role="status">
         <strong>
           <Radio />
@@ -141,15 +257,17 @@ export function BackgroundPanel({
             ? "无法连接"
             : state?.waiting === "authorization"
               ? "等待重新授权"
-              : state?.waiting === "permission"
-                ? "等待权限恢复"
-                : state?.waiting === "network"
-                  ? "等待恢复"
-                  : state?.resumeAt && hot
-                    ? "等待次日额度"
-                    : state
-                      ? captions[state.phase]
-                      : "正在读取"}
+              : paused
+                ? "已暂停新单"
+                : state?.waiting === "permission"
+                  ? "等待权限恢复"
+                  : state?.waiting === "network"
+                    ? "等待恢复"
+                    : state?.resumeAt && hot
+                      ? "等待次日额度"
+                      : state
+                        ? captions[state.phase]
+                        : "正在读取"}
         </strong>
         <span>
           {failed
@@ -177,10 +295,36 @@ export function BackgroundPanel({
           {error}
         </p>
       )}
+      {switchError && (
+        <p className="pm-field-error" role="alert">
+          {switchError}
+        </p>
+      )}
       {state && p && (
         <div className="pm-bg-grid">
+          {hot && (
+            <div>
+              <small>后台账户 · Deposit Wallet</small>
+              <b>{state.walletLabel || "等待核对"}</b>
+            </div>
+          )}
+          {hot && (
+            <div>
+              <small>可用余额快照{failed && " · 已过时"}</small>
+              <b>
+                {state.balance === undefined || !state.balanceAt
+                  ? "等待核验"
+                  : "$" + num(state.balance)}
+              </b>
+              {!!state.balanceAt && (
+                <small>{dateTime(state.balanceAt)} · UTC+8</small>
+              )}
+            </div>
+          )}
           <div>
-            <small>已确认策略 · {state.walletLabel}</small>
+            <small>
+              已确认策略{!hot && state.walletLabel && " · " + state.walletLabel}
+            </small>
             <b>
               {p.source === "auto" ? "自动选择" : reviewLabel[p.source]} ·{" "}
               {labels[p.mode]}
@@ -215,7 +359,7 @@ export function BackgroundPanel({
           </div>
           {hot && state.resumeAt && (
             <div>
-              <small>恢复时间 · UTC+8</small>
+              <small>{paused ? "额度重置时间" : "恢复时间"} · UTC+8</small>
               <b>{dateTime(state.resumeAt)}</b>
             </div>
           )}
@@ -226,6 +370,28 @@ export function BackgroundPanel({
             </b>
           </div>
         </div>
+      )}
+      {!failed && hot && state && (state.stream || state.warmAt) && (
+        <p className="pm-meta">
+          {state.stream && (
+            <>
+              {state.stream.t ? clock(state.stream.t) + " 场盘口" : "盘口"} ·{" "}
+              {state.stream.connected && state.stream.fresh
+                ? "WebSocket 实时 + HTTP 核验"
+                : "HTTP 核验 · 等待实时盘口"}
+              {!!state.stream.at &&
+                " · 最近推送 " + clock(state.stream.at, true)}
+            </>
+          )}
+          {!!state.warmAt &&
+            (state.stream ? " · " : "") + "最近预热 " + dateTime(state.warmAt)}
+          {" · UTC+8"}
+        </p>
+      )}
+      {state?.reconciliation && (
+        <p className="pm-meta">
+          订单对账{failed ? "（上次读取）" : ""} · {state.reconciliation}
+        </p>
       )}
       {state?.openings && (
         <OpeningHistory rows={state.openings} stale={failed} />
@@ -256,9 +422,11 @@ export function BackgroundPanel({
           ? "任务与已用额度已保留。请在下方连接原账户，核对旧会话并重新授权，再确认恢复。"
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
-            : hot
-              ? "可关闭浏览器。任务使用启动时确认的设置，工作台中的改动不会更改本次交易。"
-              : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
+            : paused
+              ? "暂停期间保留当前会话，已提交的订单仍可能成交。回到此处确认继续，无需重新填写有效会话的密钥。"
+              : hot
+                ? "可关闭浏览器。暂停新单会保留会话，已经提交的订单仍可能成交。工作台的改动不会更改本次任务。"
+                : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>
             {publicVps()
@@ -273,7 +441,7 @@ export function BackgroundPanel({
             回车诊断行情。
           </>
         )}
-        停止后需单独撤销平台授权。
+        {hot && "停止后台会清除执行会话，平台授权需单独撤销。"}
       </p>
     </section>
   );

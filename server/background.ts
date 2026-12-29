@@ -45,6 +45,10 @@ import { liveLedger } from "./live-ledger";
 import { loadLiveMarket, MarketError } from "./live-market";
 import { createLocalSigner } from "./session-wallet";
 import { backgroundSignal } from "./background-signals";
+import { createMarketStream } from "./market-stream";
+import { warmSignalFeed } from "./prewarm";
+import { reconcile } from "./reconcile";
+import { watchReceipt } from "./watch-receipt";
 
 const OWNER = "pulse5-selfhost-owner";
 const DAY = 86400,
@@ -59,6 +63,9 @@ const deps = {
   signal: backgroundSignal,
   book: loadLiveMarket,
   country: region,
+  stream: createMarketStream,
+  prime: warmSignalFeed,
+  reconcile,
 };
 type Signer = Awaited<ReturnType<typeof createLocalSigner>>;
 const interruptions = {
@@ -84,6 +91,12 @@ type Active = {
   expires: number;
   expiresMono: number;
   client?: LiveWallet;
+  stream?: ReturnType<typeof createMarketStream>;
+  monitor?: () => void;
+  priceWatch?: { t: number; side: 1 | -1; after: number };
+  warmed?: number;
+  refreshAfter?: number;
+  lastPause?: number;
   attempted: number;
   completed: number;
   previousClock: number;
@@ -141,6 +154,7 @@ function validCountry(value: unknown): value is string {
 type EventKind = "service" | "trade" | "alert";
 export interface BackgroundRuntime {
   allowSigner: boolean;
+  prewarm?: boolean;
   history?: HistoryStore;
   load(): unknown;
   save(data: object | null): void;
@@ -156,6 +170,9 @@ type RunRecord = Identity & {
   spent: number;
   lastOrder?: number;
   sessionKey?: Hex;
+  pausedAt?: number;
+  // Older releases must never see a usable signer when rolling back a pause.
+  pausedKey?: Hex;
 };
 
 function copyPlan(p: LocalPlan): LocalPlan {
@@ -196,9 +213,16 @@ function parseRun(value: unknown): RunRecord {
           p.lastOrder <= p.previousClock + 2 &&
           p.lastOrder % 300 === 0 &&
           p.spent > 0) &&
-      (p.sessionKey === undefined ||
-        (typeof p.sessionKey === "string" &&
-          /^0x[a-fA-F0-9]{64}$/.test(p.sessionKey))),
+      (p.pausedAt === undefined
+        ? p.pausedKey === undefined
+        : Number.isSafeInteger(p.pausedAt) &&
+          p.pausedAt > 0 &&
+          p.sessionKey === undefined) &&
+      [p.sessionKey, p.pausedKey].every(
+        (k) =>
+          k === undefined ||
+          (typeof k === "string" && /^0x[a-fA-F0-9]{64}$/.test(k)),
+      ),
     "任务恢复记录无效，已拒绝加载",
   );
   return p;
@@ -235,6 +259,8 @@ export function createBackground(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
+  let resumeAttempt = 0;
+  let missed: number | undefined;
   let shuttingDown = false;
   let pendingWrite: ReturnType<typeof setTimeout> | undefined;
   let notifiedSettlement = 0;
@@ -280,7 +306,12 @@ export function createBackground(
       started: progress.started!,
       spent: progress.spent,
       lastOrder: progress.lastOrder,
-      ...(runtime.allowSigner && key ? { sessionKey: key } : {}),
+      ...(progress.paused ? { pausedAt: progress.pausedAt } : {}),
+      ...(runtime.allowSigner && key
+        ? progress.paused
+          ? { pausedKey: key }
+          : { sessionKey: key }
+        : {}),
     };
     try {
       runtime.save(record);
@@ -317,6 +348,7 @@ export function createBackground(
     return structuredClone({
       ...state,
       pending: busy,
+      stream: session?.stream?.status(),
       openings: history.list(),
       nextCheck,
       ...(executionCountry ? { executionCountry } : {}),
@@ -324,6 +356,8 @@ export function createBackground(
   }
   function dispose() {
     ++generation;
+    ++resumeAttempt;
+    missed = undefined;
     nextCheck = undefined;
     loopDeadline = Infinity;
     clearTimeout(timer);
@@ -333,6 +367,11 @@ export function createBackground(
     if (old) {
       old.sessionKey = undefined;
       old.signer.close();
+      if (old.monitor)
+        state.reconciliation =
+          "自动对账已停止，请在 Polymarket 核对成交和档位。";
+      old.monitor?.();
+      old.stream?.close();
     }
   }
   function stop(reason?: string) {
@@ -341,6 +380,10 @@ export function createBackground(
     dispose();
     set({
       phase: "stopped",
+      paused: undefined,
+      pausedAt: undefined,
+      balance: undefined,
+      balanceAt: undefined,
       message:
         reason ??
         "后台已停止。已发送的订单请在 Polymarket 核对，平台授权需单独撤销。",
@@ -630,6 +673,7 @@ export function createBackground(
       const progress: LocalState = {
         ...state,
         phase: "running",
+        ...balanceOf(client),
         waiting: undefined,
         resumeAt: undefined,
         started: renewal ? state.started : started,
@@ -637,14 +681,24 @@ export function createBackground(
         end: validUntil,
         step: seq.step,
         today: log.today,
-        message: "已启动，从下一场开始监测",
+        message: state.paused
+          ? "已重新授权，仍暂停新单"
+          : "已启动，从下一场开始监测",
       };
       checkpoint(s, s.sessionKey, progress);
       set(progress);
-      notify("service", renewal ? "后台已恢复原任务" : "自动执行已启动");
+      activate(s);
+      notify(
+        "service",
+        state.paused
+          ? "后台已恢复，仍暂停新单"
+          : renewal
+            ? "后台已恢复原任务"
+            : "自动执行已启动",
+      );
       renewal = undefined;
       setExpiry(remaining, expiryMessage);
-      if (log.today > 0 && log.today + cost > plan.daily)
+      if (!state.paused && log.today > 0 && log.today + cost > plan.daily)
         waitForBudget(started);
       schedule(s);
     } catch (e) {
@@ -658,6 +712,201 @@ export function createBackground(
     }
     return status();
   }
+  function balanceOf(client: LiveWallet) {
+    return Number.isFinite(client.balance) && client.balance >= 0
+      ? { balance: client.balance, balanceAt: seconds() }
+      : {};
+  }
+  function activate(s: Active) {
+    if (!runtime?.prewarm || (overrides.book && !overrides.stream)) return;
+    // The stream is advisory. A fresh, independently validated HTTP book
+    // remains mandatory at every guard, including after a price wake-up.
+    s.stream = io.stream((t, up, down) => {
+      const watch = s.priceWatch;
+      if (
+        session !== s ||
+        !watch ||
+        busy ||
+        state.paused ||
+        state.resumeAt ||
+        state.phase !== "running" ||
+        s.attempted === t ||
+        s.completed === t ||
+        watch.t !== t ||
+        Date.now() < watch.after ||
+        seconds() < t + 2 ||
+        seconds() >= t + 55
+      )
+        return;
+      const ask = watch.side === 1 ? up : down;
+      if (
+        !Number.isFinite(ask) ||
+        !ask ||
+        ask <= 0 ||
+        ask * 10000 > state.plan!.limit + 1e-8
+      )
+        return;
+      s.priceWatch = undefined;
+      clearTimeout(timer);
+      void tick(s);
+    });
+  }
+  function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
+    if (session !== s || !s.client) return;
+    s.monitor?.();
+    const label =
+      new Date((t + OFFSET) * 1000)
+        .toISOString()
+        .slice(5, 16)
+        .replace("T", " ") + " · ";
+    set({ reconciliation: label + "正在核对订单回执，期间不重发" });
+    s.monitor = watchReceipt(
+      () => io.reconcile(db, OWNER, s.account, s.client!, t, acknowledgedId),
+      (result) => {
+        if (session !== s) return;
+        s.monitor = undefined;
+        if (result === "matched") {
+          set({ reconciliation: label + "已核实成交" });
+          notify("trade", "对账已确认成交，等待官方结算");
+        } else if (result === "unfilled") {
+          set({
+            reconciliation:
+              label + "已核实未成交，保留本场预留，下一档以账本为准",
+          });
+          notify("alert", "对账确认未成交，请核对下一档");
+        } else if (result === "done") {
+          set({ reconciliation: label + "已处理，请核对提交记录" });
+        } else {
+          set({
+            reconciliation:
+              label + "证据不足，仍按已成交计算，请核对平台记录和档位",
+          });
+          notify("alert", "订单仍需人工核对，请检查成交与档位");
+        }
+      },
+    );
+  }
+  function pause(input: Extract<LocalCommand, { op: "pause" }>) {
+    const s = session;
+    ensure(
+      s?.client &&
+        state.phase === "running" &&
+        !renewal &&
+        input.session === s.signer.address,
+      "任务已变化，请刷新后核对",
+    );
+    ++resumeAttempt;
+    if (state.paused) return status();
+    const pausedAt = Math.max(seconds(), (s.lastPause ?? 0) + 1);
+    s.lastPause = pausedAt;
+    s.priceWatch = undefined;
+    missed = undefined;
+    set({
+      paused: true,
+      pausedAt,
+      message: "已暂停新单，保留会话和原策略。已发出的订单仍需核对。",
+    });
+    // Deny new guards immediately, even if a read or signature is underway.
+    // If persistence fails invalidate the grant rather than recover unpaused.
+    try {
+      checkpoint(s, s.sessionKey);
+    } catch {
+      stop();
+      throw new LocalFailure(
+        "无法持久保存暂停状态，已禁止新单，请检查服务器存储和任务状态。",
+      );
+    }
+    if (!busy) history.finish("已暂停新单");
+    notify("service", "已暂停新单，保留交易会话");
+    return status();
+  }
+  async function resume(input: Extract<LocalCommand, { op: "resume" }>) {
+    const s = session;
+    ensure(
+      s?.client &&
+        state.phase === "running" &&
+        !renewal &&
+        !busy &&
+        state.paused &&
+        state.pausedAt &&
+        input.pausedAt === state.pausedAt &&
+        input.confirmed === true &&
+        input.session === s.signer.address,
+      "请刷新并重新确认本次暂停的任务，或等待当前核验完成",
+    );
+    const attempt = ++resumeAttempt,
+      w = s.client;
+    const guard = () => {
+      check(s);
+      ensure(
+        attempt === resumeAttempt &&
+          state.paused &&
+          state.pausedAt === input.pausedAt,
+        "继续操作已取消",
+      );
+    };
+    clearTimeout(timer);
+    busy = true;
+    expectProgress(0);
+    nextCheck = undefined;
+    try {
+      guard();
+      await verifyCountry(s.country);
+      guard();
+      await w.refresh();
+      guard();
+      const issue = openingIssue(s.country, w);
+      requirePermission(!issue, issue);
+      const log = await list(s);
+      guard();
+      const seq = log.sequence,
+        plan = state.plan!;
+      ensure(seq && seq.status !== "locked", "请先核对档位");
+      const now = seconds(),
+        first = Math.max(slot(now) + 300, (state.lastOrder ?? 0) + 300);
+      ensure(s.expires > first + 15, "授权有效期不足以覆盖下一场开局");
+      const cost = seq.status === "ready" ? plan.stakes[seq.step - 1] : 0;
+      ensure(
+        Number.isFinite(w.balance) && w.balance >= cost / 100 && w.balance > 0,
+        "余额不足或暂时无法核验",
+      );
+      ensure(
+        plan.total === undefined || state.spent + cost <= plan.total,
+        totalMessage,
+      );
+      const next: LocalState = {
+        ...state,
+        paused: undefined,
+        pausedAt: undefined,
+        waiting: undefined,
+        first,
+        ...balanceOf(w),
+        step: seq.status === "ready" ? seq.step : undefined,
+        today: log.today,
+        resumeAt: undefined,
+        message: "已确认继续，从下一场重新核验，不补发暂停期间的订单。",
+      };
+      checkpoint(s, s.sessionKey, next);
+      s.fault = undefined;
+      s.failures = 0;
+      set(next);
+      notify("service", "已确认继续，从下一场执行");
+      if (log.today + cost > plan.daily) waitForBudget(now);
+    } catch (e) {
+      if (
+        session === s &&
+        (expired(s) || invalidGrant(s) || e instanceof InvalidSession)
+      )
+        releaseGrant("会话失效，仍暂停新单，请重新授权。");
+      throw new LocalFailure(
+        message(e, "未能核验原账户、地区、授权或余额，请刷新后重试。"),
+      );
+    } finally {
+      busy = false;
+      if (session === s) schedule(s);
+    }
+    return status();
+  }
   function waitForBudget(now: number) {
     notify("alert", "今日额度不足，等待次日恢复");
     set({
@@ -668,7 +917,9 @@ export function createBackground(
     });
   }
   async function freshBook() {
-    const book = await io.book(seconds()).catch((e: unknown) => {
+    const book = await (
+      session?.stream?.book(seconds()) ?? io.book(seconds())
+    ).catch((e: unknown) => {
       throw unavailable(e);
     });
     const issue = validateBook(book, seconds());
@@ -751,7 +1002,8 @@ export function createBackground(
     // Never carry the previous opening's backoff into the next one. Keep
     // separate deadlines for the first eligible read and the 55 s cutoff.
     let delay = Math.min(15000, (t + 302) * 1000 + 100 - ms);
-    if (state.resumeAt && state.resumeAt > now)
+    if (state.paused) delay = 30000;
+    else if (state.resumeAt && state.resumeAt > now)
       delay = Math.min(60000, state.resumeAt * 1000 - ms + 100);
     else if (active) {
       delay =
@@ -759,10 +1011,94 @@ export function createBackground(
           ? (t + 2) * 1000 + 100 - ms
           : Math.min(s.failures >= 2 ? 5000 : 2500, (t + 55) * 1000 + 50 - ms);
     }
+    if (
+      runtime?.prewarm &&
+      !state.paused &&
+      !state.resumeAt &&
+      now >= s.previousClock - 2 &&
+      s.warmed !== t + 300 &&
+      t + 300 >= state.first! &&
+      t + 310 < s.expires
+    )
+      delay = Math.min(delay, (t + 240) * 1000 + 100 - ms);
     delay = Math.max(100, delay);
     expectProgress(delay);
     timer = setTimeout(() => void tick(s), delay);
     timer.unref?.();
+  }
+  function finishOpening() {
+    history.finish();
+    if (missed !== undefined) {
+      notify("alert", "本场有信号，技术核验未通过，请查看开局诊断");
+      missed = undefined;
+    }
+  }
+  async function prewarm(s: Active, t: number, now: number) {
+    if (
+      !runtime?.prewarm ||
+      now < t - 60 ||
+      now >= t ||
+      t < state.first! ||
+      t + 10 >= s.expires
+    )
+      return;
+    // Network work for next market metadata and the current minute is
+    // independent. It cannot make an order eligible or suppress a real read.
+    if (s.warmed !== t) {
+      s.warmed = t;
+      set({ warmAt: now });
+      void io.prime(db, state.plan!.source, t).catch(() => {});
+    }
+    void s.stream?.warm(t).catch(() => {});
+    if (
+      t - now < 25 ||
+      (s.refreshAfter ?? 0) > now ||
+      (s.probeAfter ?? 0) > now
+    )
+      return;
+    s.refreshAfter = t;
+    const w = s.client!;
+    const [regionRead, accountRead, log] = await Promise.allSettled([
+      verifyCountry(s.country),
+      w.refresh(),
+      list(s),
+    ]);
+    check(s);
+    if (state.paused) return;
+    if (
+      log.status === "fulfilled" &&
+      log.value.sequence &&
+      log.value.sequence.status !== "locked"
+    ) {
+      updateProgress(log.value);
+    }
+    if (accountRead.status === "fulfilled") set(balanceOf(w));
+    else if (accountRead.reason instanceof InvalidSession)
+      throw accountRead.reason;
+    if (
+      regionRead.status === "rejected" ||
+      accountRead.status === "rejected" ||
+      log.status === "rejected"
+    )
+      set({ message: "部分预热检查未完成，开局时重新核验。" });
+  }
+  async function pausedTick(s: Active) {
+    const w = s.client!;
+    const [account, ledger] = await Promise.allSettled([w.refresh(), list(s)]);
+    check(s);
+    if (
+      account.status === "rejected" &&
+      account.reason instanceof InvalidSession
+    )
+      throw account.reason;
+    if (ledger.status === "fulfilled") updateProgress(ledger.value);
+    set({
+      ...(account.status === "fulfilled" ? balanceOf(w) : {}),
+      message:
+        account.status === "fulfilled" && ledger.status === "fulfilled"
+          ? "新单已暂停，继续同步余额与账本。"
+          : "新单已暂停，余额或账本暂时无法同步。",
+    });
   }
   async function tick(s: Active) {
     if (session !== s || busy) return;
@@ -783,6 +1119,13 @@ export function createBackground(
       check(s);
       const p = state.plan!,
         w = s.client!;
+      s.priceWatch = undefined;
+      if (state.paused) {
+        await pausedTick(s);
+        return;
+      }
+      if (now - t >= 55 || (missed !== undefined && missed !== t))
+        finishOpening();
       if (state.resumeAt) {
         if (now < state.resumeAt) return;
         notify("service", "已跨日，重新核验额度");
@@ -794,13 +1137,18 @@ export function createBackground(
           message: "已跨日，正在重新核对额度和档位",
         });
       }
+      if (now - t >= 240 && runtime?.prewarm) {
+        await prewarm(s, t + 300, now);
+        check(s);
+        if (state.paused) return;
+      }
       if (t < state.first! || now + 10 >= s.expires) return;
       if (s.failureSlot !== t) {
         s.failureSlot = t;
         s.failures = 0;
       }
       if (now - t >= 55 || s.completed === t || s.attempted === t) {
-        history.finish();
+        finishOpening();
         // Leave room for the 7.5 s official-result deadline (twice if a
         // budget day rolls over). Don't delay the next opening's first read.
         if (
@@ -830,6 +1178,7 @@ export function createBackground(
         ),
       ]);
       check(s);
+      if (state.paused) return;
       const signal =
         resultSignal.status === "fulfilled" ? resultSignal.value : null;
       if (signal && signal.round.t === t && signal.round.source === "live") {
@@ -849,6 +1198,7 @@ export function createBackground(
       )
         healthy(s, "signal");
       if (!updateProgress(log)) {
+        missed = undefined;
         entry.reason =
           log.sequence?.status === "locked"
             ? "上笔档位锁定，等待核对"
@@ -858,11 +1208,13 @@ export function createBackground(
       checkingLedger = false;
       if (slot(seconds()) !== t || seconds() - t >= 55) {
         entry.reason = "开局或上笔核验完成时已过 55 秒";
+        if (entry.side) missed = t;
         set({ message: entry.reason + "，跳过本场。" });
         return;
       }
       const seq = log.sequence!;
       if (log.rows.some((row) => row.t === t)) {
+        missed = undefined;
         s.completed = t;
         entry.reason = "本场已有提交记录，不重复尝试";
         set({ message: "本场已有记录，等待下一场" });
@@ -881,7 +1233,10 @@ export function createBackground(
             : report.reason === "stale"
               ? "行情不够新或缺少实时开局"
               : "尚未取得所选来源的实时开局";
-        if (report.reason === "abstain") s.completed = t;
+        if (report.reason === "abstain") {
+          missed = undefined;
+          s.completed = t;
+        }
         set({ message: entry.reason });
         return;
       }
@@ -897,8 +1252,10 @@ export function createBackground(
       entry.reason = "正在核验 Polymarket 盘口";
       const book = await freshBook();
       check(s);
+      if (state.paused) return;
       if (slot(seconds()) !== t || seconds() - t >= 55) {
         entry.reason = "取得盘口时已过 55 秒";
+        missed = t;
         set({ message: entry.reason + "，跳过本场。" });
         return;
       }
@@ -920,6 +1277,7 @@ export function createBackground(
         return stop(totalMessage);
       }
       if (log.today + cost > p.daily) {
+        missed = undefined;
         entry.reason = "今日剩余额度不足";
         s.completed = t;
         waitForBudget(now);
@@ -931,6 +1289,9 @@ export function createBackground(
         plan = planOrder(book, seconds(), side, limits, principal);
       } catch (error) {
         healthy(s, "book");
+        missed = undefined;
+        if (error instanceof OrderCondition)
+          s.priceWatch = { t, side, after: Date.now() + 1000 };
         entry.reason =
           error instanceof OrderCondition
             ? error.message
@@ -967,6 +1328,7 @@ export function createBackground(
         }
         ensure(
           state.phase === "running" &&
+            !state.paused &&
             w.validUntil &&
             w.validUntil > seconds() + 5 &&
             seconds() - t >= 2 &&
@@ -1012,6 +1374,8 @@ export function createBackground(
             const issue = openingIssue(s.country, w);
             requirePermission(!issue, issue);
             s.attempted = t;
+            missed = undefined;
+            set(balanceOf(w));
             s.fault = undefined;
             s.probeAfter = undefined;
             entry!.status = "attempted";
@@ -1040,8 +1404,13 @@ export function createBackground(
               if (error instanceof ReservationDeclined && session === s) {
                 claiming = false;
                 // Revert only a definitive rejection whose new checkpoint is durable.
-                checkpoint(s, s.sessionKey, before);
-                set(before);
+                const reverted = {
+                  ...before,
+                  paused: state.paused,
+                  pausedAt: state.pausedAt,
+                };
+                checkpoint(s, s.sessionKey, reverted);
+                set(reverted);
               }
               throw error;
             }
@@ -1056,6 +1425,7 @@ export function createBackground(
       check(s);
       s.completed = t;
       const assumed = isUncertainReceipt(result.status);
+      if (assumed) observeReceipt(s, t, result.orderId);
       entry.reason = assumed
         ? "回执未确认，按已成交计算，不重复下单"
         : receiptLabels[result.status];
@@ -1087,6 +1457,13 @@ export function createBackground(
       set({ message: receipt + "，等待官方结果" });
     } catch (e) {
       if (session !== s) return;
+      if (claiming && !aborted) observeReceipt(s, t);
+      if (state.paused) {
+        if (entry && aborted) entry.reason = "已暂停，本场未发送";
+        if (e instanceof InvalidSession || invalidGrant(s) || expired(s))
+          releaseGrant("会话失效，仍暂停新单，请重新授权。");
+        return;
+      }
       const w = s.client!;
       const p = state.plan!;
       if (p.total !== undefined && state.spent >= p.total)
@@ -1108,6 +1485,15 @@ export function createBackground(
         (countryFailure instanceof NetworkPause && countryFailure.rateLimited);
       const closing = seconds() - t >= 55;
       if (
+        entry?.side &&
+        !permission &&
+        !(e instanceof InsufficientFunds) &&
+        !(e instanceof OrderCondition) &&
+        !(e instanceof ReservationDeclined) &&
+        (!attempted || aborted)
+      )
+        missed = t;
+      if (
         entry &&
         closing &&
         !attempted &&
@@ -1122,6 +1508,9 @@ export function createBackground(
       if (!permission && !attempted && !limited) {
         if (e instanceof OrderCondition) {
           healthy(s, "book");
+          missed = undefined;
+          if (entry?.side)
+            s.priceWatch = { t, side: entry.side, after: Date.now() + 1000 };
           if (entry) entry.reason = "提交前复查时" + e.message;
           set({ message: "提交前复查时" + e.message });
           return;
@@ -1176,6 +1565,7 @@ export function createBackground(
               (entry ? "，跳过本场，等待下一场重新核验。" : "，等待自动复查。");
       if (entry) entry.reason = reason;
       if (permission) {
+        missed = undefined;
         s.probeAfter = undefined;
         set({ waiting: "permission", message: reason });
       } else if (limited) {
@@ -1216,8 +1606,13 @@ export function createBackground(
       if (session === s) {
         if (entry) {
           entry.at = Math.max(entry.at, seconds());
-          if (s.completed === t || s.attempted === t || seconds() >= t + 55)
-            history.finish();
+          if (state.paused) history.finish("已暂停新单");
+          else if (
+            s.completed === t ||
+            s.attempted === t ||
+            seconds() >= t + 55
+          )
+            finishOpening();
         }
         schedule(s);
       }
@@ -1275,6 +1670,8 @@ export function createBackground(
       started,
       end,
       session: address,
+      paused: saved.pausedAt ? true : undefined,
+      pausedAt: saved.pausedAt,
       spent,
       lastOrder,
       walletLabel: wallet.slice(0, 6) + "…" + wallet.slice(-5),
@@ -1282,7 +1679,7 @@ export function createBackground(
     });
     if (plan.total !== undefined && spent >= plan.total)
       return stop(totalMessage);
-    const key = saved.sessionKey;
+    const key = saved.pausedAt ? saved.pausedKey : saved.sessionKey;
     if (end <= seconds() + 10) return releaseGrant(expiryMessage);
     if (!runtime?.allowSigner || !key)
       return releaseGrant("服务已重新启动，等待原账户重新授权。", true);
@@ -1328,6 +1725,7 @@ export function createBackground(
           previousClock,
           signer,
           sessionKey,
+          lastPause: saved.pausedAt,
           token: "",
           expires: end,
           expiresMono,
@@ -1359,12 +1757,27 @@ export function createBackground(
           phase: "running",
           waiting: undefined,
           first: Math.max(slot(now) + 300, (lastOrder ?? 0) + 300),
+          ...balanceOf(client),
           today: log.today,
           step: seq.status === "ready" ? seq.step : undefined,
-          message: "任务已恢复，从下一场开始监测，不补发中断期间的订单。",
+          message: state.paused
+            ? "服务已重启，仍暂停新单。请确认后继续。"
+            : "任务已恢复，从下一场开始监测，不补发中断期间的订单。",
         });
-        notify("service", "后台已恢复原任务");
+        activate(candidate);
         if (
+          lastOrder &&
+          log.rows.some(
+            (row) => row.t === lastOrder && isUncertainReceipt(row.status),
+          )
+        )
+          observeReceipt(candidate, lastOrder);
+        notify(
+          "service",
+          state.paused ? "后台已恢复，仍暂停新单" : "后台已恢复原任务",
+        );
+        if (
+          !state.paused &&
           seq.status === "ready" &&
           log.today + plan.stakes[seq.step - 1] > plan.daily
         )
@@ -1438,6 +1851,10 @@ export function createBackground(
               "后台已停止提交，但未能清除恢复记录，请检查服务器存储并再次停止",
             );
             return Response.json(status());
+          case "pause":
+            return Response.json(pause(input));
+          case "resume":
+            return Response.json(await resume(input));
           case "prepare":
             return Response.json(await prepare(input));
           case "start":

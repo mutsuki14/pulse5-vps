@@ -176,6 +176,7 @@ export async function fetchBars(
   start: number,
   end: number,
   format: "unix" | "iso" | "recent" | "advanced" | "closed" = "unix",
+  stopAt = Infinity,
 ): Promise<Bar[]> {
   if (!unix(start) || !unix(end) || end < start || end - start > 3 * DAY)
     throw new RangeError(
@@ -189,7 +190,7 @@ export async function fetchBars(
   for (let lo = Math.floor(start / 60) * 60; lo < stop; lo += MINUTE_CHUNK * 60)
     parts.push([lo, Math.min(stop, lo + MINUTE_CHUNK * 60)]);
   const bars = new MinuteBars();
-  const deadline = Date.now() + 45_000;
+  const deadline = Math.min(stopAt, Date.now() + 45_000);
   await workers(parts, 3, async ([lo, hi]) => {
     const advanced = format === "advanced";
     const url = new URL(

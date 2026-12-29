@@ -21,7 +21,7 @@ const mods = {
     "export const ArrowUpRight='',ArrowDownRight='',CircleStop='',RefreshCw='',Package='',CloudDownload='',ExternalLink='',SlidersHorizontal='',LockKeyhole='',Wallet='',BookOpen='',Fingerprint='',Radio=''",
   "./BackgroundPanel": "export const BackgroundPanel='background'",
   wallet:
-    "export const connectOKX=async(...args)=>globalThis.s.connect(...args); export const UnknownExecution=globalThis.UnknownExecution;",
+    "export const findOKX=()=>{throw Error('unavailable')}; export const connectOKX=async(...args)=>globalThis.s.connect(...args); export const UnknownExecution=globalThis.UnknownExecution;",
   "./feed":
     "export const fetchOfficial=async(ts,conditions)=>globalThis.s.official(ts,conditions)",
   css: "",

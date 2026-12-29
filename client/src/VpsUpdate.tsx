@@ -178,7 +178,7 @@ export function VpsUpdate({ recoverSigner }: { recoverSigner?: boolean }) {
           <p className="pm-meta">
             已保存的配置和交易记录会保留。服务重启期间自动执行会短暂中断，可能错过交易机会。更新后请重新登录。
             {recoverSigner
-              ? "原授权仍有效且核验通过后，后台会自动继续执行。"
+              ? "原授权仍有效且核验通过后，运行中的任务会自动继续执行。已暂停的任务保持暂停。"
               : "请使用原账户重新授权并确认恢复，后台才会继续执行。"}
           </p>
           <div className="vp-controls">

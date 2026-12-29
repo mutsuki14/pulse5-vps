@@ -75,9 +75,9 @@ async function chart(db: D1): Promise<Bar[]> {
     .first<{ bars: string }>();
   return data && data.bars !== "[]" ? JSON.parse(data.bars) : baseline;
 }
-async function refresh(db: D1, owner: string, now: number) {
+async function refresh(db: D1, owner: string, now: number, stopAt?: number) {
   try {
-    const res = await collect(db, lastArchive, now, await chart(db));
+    const res = await collect(db, lastArchive, now, await chart(db), stopAt);
     const tail = res.bars.at(-1)?.t ?? 0;
     const write = await db
       .prepare(
@@ -110,7 +110,12 @@ function updateHistory(db: D1, now: number) {
 }
 // Each isolate may disappear between requests. The update lease and last usable
 // bars live in D1. A second, overlapping page will read the same saved rows.
-export async function sync(db: D1, ctx: Context, scheduled = false) {
+export async function sync(
+  db: D1,
+  ctx: Context,
+  scheduled = false,
+  stopAt?: number,
+) {
   const now = seconds();
   const meta = await cache(db);
   // Opening and review need prompt sampling. In between, avoid requesting a
@@ -135,20 +140,24 @@ export async function sync(db: D1, ctx: Context, scheduled = false) {
  ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,lease=excluded.lease
  WHERE pulse_state.lease<=? AND pulse_state.refreshed<=?`,
     )
-    .bind(owner, now + 65, now, threshold)
+    .bind(
+      owner,
+      Math.min(now + 65, stopAt ? Math.ceil(stopAt / 1000) + 2 : Infinity),
+      now,
+      threshold,
+    )
     .run();
   if (!lock.meta.changes) return cache(db);
   // Complete the write while this request is alive. Other clients holding
   // a valid snapshot can still read it instead of racing the collector.
-  const job = refresh(db, owner, now);
+  const job = refresh(db, owner, now, stopAt);
   // Register one lifetime promise per lease. A foreground opening only has
   // to await the candle write, even though the worker keeps settling history.
   const history = job.then(() => updateHistory(db, now));
   ctx.waitUntil(history.catch(() => undefined));
   // Cron callers expect to read any new results when their run completes.
   // Their wait is outside the lease and cannot delay a live snapshot.
-  if (!scheduled && (now - slot(now) < 55 || refreshingPreview(now)))
-    await job;
+  if (!scheduled && (now - slot(now) < 55 || refreshingPreview(now))) await job;
   else await history;
   return cache(db);
 }

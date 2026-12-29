@@ -112,6 +112,7 @@ async function start() {
     {
       load: execution.load,
       history,
+      prewarm: true,
       save(data) {
         if (data !== null && existsSync(stopFile)) throw Error("Stop pending");
         execution.save(data);
