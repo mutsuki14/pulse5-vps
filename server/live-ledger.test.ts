@@ -217,3 +217,60 @@ it("fails closed on missing storage and hides internal errors", async () => {
   expect(r.status).toBe(503);
   expect((await r.json()).error).not.toContain("pulse_live_orders");
 });
+
+it("requires an explicitly approved GTD plan and atomically binds the metadata to that one claim", async () => {
+  const plan = { gtd: true as const, limit: 6000, stakes: Array(8).fill(500) };
+  const order = {
+    ...valid,
+    ...plan,
+    account: "b".repeat(64),
+    step: 1,
+    revision: "",
+    assetId: "111",
+    price: 0.6,
+    shares: 8.33,
+    automated: true,
+    requireAI: false,
+    cost: 526,
+    daily: 2000,
+  };
+  const post = (change: object = {}) =>
+    liveLedger(db, "alice", { ...order, ...change }, t + 2, plan);
+  expect((await post()).ok).toBe(false);
+  db.configureGtd(true);
+  expect((await send(order)).ok).toBe(false);
+  for (const bad of [
+    { gtd: undefined },
+    { assetId: "0" },
+    { shares: 8.34 },
+    { shares: 8.32 },
+    { late: { min: 5000, until: 180 } },
+    { automated: false },
+    { price: 0.61 },
+  ]) {
+    expect((await post(bad)).ok).toBe(false);
+  }
+  expect((await list()).rows).toHaveLength(0);
+  await db
+    .prepare(
+      "CREATE TRIGGER failGtd BEFORE INSERT ON pulse_gtd BEGIN SELECT RAISE(ABORT,'storage'); END",
+    )
+    .run();
+  expect((await post()).ok).toBe(false);
+  expect((await list()).rows).toHaveLength(0);
+  await db.prepare("DROP TRIGGER failGtd").run();
+  expect((await post()).ok).toBe(true);
+  expect((await post()).ok).toBe(false);
+  expect(await list()).toMatchObject({
+    today: 526,
+    rows: [
+      {
+        status: "reserved",
+        resting: { state: "sending", filled: 0, shares: 8.33 },
+      },
+    ],
+  });
+  expect(db.configureLateEntry(true)).toBe(true);
+  expect((await list()).rows).toHaveLength(1);
+  expect((await list()).rows[0].resting.shares).toBe(8.33);
+});

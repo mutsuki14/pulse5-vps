@@ -328,3 +328,67 @@ it("optional AI never overrides strategy, time or provenance", () => {
     }),
   ).toBeTruthy();
 });
+
+describe("GTD buy limit and slot guards", () => {
+  it.each([2, 54])(
+    "can rest with no asks and below the cap at +%i",
+    (elapsed) => {
+      const m = market(t + elapsed);
+      m.down.asks = [];
+      const l = {
+        limit: 6099,
+        daily,
+        cost: autoCost(500, m),
+        gtd: true as const,
+      };
+      const plan = planOrder(m, t + elapsed, -1, l, 500);
+      expect(plan).toMatchObject({
+        price: 0.6,
+        amount: 5,
+        assetId: "111",
+        shares: 8.33,
+      });
+      const order: OrderIntent = {
+        ...automatic(1, -1),
+        ...l,
+        ...plan,
+        stakes: [500, ...stakes.slice(1)],
+      };
+      m.down.asks = [{ price: 0.22, size: 0.01 }];
+      expect(() => checkIntent(order, m, t + elapsed)).not.toThrow();
+      expect(() =>
+        checkIntent({ ...order, shares: 8.34 }, m, t + elapsed),
+      ).toThrow();
+      expect(() =>
+        checkIntent({ ...order, automated: false }, m, t + elapsed),
+      ).toThrow();
+      expect(() =>
+        checkIntent(
+          { ...order, late: { min: 5000, until: 180 } },
+          m,
+          t + elapsed,
+        ),
+      ).toThrow();
+      expect(() =>
+        planOrder(m, t + elapsed, -1, { ...l, gtd: undefined }, 500),
+      ).toThrow();
+      m.minSize = 8.34;
+      expect(() => planOrder(m, t + elapsed, -1, l, 500)).toThrow(/最低/);
+    },
+  );
+  it.each([1, 55, 60, 179])(
+    "fails at +%i even when the price is eligible",
+    (elapsed) => {
+      const m = market(t + elapsed);
+      expect(() =>
+        planOrder(
+          m,
+          t + elapsed,
+          1,
+          { limit: 6000, daily, cost: autoCost(500, m), gtd: true },
+          500,
+        ),
+      ).toThrow();
+    },
+  );
+});

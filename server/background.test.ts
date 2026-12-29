@@ -3453,6 +3453,8 @@ it("saves optional comparison only on confirmation and preserves the live window
   await flushRecovery();
   expect((await g.status()).plan?.earlyCompare).toBe(true);
   await advance(1);
+  // The scheduled restore starts a native WebCrypto operation outside fake timers.
+  await flushRecovery();
   const held = await (await g.handle(hold)).json();
   expect(held).toMatchObject({ paused: true });
   const resumed = await g.handle({ ...go(held), earlyCompare: false });
@@ -3716,4 +3718,346 @@ it("samples the VPS clock away from the opening without changing the dispatch ti
     f.engine.stop();
     http.mockClear();
   }
+});
+
+// A simulated authenticated exchange, no network or signing keys. Use the
+// real SQLite budget checks, restart records, execution guards and GTD timers.
+function gtdFixture(store = { ...runtimeFixture(), prewarm: true }) {
+  const read = vi.fn<NonNullable<LiveWallet["readGtd"]>>(async () => ({
+    state: "live",
+    filled: 0,
+    paid: 0,
+  }));
+  const cancel = vi.fn<NonNullable<LiveWallet["cancelGtd"]>>(async () => {});
+  const f = fixture("CA", store, { prime: async () => {} });
+  const stream = mockUser(f);
+  Object.assign(f.client, { readGtd: read, cancelGtd: cancel });
+  f.io.book.mockImplementation(async (now) => ask(now, 0.74));
+  f.sent.mockResolvedValue({ status: "submitted", orderId: orderHash });
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await guard();
+    await req.gtd?.beforePost(orderHash);
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  return { ...f, store, read, cancel, stream };
+}
+async function firstGtd(
+  f: ReturnType<typeof gtdFixture>,
+  other: Partial<LocalPlan> = {},
+) {
+  await f.start({ limit: 6000, gtd: true, ...other });
+  await advance(first - begin + 2.1);
+  await flushRecovery();
+  await advance(0.1);
+}
+const closedGtd = { state: "closed" as const, filled: 0, paid: 0 };
+it("submits one 60 cent GTD above market with no eligible depth and records confirmed partial fills", async () => {
+  const f = gtdFixture();
+  f.read.mockResolvedValueOnce({ state: "live", filled: 2, paid: 1.2 });
+  await firstGtd(f);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.buy.mock.calls[0][0]).toMatchObject({
+    maxPrice: 0.6,
+    amount: 5,
+    maxSpend: 5.26,
+    gtd: { shares: 8.33, t: first },
+  });
+  expect(f.read.mock.calls[0][0]).toMatchObject({
+    t: first,
+    side: 1,
+    price: 0.6,
+    assetId: "111",
+    shares: 8.33,
+    orderId: orderHash,
+  });
+  expect(await f.status()).toMatchObject({
+    supportsGtd: true,
+    resting: { state: "live", filled: 2, paid: 1.2, until: first + 180 },
+  });
+  expect(f.store.load()?.gtdKey).toBeTruthy();
+  expect(f.store.load()?.sessionKey).toBeUndefined();
+  f.read.mockResolvedValue({ state: "closed", filled: 4.5, paid: 2.68 });
+  f.stream.event("0x" + "cd".repeat(32));
+  await advance(1.1);
+  expect(f.read).toHaveBeenCalledOnce();
+  f.stream.event(orderHash);
+  await advance(0.1);
+  expect((await f.status()).resting).toMatchObject({
+    state: "closed",
+    filled: 4.5,
+    paid: 2.68,
+  });
+  const ledger = await import("./live-ledger");
+  const statuses = await (
+    await ledger.liveLedger(
+      db,
+      "pulse5-selfhost-owner",
+      { op: "list", account: await walletTag(wallet) },
+      first + 4,
+    )
+  ).json();
+  expect(statuses).toMatchObject({
+    today: 526,
+    rows: [
+      {
+        status: "matched",
+        resting: { state: "closed", filled: 4.5, paid: 2.68 },
+      },
+    ],
+  });
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  const next = await (
+    await ledger.liveLedger(
+      db,
+      "pulse5-selfhost-owner",
+      { op: "list", account: await walletTag(wallet) },
+      first + 301,
+    )
+  ).json();
+  expect(next.sequence.step).toBe(2);
+  await advance(180);
+  expect(f.cancel).not.toHaveBeenCalled();
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+it("keeps only the authorized final stake live through +180, cancels and verifies zero without a step or budget refund", async () => {
+  const f = gtdFixture();
+  f.cancel.mockImplementation(async () => {
+    f.read.mockResolvedValue(closedGtd);
+  });
+  await firstGtd(f, { total: 526 });
+  await advance(177.7);
+  expect(f.cancel).not.toHaveBeenCalled();
+  expect((await f.status()).phase).toBe("running");
+  await advance(2);
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await f.status()).toMatchObject({
+    phase: "stopped",
+    spent: 526,
+    resting: { state: "closed", filled: 0 },
+  });
+  const log = await (
+    await (
+      await import("./live-ledger")
+    ).liveLedger(
+      db,
+      "pulse5-selfhost-owner",
+      { op: "list", account: await walletTag(wallet) },
+      first + 302,
+    )
+  ).json();
+  expect(log).toMatchObject({
+    today: 0,
+    rows: [{ status: "rejected", resting: { filled: 0, state: "closed" } }],
+    sequence: { step: 1, status: "ready" },
+  });
+});
+it.each(["stop", "pause"] as const)(
+  "requests cancellation on %s and reconciles the racing partial fill",
+  async (op) => {
+    const f = gtdFixture();
+    await firstGtd(f);
+    f.read.mockResolvedValue({ state: "closed", filled: 1.5, paid: 0.9 });
+    expect((await f.handle(op === "stop" ? { op } : hold)).status).toBe(200);
+    expect(f.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+    await advance(2);
+    expect(await orders()).toMatchObject([{ status: "matched", t: first }]);
+    expect((await f.status()).resting).toMatchObject({
+      state: "closed",
+      filled: 1.5,
+      paid: 0.9,
+    });
+    if (op === "stop") expect(f.signer.close).toHaveBeenCalledOnce();
+    else {
+      expect(f.signer.close).not.toHaveBeenCalled();
+      expect((await f.status()).paused).toBe(true);
+      f.engine.stop();
+    }
+    expect(f.sent).toHaveBeenCalledOnce();
+  },
+);
+it("can stop while the GTD request is in flight and cancel only its actual acknowledgement", async () => {
+  const f = gtdFixture();
+  const pending =
+    Promise.withResolvers<Awaited<ReturnType<LiveWallet["buy"]>>>();
+  f.sent.mockReturnValueOnce(pending.promise);
+  await firstGtd(f);
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+  expect(f.store.load()).toBeNull();
+  expect(f.cancel).not.toHaveBeenCalled();
+  f.read.mockResolvedValue(closedGtd);
+  pending.resolve({ status: "submitted", orderId: orderHash });
+  await advance(2);
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+  expect(f.signer.close).toHaveBeenCalledOnce();
+  expect((await f.status()).phase).toBe("stopped");
+  expect(await orders()).toMatchObject([{ status: "rejected" }]);
+});
+it.each(["paused", "live", "lost", "crashed"] as const)(
+  "rejoins GTD %s after restart, never resends or sizes from a candidate alone",
+  async (kind) => {
+    const f = gtdFixture();
+    if (kind === "lost") f.sent.mockRejectedValueOnce(new UnknownExecution());
+    if (kind === "crashed")
+      f.sent.mockImplementationOnce(() => new Promise(() => {}));
+    await firstGtd(f);
+    if (kind === "paused") await f.handle(hold);
+    f.engine.shutdown();
+    const g = gtdFixture(f.store);
+    g.read.mockResolvedValueOnce({ state: "unavailable", filled: 0, paid: 0 });
+    await advance(1);
+    await flushRecovery();
+    await flushRecovery();
+    await advance(0.2);
+    expect(g.read.mock.calls[0]?.[0]).toMatchObject({
+      orderId: orderHash,
+      price: 0.6,
+      shares: 8.33,
+    });
+    expect(g.cancel).not.toHaveBeenCalled();
+    expect((await orders())[0]).not.toMatchObject({ status: "matched" });
+    g.cancel.mockImplementation(async () => {
+      g.read.mockResolvedValue(closedGtd);
+    });
+    await advance(10);
+    if (kind !== "paused") {
+      expect(g.cancel).not.toHaveBeenCalled();
+      await g.handle(hold);
+      await advance(3);
+    }
+    expect(g.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+    expect(await orders()).toMatchObject([{ t: first, status: "rejected" }]);
+    expect(g.buy).not.toHaveBeenCalled();
+    expect(g.sent).not.toHaveBeenCalled();
+    g.engine.stop();
+  },
+);
+it("does not infer missing GTD fills or retry a submission when the exchange is down", async () => {
+  const f = gtdFixture();
+  f.read.mockRejectedValue(new Error("private upstream"));
+  f.sent.mockRejectedValue(new UnknownExecution());
+  await firstGtd(f);
+  await advance(294);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.cancel).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ status: "unknown" }]);
+  expect((await f.status()).resting?.state).toBe("review");
+  expect(JSON.stringify(await f.status())).not.toMatch(
+    /private upstream|0xababab/,
+  );
+  f.engine.stop();
+});
+it("rejects GTD on desktop, in conflict with an extended window, and without a cancellable wallet", async () => {
+  for (const local of [true, false]) {
+    const f = fixture(
+      "CA",
+      local ? undefined : { ...runtimeFixture(), prewarm: true },
+    );
+    const input = await f.prepare({ limit: 6000, gtd: true });
+    expect((await f.handle(input)).status).toBe(409);
+    f.engine.stop();
+  }
+  const g = gtdFixture();
+  const input = await g.prepare({ ...extended(), gtd: true });
+  expect((await g.handle(input)).status).toBe(409);
+  g.engine.stop();
+});
+it("requires explicit choice on resume, and never submits GTD at +55 or later", async () => {
+  const f = gtdFixture();
+  await f.start(extended());
+  const paused = await (await f.handle(hold)).json();
+  expect((await f.handle({ ...go(paused), gtd: true })).status).toBe(409);
+  expect(
+    (await f.handle({ ...go(paused), gtd: true, late: null })).status,
+  ).toBe(200);
+  expect((await f.status()).plan?.gtd).toBe(true);
+  f.io.signal.mockImplementation(async (_db, _source, _mode, at) =>
+    at < first + 55 ? null : signal(first),
+  );
+  await advance(first - begin + 190);
+  expect(f.buy).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("drains a lost GTD acknowledgement even if the stop request arrived before a 20s POST timeout", async () => {
+  const f = gtdFixture();
+  const timeout =
+    Promise.withResolvers<Awaited<ReturnType<LiveWallet["buy"]>>>();
+  f.sent.mockReturnValueOnce(timeout.promise);
+  await firstGtd(f);
+  f.engine.stop();
+  await advance(20.1);
+  expect(f.signer.close).not.toHaveBeenCalled();
+  f.cancel.mockImplementation(async () => {
+    f.read.mockResolvedValue(closedGtd);
+  });
+  timeout.reject(new UnknownExecution());
+  await advance(3);
+  expect(f.read.mock.invocationCallOrder[0]).toBeLessThan(
+    f.cancel.mock.invocationCallOrder[0],
+  );
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+  expect(f.signer.close).toHaveBeenCalledOnce();
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([
+    { status: "rejected", order_id: orderHash },
+  ]);
+});
+it("does not reserve a GTD with a grant too short for reconciliation", async () => {
+  const f = gtdFixture();
+  const input = await f.prepare({ gtd: true });
+  expect((await f.handle({ ...input, validUntil: first + 285 })).status).toBe(
+    409,
+  );
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+it("distinguishes an unsigned GTD reservation at restart from a lost response", async () => {
+  const f = gtdFixture();
+  f.buy.mockImplementationOnce(() => new Promise(() => {}));
+  await firstGtd(f);
+  expect(await orders()).toMatchObject([{ status: "reserved" }]);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.shutdown();
+  const g = gtdFixture(f.store);
+  await advance(1);
+  await flushRecovery();
+  await advance(4);
+  expect(await orders()).toMatchObject([{ status: "aborted" }]);
+  expect((await g.status()).step).toBe(1);
+  expect((await g.status()).spent).toBe(526);
+  expect(g.read).not.toHaveBeenCalled();
+  expect(g.sent).not.toHaveBeenCalled();
+  g.engine.stop();
+});
+it("does not trust a separate order ID on stop until account HTTP confirms the exact order", async () => {
+  const f = gtdFixture();
+  f.sent.mockResolvedValueOnce({
+    status: "submitted",
+    orderId: "0x" + "cd".repeat(32),
+  });
+  f.read.mockResolvedValue({ state: "review", filled: 0, paid: 0 });
+  await firstGtd(f);
+  f.engine.stop();
+  await advance(66);
+  expect(f.cancel).not.toHaveBeenCalled();
+  expect(f.signer.close).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ status: "submitted" }]);
+  expect((await f.status()).resting?.state).toBe("review");
+});
+it("a negative cancellation response or a 404 never implies zero fills", async () => {
+  const f = gtdFixture();
+  await firstGtd(f);
+  f.read.mockResolvedValue({ state: "unavailable", filled: 0, paid: 0 });
+  f.cancel.mockRejectedValue(new Error("cancel HTTP 404"));
+  await f.handle(hold);
+  await advance(32);
+  expect(await orders()).toMatchObject([{ status: "submitted" }]);
+  expect((await f.status()).resting?.state).toBe("review");
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.shutdown();
 });

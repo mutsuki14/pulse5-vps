@@ -334,6 +334,177 @@ it("validates late entry prices and exclusive seconds before a real launch or re
 });
 
 const ten = Date.UTC(2026, 11, 29, 2) / 1000;
+const resting: NonNullable<LocalState["resting"]> = {
+  t: ten,
+  until: ten + 180,
+  price: 0.6,
+  shares: 8.33,
+  state: "live",
+  filled: 2.05,
+  paid: 1.23,
+};
+const vpsDocument = () =>
+  vi.stubGlobal("document", {
+    querySelector: () => ({ getAttribute: () => "1" }),
+  });
+it("leaves old tasks on FOK and disables the late window when GTD is explicitly selected", () => {
+  const draft = entryDraft({ min: 5000, until: 180 });
+  const form = (gtd = false, supportsGtd = true) =>
+    renderToStaticMarkup(
+      <EntryWindow
+        draft={draft}
+        limit={6000}
+        disabled={false}
+        onChange={() => {}}
+        supportsGtd={supportsGtd}
+        gtd={gtd}
+        onGtdChange={() => {}}
+      />,
+    );
+  expect(form(false, false)).not.toContain("限价挂单");
+  expect(form()).toContain('value="fok" selected');
+  expect(form()).toContain("50–60¢");
+  const view = form(true);
+  expect(view).toContain('value="gtd" selected');
+  for (const term of [
+    "没有最低触发价",
+    "180 秒到期",
+    "部分成交",
+    "确认零成交不升档",
+    "撤单确认前仍可能成交",
+    "0.01 份",
+  ])
+    expect(view).toContain(term);
+  expect(view).not.toContain("延长下单时段");
+  expect(view).not.toContain("50–60¢");
+  expect(form(true, false)).toContain("当前后台未确认支持限价挂单");
+  expect(readEntry(draft, 6000, true)).toMatchObject({
+    late: undefined,
+    error: "",
+  });
+  expect(readEntry({ ...draft, until: "999" }, 6000, true)).toMatchObject({
+    late: undefined,
+    error: "",
+  });
+  expect(readEntry(draft, 6000, false).late).toEqual({ min: 5000, until: 180 });
+});
+it("shows the confirmed VPS mode, partial fill, expiry and emergency stop with no browser wallet", () => {
+  vpsDocument();
+  const state: LocalState = {
+    ...running,
+    supportsGtd: true,
+    resting,
+    plan: { ...running.plan!, gtd: true },
+    pricePollMs: 500,
+  };
+  const view = html(state);
+  for (const term of [
+    "限价挂单 · GTD",
+    "第 2 秒起至第 55 秒前提交，第 180 秒到期",
+    "无最低触发价",
+    "部分成交 · 余单挂单中",
+    "2.05 / 8.33 份",
+    "成交本金 $1.23",
+    "10:03:00 UTC+8",
+    "暂停新单",
+    "停止后台",
+  ])
+    expect(view).toContain(term);
+  expect(view).not.toContain("盘口复查目标间隔");
+  expect(html(state, true)).toContain("上次读取");
+  expect(
+    html({ ...state, resting: { ...resting, state: "canceling" } }),
+  ).toContain("撤单待确认");
+  expect(
+    html({
+      ...state,
+      phase: "stopped",
+      resting: { ...resting, state: "review" },
+    }),
+  ).toContain("必要时在平台撤销余单");
+  expect(
+    html({ ...state, resting: { ...resting, state: "closed" } }),
+  ).toContain("已结束 · 部分成交");
+  expect(
+    html({
+      ...state,
+      resting: { ...resting, state: "closed", paid: 0, filled: 0 },
+    }),
+  ).toContain("已结束 · 未成交");
+  expect(
+    html({
+      ...state,
+      resting: { ...resting, state: "closed", paid: 4.998, filled: 8.33 },
+    }),
+  ).toContain("全部成交");
+  expect(html({ ...state, resting: { ...resting, until: NaN } })).toContain(
+    "停止后台",
+  );
+  expect(html({ ...running, supportsGtd: true })).toContain("原有模式 · FOK");
+});
+it("distinguishes actual GTD spend from the ledger reservation and regular FOK receipts", () => {
+  vpsDocument();
+  const cache = new QueryClient();
+  cache.setQueryData(["local-background"], idle);
+  const row = {
+    t: ten,
+    step: 1,
+    price: 0.6,
+    side: 1,
+    venue: "gate",
+    mode: "normal",
+    id: "1",
+    cost: 526,
+    status: "submitted",
+    resting,
+  };
+  cache.setQueryData(["live-ledger", ""], {
+    rows: [
+      { ...row, assumed: true },
+      { ...row, t: ten - 300, id: "2", resting: undefined, status: "matched" },
+      {
+        ...row,
+        t: ten - 600,
+        id: "3",
+        status: "matched",
+        resting: {
+          ...resting,
+          t: ten - 600,
+          until: ten - 420,
+          filled: 0,
+          paid: 0,
+          state: "closed",
+        },
+      },
+    ],
+    today: 1578,
+  });
+  const view = renderToStaticMarkup(
+    <QueryClientProvider client={cache}>
+      <Trading
+        mode="strict"
+        source="gate"
+        setSource={() => {}}
+        setMode={() => {}}
+        board={undefined}
+        now={ten + 5}
+        offline
+        openModal={() => {}}
+        requireAI={false}
+        setRequireAI={() => {}}
+        autoReview={false}
+        anyModal={false}
+      />
+    </QueryClientProvider>,
+  );
+  expect(view).toContain("已确认 2.05 / 8.33 份 · $1.23");
+  expect(view).toContain("$5.26");
+  expect(view).toContain("已撮合");
+  expect(view).toContain("档位暂按已成交计算");
+  expect(view).toContain("已标记成交，金额请在平台核对");
+  expect(view).not.toContain("已结束 · 未成交");
+  cache.clear();
+});
 it("shows the UTC+8 clock sample uncertainty, round trip and opening lag including zero values", () => {
   const view = html({
     ...running,

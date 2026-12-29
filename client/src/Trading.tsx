@@ -17,6 +17,7 @@ import { reviewLabel, marketPair, type Source } from "@shared/api";
 import type { LiveBook } from "@shared/live-market";
 import {
   isUncertainReceipt,
+  gtdSize,
   planOrder,
   signalError,
   type OrderIntent,
@@ -55,9 +56,11 @@ import type { LocalPlan, LocalTicket } from "@shared/background";
 import { VpsPanel } from "./VpsPanel";
 import { useVpsStatus, onVps, recoveryText } from "./lib/vps";
 import { BackgroundPanel } from "./BackgroundPanel";
+import { RestingOrder } from "./RestingOrder";
 import {
   EarlyOption,
   EntryWindow,
+  GtdTerms,
   entryDraft,
   entrySummary,
   readEntry,
@@ -251,6 +254,8 @@ function ActivityLog({
                           <span className={r.winner === r.side ? "up" : "down"}>
                             {r.winner === r.side ? " · 命中" : " · 错"}
                           </span>
+                        ) : r.resting && r.resting.state !== "closed" ? (
+                          " · 待核验"
                         ) : r.status === "matched" || r.assumed ? (
                           " · 待结算"
                         ) : (
@@ -264,10 +269,21 @@ function ActivityLog({
                   <td>{fmtPrice(r.price)}</td>
                   <td>{money(r.cost)}</td>
                   <td>
-                    {r.assumed
-                      ? (r.status === "submitted" ? "已提交" : "回执未确认") +
-                        " · 按已成交计算"
-                      : receiptLabels[r.status]}
+                    {r.resting ? (
+                      <>
+                        {r.status === "matched" && r.resting.filled === 0 ? (
+                          "限价挂单 · 已标记成交，金额请在平台核对"
+                        ) : (
+                          <RestingOrder order={r.resting} compact />
+                        )}
+                        {r.assumed && <small>档位暂按已成交计算</small>}
+                      </>
+                    ) : r.assumed ? (
+                      (r.status === "submitted" ? "已提交" : "回执未确认") +
+                      " · 按已成交计算"
+                    ) : (
+                      receiptLabels[r.status]
+                    )}
                     {r.orderId && (
                       <details>
                         <summary>订单号</summary>
@@ -382,6 +398,7 @@ export default function Trading({
     [cap, setCap] = useState("");
   const [automated, setAutomated] = useState(false);
   const [entry, setEntry] = useState(entryDraft);
+  const [gtdSelected, setGtdSelected] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [fields, setFields] = useState(readDraft);
   const [draftError, setDraftError] = useState(false);
@@ -431,6 +448,7 @@ export default function Trading({
     setDay(amount(p.daily));
     setCap(amount(p.limit));
     setEntry(entryDraft(p.late));
+    setGtdSelected(vps && p.gtd === true);
     setEarlyCompare(vps && p.earlyCompare === true);
     setTotalText(p.total === undefined ? "" : amount(p.total));
     setAutomated(true);
@@ -508,7 +526,10 @@ export default function Trading({
     local ? totalText : automated ? "" : undefined,
   );
   const backendPlan = localActive ? background.data?.plan : undefined;
-  const { late, error: entryError } = readEntry(entry, limits.limit);
+  const supportsGtd = vps && background.data?.supportsGtd === true;
+  const gtd = vps && local && automated && gtdSelected;
+  const shownGtd = localActive ? !!backendPlan?.gtd : gtd;
+  const { late, error: entryError } = readEntry(entry, limits.limit, gtd);
   const plannedEntry = local && automated ? late : undefined;
   const compare = vps && local && automated && earlyCompare;
   const shownEntry = localActive ? backendPlan?.late : plannedEntry;
@@ -532,7 +553,7 @@ export default function Trading({
           limits.daily,
           limits.limit,
           plannedEntry,
-          ...(vps && local && automated ? [compare] : []),
+          ...(vps && local && automated ? [compare, gtd] : []),
           mode,
           source,
           automated ? null : actual,
@@ -609,6 +630,9 @@ export default function Trading({
   }, [client, geoCheck.data, geoCheck.isError]);
   const configIssue =
     limitError ||
+    (gtd && !supportsGtd
+      ? "后台未确认支持限价挂单，请先检查 VPS 版本。"
+      : "") ||
     (local && automated && entryError) ||
     (!logs.data || logs.isError ? "等待核验今日额度" : "");
   const signalIssue =
@@ -617,11 +641,16 @@ export default function Trading({
     (aiRequired && board?.review?.t === t && board.review.venue !== actual
       ? "AI 复核与当前来源不同，本场跳过"
       : "");
-  let plan: ReturnType<typeof planOrder> | null = null,
+  let preview: ReturnType<typeof gtdSize> | undefined,
+    plan: ReturnType<typeof planOrder> | null = null,
     bookIssue = quoteIssue;
-  if (!quoteIssue && book && side && !limitError && !sequenceIssue)
+  if (!quoteIssue && book && !limitError && !sequenceIssue)
     try {
-      plan = planOrder(book, now, side, limits, principal);
+      // A GTD size preview depends only on the cap and market terms. Only
+      // the VPS may choose a side and issue the actual live request.
+      if (gtd) {
+        if (principal) preview = gtdSize(book, limits.limit, principal);
+      } else if (side) plan = planOrder(book, now, side, limits, principal);
     } catch (e) {
       bookIssue = note(e);
     }
@@ -649,7 +678,7 @@ export default function Trading({
         ? "后台准备已结束。请先核对并撤销原授权，再重新授权。"
         : quoteIssue);
   const intent: OrderIntent | null =
-    plan && side
+    plan && side && !gtd
       ? {
           ...limits,
           ...(automated
@@ -726,11 +755,13 @@ export default function Trading({
     setFeedback(msg);
   }
   async function stopLocal() {
-    await localCommand({ op: "stop" });
+    const result = await localCommand({ op: "stop" });
     ticket.current = null;
     setSheet(null);
     setFeedback(
-      "已停止后台。已提交的订单请到 Polymarket 核对。平台授权需单独撤销。",
+      result.resting && result.resting.state !== "closed"
+        ? "已停止新单。请立即到 Polymarket 核对成交，必要时撤销余单。平台授权需单独撤销。"
+        : "已停止后台。已提交的订单请到 Polymarket 核对。平台授权需单独撤销。",
     );
     await background.refetch();
     void logs.refetch();
@@ -1277,6 +1308,7 @@ export default function Trading({
                 daily: limits.daily,
                 ...(total !== undefined ? { total } : {}),
                 limit: limits.limit,
+                ...(gtd ? { gtd: true as const } : {}),
                 ...(plannedEntry ? { late: plannedEntry } : {}),
                 ...(compare ? { earlyCompare: true as const } : {}),
               },
@@ -1287,6 +1319,16 @@ export default function Trading({
             if (reply.phase !== "running")
               throw Error("未能确认启动，请核对后台状态。");
             ticket.current = null;
+            if (
+              vps &&
+              (!reply.plan ||
+                !!reply.plan.gtd !== gtd ||
+                reply.plan.late?.min !== plannedEntry?.min ||
+                reply.plan.late?.until !== plannedEntry?.until)
+            )
+              throw Error(
+                "实盘任务已运行，下单模式或时段未确认。请核对 VPS 后台状态。",
+              );
             if (vps && !!reply.plan?.earlyCompare !== compare)
               throw Error(
                 "实盘任务已运行，极速开局模拟设置未确认。请核对 VPS 后台状态。",
@@ -1616,11 +1658,16 @@ export default function Trading({
                 ? "后台按已确认的开局信号执行，进度见开局诊断"
                 : signalIssue || "已取得本场实时方向"}
               。
-              {shownEntry
-                ? "第 2 秒起按原限价尝试。" +
-                  entrySummary(shownEntry, backendPlan?.limit ?? limits.limit) +
-                  "。"
-                : "只在开局后第 2 秒至第 55 秒前提交。"}
+              {shownGtd
+                ? "第 2 秒起至第 55 秒前提交限价挂单，余单设为第 180 秒到期。"
+                : shownEntry
+                  ? "第 2 秒起按原限价尝试。" +
+                    entrySummary(
+                      shownEntry,
+                      backendPlan?.limit ?? limits.limit,
+                    ) +
+                    "。"
+                  : "只在开局后第 2 秒至第 55 秒前提交。"}
               预参考与补录不参与交易。事件按 Chainlink BTC/USD 的 60
               秒时间加权均价结算，可能与信号源不同。
             </p>
@@ -1910,7 +1957,9 @@ export default function Trading({
                   <LockKeyhole />
                   执行设置
                 </h2>
-                <span className="pm-meta">买入 · FOK</span>
+                <span className="pm-meta">
+                  {gtd ? "买入 · GTD" : "买入 · FOK"}
+                </span>
               </div>
               <div className="pm-tabs">
                 {["逐笔签名", "自动执行"].map((s, n) => (
@@ -1964,9 +2013,11 @@ export default function Trading({
                   <p className="pm-meta">
                     与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用
                     AI。
-                    {local
-                      ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
-                      : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
+                    {supportsGtd
+                      ? "暂停后可在继续执行时调整下单模式。更改信号、金额或最高买价须先停止，再重新授权。"
+                      : local
+                        ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
+                        : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
                   </p>
                   <div className="pm-flex pm-stakes-head">
                     <b>连错下注金额</b>
@@ -2119,6 +2170,9 @@ export default function Trading({
                     limit={limits.limit}
                     disabled={disabled}
                     onChange={setEntry}
+                    gtd={gtd}
+                    supportsGtd={supportsGtd}
+                    onGtdChange={vps ? setGtdSelected : undefined}
                   />
                   {vps && (
                     <EarlyOption
@@ -2190,18 +2244,37 @@ export default function Trading({
               <Line name="今日已预留">
                 {logs.data ? money(logs.data.today) : "—"}
               </Line>
-              <Line name="预计买入">
-                {plan ? num(plan.estimate) + " 份" : "—"}
+              <Line name={gtd ? "按当前盘口估算挂单" : "预计买入"}>
+                {preview
+                  ? fmtPrice(preview.price) +
+                    " × " +
+                    num(preview.shares) +
+                    " 份"
+                  : plan
+                    ? num(plan.estimate) + " 份"
+                    : "—"}
               </Line>
+              {gtd && !quoteIssue && bookIssue && (
+                <p className="pm-meta pm-caution">
+                  按本场规则估算，{bookIssue}。后台会在下次开局重新核验。
+                </p>
+              )}
               <Line name="订单本金上限">
-                {plan ? "$" + num(plan.amount) : "—"}
+                {gtd && principal
+                  ? money(principal)
+                  : plan
+                    ? "$" + num(plan.amount)
+                    : "—"}
               </Line>
               <p className="pm-meta">
                 {automated
                   ? "每日上限包含费用预留。"
                   : "单笔上限包含费用余量。"}
-                本站按本次确认的日限额核对跨页面累计用量，平台不会强制执行此限额。每场最多一次，未全部即时成交则取消。失败、取消或结果未知也占用当日预留额度，UTC+8
-                零点重置。
+                本站按本次确认的日限额核对跨页面累计用量，平台不会强制执行此限额。
+                {gtd
+                  ? "每场最多一单。未成交或仅部分成交也保留全额预留，"
+                  : "每场最多一次，未全部即时成交则取消。失败、取消或结果未知也占用当日预留额度，"}
+                UTC+8 零点重置。
               </p>
               {armed && !renewingWeb ? (
                 <>
@@ -2466,9 +2539,15 @@ export default function Trading({
                     <Line name="每日上限（含费）">{money(limits.daily)}</Line>
                     {local && (
                       <>
+                        {supportsGtd && (
+                          <Line name="下单模式">
+                            {gtd ? "限价挂单 · GTD" : "原有模式 · FOK"}
+                          </Line>
+                        )}
                         <Line name={plannedEntry ? "延长时段" : "下单时段"}>
-                          {entrySummary(plannedEntry, limits.limit)}
+                          {entrySummary(plannedEntry, limits.limit, gtd)}
                         </Line>
+                        {gtd && <GtdTerms />}
                         {vps && (
                           <Line name="极速开局模拟">
                             {compare
@@ -2516,8 +2595,10 @@ export default function Trading({
                   </>
                 )}
                 <p>
-                  只买入符合条件的 BTC
-                  五分钟合约。资金可能全部损失。停止只阻止后续提交，不会撤回已经发出的请求。
+                  只买入符合条件的 BTC 五分钟合约。资金可能全部损失。
+                  {gtd
+                    ? "已成交部分无法撤回。"
+                    : "停止只阻止后续提交，不会撤回已经发出的请求。"}
                 </p>
               </>
             )}
@@ -2566,10 +2647,14 @@ export default function Trading({
                     : sheet.type === "authorize"
                       ? "前往 OKX 签名授权"
                       : renewing
-                        ? "确认恢复实盘"
-                        : local
-                          ? "启动持续后台实盘"
-                          : "启动自动实盘"}
+                        ? gtd
+                          ? "确认恢复限价挂单实盘"
+                          : "确认恢复实盘"
+                        : gtd
+                          ? "确认启动限价挂单实盘"
+                          : local
+                            ? "启动持续后台实盘"
+                            : "启动自动实盘"}
             </button>
             {manual && block && <p className="pm-hint">{block}</p>}
           </div>

@@ -5,6 +5,7 @@ export type Statement = {
   run(): Promise<{ meta: { changes: number } }>;
 };
 export interface D1 {
+  configureGtd?(confirmed:boolean):boolean;
   prepare(sql: string): Statement;
   batch(statements: Statement[]): Promise<{ meta: { changes: number } }[]>;
 }

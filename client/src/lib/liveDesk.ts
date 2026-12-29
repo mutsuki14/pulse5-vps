@@ -160,8 +160,20 @@ export async function execute(
   localGuard: () => void,
   expectedCountry: string,
   deps = { ledger, region, deskMarket },
-  hooks?: { refresh(): Promise<void>; dispatch(): void },
+  hooks?: {
+    refresh(): Promise<void>;
+    dispatch(): void;
+    beforeGtdPost?(id: string, candidate: string): Promise<void>;
+  },
 ) {
+  if (
+    i.gtd &&
+    (!i.automated ||
+      !hooks?.beforeGtdPost ||
+      !wallet.cancelGtd ||
+      !wallet.readGtd)
+  )
+    throw Error("当前会话不支持限价挂单");
   let id: string | undefined,
     result: {
       status: OrderRow["status"];
@@ -230,6 +242,16 @@ export async function execute(
         version: i.version,
         negRisk: i.negRisk,
         automated: i.automated,
+        ...(i.gtd
+          ? {
+              gtd: {
+                t: i.t,
+                shares: i.shares,
+                beforePost: (candidate: string) =>
+                  hooks!.beforeGtdPost!(hold.id, candidate),
+              },
+            }
+          : {}),
       },
       async () => validate(await readMarket()),
       ...(hooks ? ([hooks.dispatch] as const) : []),

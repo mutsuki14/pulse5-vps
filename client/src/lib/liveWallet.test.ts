@@ -8,6 +8,13 @@ import {
 } from "./liveWallet";
 import { NetworkPause } from "./liveNetwork";
 import { production } from "@polymarket/client";
+import {
+  concatHex,
+  decodeAbiParameters,
+  keccak256,
+  sliceHex,
+  type Hex,
+} from "viem";
 import { createLocalSigner } from "../../../server/session-wallet";
 const owner = "0x" + "12".repeat(20),
   wallet = "0x24c199f82d05977f511dd217b22e76184daa12d2";
@@ -1331,4 +1338,348 @@ test("only local sessions can watch authenticated IDs, using one SDK stream acro
   expect(vi.getTimerCount()).toBe(0);
   expect(data.paths).toHaveLength(before);
   expect(data.posted).toHaveLength(0);
+});
+
+async function limitFixture() {
+  const t = 1_800_000_000;
+  vi.useFakeTimers({ now: (t + 2) * 1000, toFake: ["Date"] });
+  const { data, grant, ownerWallet, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  const deletes: Request[] = [];
+  let accept = true;
+  const original = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = new Request(input, init);
+      if (r.method === "DELETE") {
+        deletes.push(r);
+        return Response.json(
+          accept
+            ? { canceled: [data.receipt.orderID], not_canceled: {} }
+            : {
+                canceled: [],
+                not_canceled: {
+                  [data.receipt.orderID]: "private upstream text",
+                },
+              },
+        );
+      }
+      return original(r);
+    },
+  );
+  const beforePost = vi.fn(async (id: string) => {
+    expect(data.posted).toHaveLength(0);
+    data.receipt.orderID = id;
+  });
+  const buy = { ...autoReq, gtd: { t, shares: 5.66, beforePost } };
+  const stop = () => {
+    grant.close();
+    ownerWallet.close();
+  };
+  return {
+    data,
+    client,
+    buy,
+    t,
+    deletes,
+    ownerWallet,
+    stop,
+    beforePost,
+    denyCancel: () => {
+      accept = false;
+    },
+  };
+}
+
+test.each(["live", "matched", "delayed"])(
+  "a local %s GTD acknowledgement stays pending and only its own ID can be cancelled",
+  async (status) => {
+    const { client, data, buy, t, beforePost, deletes, stop } =
+      await limitFixture();
+    data.receipt.status = status;
+    const guard = vi.fn(async () => {});
+    const dispatch = vi.fn();
+    const result = await client.buy(buy, guard, dispatch);
+    const orderId = data.receipt.orderID;
+    expect(result).toEqual({
+      status: "submitted",
+      orderId,
+    });
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(beforePost).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/^0x[0-9a-f]{64}$/),
+    );
+    expect(guard.mock.invocationCallOrder[0]).toBeLessThan(
+      beforePost.mock.invocationCallOrder[0],
+    );
+    expect(guard.mock.invocationCallOrder[1]).toBeGreaterThan(
+      beforePost.mock.invocationCallOrder[0],
+    );
+    expect(beforePost.mock.invocationCallOrder[0]).toBeLessThan(
+      dispatch.mock.invocationCallOrder[0],
+    );
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(data.reads).toBe(0);
+    expect(data.posted).toHaveLength(1);
+    expect(data.posted[0]).toMatchObject({
+      orderType: "GTD",
+      deferExec: false,
+      owner: token,
+      order: {
+        expiration: String(t + 240),
+        side: "BUY",
+        tokenId: outcome,
+        makerAmount: "2999800",
+        takerAmount: "5660000",
+        signatureType: 3,
+      },
+    });
+    // The SDK embeds its own exchange domain separator and Order hash after
+    // the 65-byte signature inside the session envelope. Cross-check against
+    // these bytes independently of the typed-data object we hashed.
+    const { signature } = data.posted[0].order as { signature: Hex };
+    const [, , inner] = decodeAbiParameters(
+      [{ type: "bytes32" }, { type: "bytes32" }, { type: "bytes" }],
+      signature,
+    );
+    expect(orderId).toBe(
+      keccak256(concatHex(["0x1901", sliceHex(inner, 65, 129)])),
+    );
+    await expect(client.cancelGtd!("0x" + "cd".repeat(32))).rejects.toThrow();
+    await expect(client.cancelGtd!("")).rejects.toThrow();
+    expect(deletes).toHaveLength(0);
+    await client.cancelGtd!(orderId);
+    await expect(client.cancelGtd!(orderId)).rejects.toThrow();
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].url).toBe("https://clob.polymarket.com/order");
+    expect(await deletes[0].json()).toEqual({ orderID: orderId });
+    expect(deletes[0].headers.has("RELAYER_API_KEY")).toBe(false);
+    expect(deletes[0].headers.get("POLY_ADDRESS")?.toLowerCase()).toBe(
+      client.sessionAddress?.toLowerCase(),
+    );
+    stop();
+  },
+);
+
+test("GTD cannot be submitted by an owner or a browser session, or with a different size", async () => {
+  const { client, ownerWallet, data, buy, stop, beforePost } =
+    await limitFixture();
+  expect(ownerWallet.cancelGtd).toBeUndefined();
+  expect(ownerWallet.readGtd).toBeUndefined();
+  await expect(ownerWallet.buy(buy, vi.fn())).rejects.toThrow("后台自动挂单");
+  await expect(
+    client.buy({ ...buy, automated: false }, vi.fn()),
+  ).rejects.toThrow("自动单");
+  for (const shares of [0, NaN, 5.65, 5.661, 5.67, 6]) {
+    await expect(
+      client.buy({ ...buy, gtd: { ...buy.gtd, shares } }, vi.fn()),
+    ).rejects.toThrow();
+  }
+  expect(data.posted).toHaveLength(0);
+  expect(beforePost).not.toHaveBeenCalled();
+  stop();
+});
+
+test.each([
+  "pre-open",
+  "cutoff",
+  "signature",
+  "persist",
+  "last-guard",
+  "stopped",
+  "wrong-slot",
+] as const)(
+  "GTD %s failure prevents the order reaching the exchange",
+  async (stage) => {
+    const { client, buy, t, data, stop, beforePost } = await limitFixture();
+    const guard = vi.fn(async () => {});
+    const expire = () => vi.setSystemTime((t + 55) * 1000);
+    if (stage === "pre-open") vi.setSystemTime((t + 1) * 1000);
+    if (stage === "cutoff") expire();
+    if (stage === "signature")
+      guard.mockImplementationOnce(async () => {
+        expire();
+      });
+    if (stage === "persist")
+      beforePost.mockRejectedValueOnce(new Error("private persistence error"));
+    if (stage === "last-guard")
+      guard
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          expire();
+        });
+    if (stage === "stopped")
+      beforePost.mockImplementationOnce(async () => {
+        stop();
+      });
+    if (stage === "wrong-slot") buy.gtd.t++;
+    const dispatch = vi.fn();
+    await expect(client.buy(buy, guard, dispatch)).rejects.toThrow();
+    expect(data.posted).toHaveLength(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    stop();
+  },
+);
+
+test("GTD keeps the candidate for an ambiguous POST without authorizing a blind cancel", async () => {
+  const { client, buy, beforePost, data, deletes, stop } = await limitFixture();
+  data.fail = true;
+  await expect(client.buy(buy, vi.fn())).rejects.toThrow(UnknownExecution);
+  expect(data.posted).toHaveLength(1);
+  expect(beforePost).toHaveBeenCalledOnce();
+  const candidate = beforePost.mock.calls[0][0];
+  await expect(client.cancelGtd!(candidate)).rejects.toThrow();
+  expect(deletes).toHaveLength(0);
+  stop();
+});
+test("GTD never reports a refused cancel as success and never prints the API error", async () => {
+  const { client, buy, deletes, denyCancel, stop, data } = await limitFixture();
+  await client.buy(buy, vi.fn());
+  denyCancel();
+  await expect(client.cancelGtd!(data.receipt.orderID)).rejects.toThrow(
+    "未确认撤单",
+  );
+  expect(deletes).toHaveLength(1);
+  stop();
+});
+test("GTD acknowledgement mismatch requires an authenticated read before cancel", async () => {
+  const { client, buy, beforePost, deletes, stop, t } = await limitFixture();
+  beforePost.mockResolvedValueOnce(undefined);
+  const result = await client.buy(buy, vi.fn());
+  expect(result.orderId).toBe(orderId);
+  expect(beforePost.mock.calls[0][0]).not.toBe(orderId);
+  await expect(client.cancelGtd!(orderId)).rejects.toThrow();
+  expect(deletes).toHaveLength(0);
+  const original = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = new Request(input, init);
+      const path = new URL(r.url).pathname;
+      if (path === "/data/order/" + orderId)
+        return Response.json({
+          id: orderId,
+          created_at: t + 2,
+          expiration: String(t + 240),
+          maker_address: wallet,
+          owner: token,
+          market: condition,
+          asset_id: outcome,
+          side: "BUY",
+          price: "0.53",
+          order_type: "GTD",
+          outcome: "Up",
+          original_size: "5.66",
+          size_matched: "0",
+          status: "LIVE",
+          associate_trades: [],
+        });
+      if (path === "/clob-markets/" + condition)
+        return Response.json({
+          mts: 0.01,
+          nr: false,
+          fd: { r: 0.07, e: 1 },
+          t: [
+            { t: "111", o: "Down" },
+            { t: outcome, o: "Up" },
+          ],
+        });
+      if (path === "/data/trades")
+        return Response.json({
+          count: 0,
+          data: [],
+          limit: 100,
+          next_cursor: "LTE=",
+        });
+      return original(r);
+    },
+  );
+  const check = { ...receipt, claimed: t + 2, assetId: outcome, shares: 5.66 };
+  expect((await client.readGtd!({ ...check, shares: 5.65 })).state).toBe(
+    "review",
+  );
+  await expect(client.cancelGtd!(orderId)).rejects.toThrow();
+  expect((await client.readGtd!(check)).state).toBe("live");
+  await client.cancelGtd!(orderId);
+  expect(deletes).toHaveLength(1);
+  stop();
+});
+
+test("V2 GTD transport signs a limit order in exact hundredths of shares even with no public ask", async () => {
+  const { client, buy, data, stop } = await limitFixture();
+  const market =
+    "0x011e7fd6ec513220e76720c34e047b1149000000000000000000000000000000";
+  const assetId = String(BigInt(market) + 1n);
+  const exchangeV3 = Reflect.get(production, "contracts").exchangeV3;
+  const original = fetch;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = new Request(input, init),
+        path = new URL(r.url).pathname;
+      if (path === "/balance-allowance")
+        return Response.json({
+          balance: "6000000",
+          allowances: { [exchangeV3]: "6000000" },
+        });
+      if (path === "/markets-by-token/" + assetId)
+        return Response.json({ condition_id: market });
+      if (path === "/clob-markets/" + market)
+        return Response.json({
+          mts: 0.01,
+          nr: false,
+          fd: { r: 0.07, e: 1 },
+          t: [
+            { t: String(BigInt(market)), o: "Down" },
+            { t: assetId, o: "Up" },
+          ],
+        });
+      return original(r);
+    },
+  );
+  const result = await client.buy(
+    {
+      ...buy,
+      assetId,
+      amount: 5,
+      maxSpend: 5.36,
+      maxPrice: 0.6,
+      version: "v2",
+      gtd: { ...buy.gtd, shares: 8.33 },
+    },
+    vi.fn(),
+  );
+  expect(result).toEqual({
+    status: "submitted",
+    orderId: data.receipt.orderID,
+  });
+  expect(data.posted[0]).toMatchObject({
+    orderType: "GTD",
+    order: {
+      makerAmount: "4998000",
+      takerAmount: "8330000",
+      tokenId: assetId,
+      side: "BUY",
+    },
+  });
+  expect(data.paths).not.toContain("/book");
+  stop();
+});
+
+test("GTD final guard rechecks a pause that occurs while the expected order ID is being saved", async () => {
+  const { client, buy, beforePost, data, stop } = await limitFixture();
+  let paused = false;
+  beforePost.mockImplementationOnce(async () => {
+    paused = true;
+  });
+  const dispatch = vi.fn();
+  const guard = vi.fn(async () => {
+    if (paused) throw new Error("paused");
+  });
+  await expect(client.buy(buy, guard, dispatch)).rejects.toThrow();
+  expect(guard).toHaveBeenCalledTimes(2);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(data.posted).toHaveLength(0);
+  stop();
 });

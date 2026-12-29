@@ -354,6 +354,17 @@
 .pm-entry .pm-fields {
   max-width: 420px;
 }
+.pm-resting {
+  border-left: 3px solid var(--cyan);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.pm-log td > small {
+  display: block;
+  margin: 3px 0;
+  color: var(--soft);
+}
 .pm-continue .pm-entry p.pm-meta {
   color: var(--soft);
 }

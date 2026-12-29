@@ -28,11 +28,15 @@ import {
   isWalletDeployed,
 } from "@polymarket/client/actions";
 import { privateKey, signerFrom } from "@polymarket/client/viem";
-import { latestEntryEnd } from "../../../shared/entry-window";
+import { latestEntryEnd, openingEnd } from "../../../shared/entry-window";
+import { gtdGrantThrough } from "../../../shared/gtd";
+import type { GtdCheck, GtdReport } from "../../../shared/gtd";
+import { readGtd } from "./gtdReceipt";
 import {
   createWalletClient,
   custom,
   getAddress,
+  hashTypedData,
   isAddress,
   toFunctionSelector,
   type EIP1193Provider,
@@ -51,6 +55,11 @@ type Buy = {
   version: "v1" | "v2";
   negRisk: boolean;
   automated: boolean;
+  gtd?: {
+    t: number;
+    shares: number;
+    beforePost(expectedOrderId: string): Promise<void>;
+  };
 };
 type Guard = () => Promise<void>;
 type Outcome = {
@@ -78,6 +87,8 @@ export type LiveWallet = {
   readonly validUntil: number | null;
   refresh(): Promise<void>;
   verifyReceipt?(request: ReceiptCheck): Promise<ReceiptResult>;
+  readGtd?(expected: GtdCheck): Promise<GtdReport>;
+  cancelGtd?(orderId: string): Promise<void>;
   watchUser?: WatchUser;
   authorize(
     relayerKey: string,
@@ -225,6 +236,27 @@ function temporaryFetchFailure(error: unknown) {
   );
 }
 const now = () => Math.floor(Date.now() / 1000);
+const orderHash = (s: unknown): s is string =>
+  typeof s === "string" && /^0x[0-9a-f]{64}$/i.test(s);
+// CLOB expires GTD orders 60 s before the supplied timestamp and only
+// accepts timestamps >= 180 s in the future. Leave 5 s of dispatch margin.
+const expiration = (t: number) => t + latestEntryEnd + 60;
+function gtdWindow(t: number, validUntil: number | null) {
+  const at = now();
+  check(
+    Number.isSafeInteger(t) &&
+      t > 0 &&
+      t % 300 === 0 &&
+      at >= t + 2 &&
+      at < t + openingEnd &&
+      expiration(t) >= at + 180,
+    "已过限价挂单提交时段或场次不符",
+  );
+  check(
+    validUntil && validUntil > t + gtdGrantThrough,
+    "会话有效期不足以覆盖限价挂单时段",
+  );
+}
 // Explicit Polygon allowlist from @polymarket/client 0.24.0 production.
 // Future exchange migrations fail closed until reviewed.
 const contracts = {
@@ -253,6 +285,17 @@ function verifyAmount(
 ) {
   const paid = BigInt(String(order.makerAmount)),
     received = BigInt(String(order.takerAmount));
+  if (r.gtd) {
+    check(
+      received === micros(r.gtd.shares) &&
+        paid > 0n &&
+        paid <= micros(r.amount) &&
+        paid <= micros(r.maxSpend) &&
+        paid * 1000000n === received * micros(r.maxPrice),
+      "限价挂单金额、份数或价格与确认内容不一致",
+    );
+    return;
+  }
   check(
     paid > 0n &&
       (r.automated ? paid === micros(r.amount) : paid <= micros(r.amount)) &&
@@ -572,6 +615,8 @@ export function findOKX(): Provider {
 }
 
 type Trade = {
+  expectedId?: string;
+  signedLimit?: Awaited<ReturnType<SecureClient["createLimitOrder"]>>;
   onDispatch?: () => void;
   req: Buy;
   guard: Guard;
@@ -675,6 +720,15 @@ async function openWallet(
   let sessionAddress: string | null = local?.address ?? null,
     validUntil: number | null = local?.validUntil ?? null;
   let trade: Trade | undefined, permit: Permit | undefined;
+  // Cancellation has its own one-shot permit. It can only target a known
+  // local GTD acknowledgement or a GTD verified with the restored session.
+  let cancelPermit: { id: string; sent: boolean } | undefined;
+  const cancellable = new Set<string>();
+  function acceptCancel(id: string) {
+    if (cancellable.size >= 8)
+      cancellable.delete(cancellable.values().next().value!);
+    cancellable.add(id.toLowerCase());
+  }
   let confirmation: AbortController | undefined;
   const lifetime = new AbortController();
   const alive = () =>
@@ -696,6 +750,8 @@ async function openWallet(
     closed = true;
     lifetime.abort();
     confirmation?.abort();
+    cancellable.clear();
+    cancelPermit = undefined;
     ownerClient = admin = session = undefined;
     validUntil = null;
     balance = 0;
@@ -778,11 +834,40 @@ async function openWallet(
     }
     if (request.method === "POST" && clob && pathname === "/order") {
       check(order?.ready && !order.dispatched, "本场订单不可重复提交");
+      if (order.req.gtd) {
+        // GTD expiry and order type are wire fields outside the EIP-712
+        // Order struct. Verify the final request before releasing the POST.
+        const signed = order.signedLimit;
+        const body = await request.clone().json();
+        check(
+          local &&
+            signed &&
+            session &&
+            body.owner === session.credentials.key &&
+            body.orderType === OrderType.GTD &&
+            !body.postOnly &&
+            body.order.expiration === String(expiration(order.req.gtd.t)) &&
+            body.order.signature === signed.signature &&
+            body.order.signatureType === signed.signatureType &&
+            body.order.tokenId === signed.tokenId &&
+            body.order.side === OrderSide.BUY &&
+            body.order.makerAmount === signed.makerAmount &&
+            body.order.takerAmount === signed.takerAmount &&
+            same(body.order.maker, wallet) &&
+            same(body.order.signer, wallet) &&
+            String(body.order.salt) === signed.salt &&
+            body.order.timestamp === signed.timestamp &&
+            body.order.metadata === signed.metadata &&
+            body.order.builder === signed.builder,
+          "挂单请求与签名不一致",
+        );
+      }
       await connected();
       await order.guard();
       alive();
       allowOpening();
       request.signal.throwIfAborted();
+      if (order.req.gtd) gtdWindow(order.req.gtd.t, validUntil);
       check(
         order === trade &&
           !order.dispatched &&
@@ -795,6 +880,30 @@ async function openWallet(
       } catch {
         /* Diagnostics never block a POST. */
       }
+    } else if (
+      local &&
+      request.method === "DELETE" &&
+      clob &&
+      pathname === "/order"
+    ) {
+      const permit = cancelPermit;
+      check(
+        permit &&
+          !permit.sent &&
+          !new URL(request.url).search &&
+          same(request.headers.get("POLY_ADDRESS"), local.address),
+      );
+      const body = await request.clone().json();
+      await connected();
+      check(
+        permit === cancelPermit &&
+          !permit.sent &&
+          cancellable.has(permit.id) &&
+          Object.keys(body).length === 1 &&
+          body.orderID === permit.id,
+      );
+      request.signal.throwIfAborted();
+      permit.sent = true;
     } else if (
       request.method === "POST" &&
       relay &&
@@ -864,6 +973,24 @@ async function openWallet(
           alive();
           allowOpening();
           check(current === trade && !current.signed);
+          if (req.gtd) {
+            check(
+              local &&
+                automatic &&
+                data.domain.name === "Polymarket CTF Exchange" &&
+                data.domain.version === (req.version === "v2" ? "3" : "2"),
+            );
+            gtdWindow(req.gtd.t, validUntil);
+            // Hash the inner exchange Order, not the Deposit Wallet envelope.
+            // This ID is only a lookup candidate until the authenticated
+            // endpoint verifies the original account, market and order terms.
+            current.expectedId = hashTypedData({
+              domain: data.domain,
+              types: { Order: data.types.Order },
+              primaryType: "Order",
+              message: contents,
+            });
+          }
           current.signed = true;
         } else if (data.primaryType === "Batch") {
           const p = permit;
@@ -1204,6 +1331,24 @@ async function openWallet(
             micros(req.maxPrice) < 1000000n,
           "交易参数无效",
         );
+        if (req.gtd !== undefined) {
+          check(
+            local && req.automated && req.gtd && typeof req.gtd === "object",
+            "仅限已授权的后台自动挂单",
+          );
+          req.gtd = { ...req.gtd };
+          gtdWindow(req.gtd.t, validUntil);
+          const principal = micros(req.amount),
+            price = micros(req.maxPrice);
+          check(
+            typeof req.gtd.beforePost === "function" &&
+              principal % 10000n === 0n &&
+              price % 100n === 0n &&
+              micros(req.gtd.shares) ===
+                ((principal * 1000000n) / price / 10000n) * 10000n,
+            "限价挂单本金或份数无效",
+          );
+        }
         await inspect(req);
         const client = req.automated ? session : primary();
         check(client, "没有可用的交易会话");
@@ -1219,18 +1364,30 @@ async function openWallet(
         try {
           // placeMarketOrder may automatically approve an allowance and retry.
           // Use create + one post instead, never granting new spending approvals.
-          const order = await client.createMarketOrder({
-            assetId: req.assetId,
-            side: OrderSide.BUY,
-            amount: req.amount,
-            maxSpend: req.maxSpend,
-            maxPrice: req.maxPrice,
-            orderType: OrderType.FOK,
-          });
+          const order = req.gtd
+            ? await client.createLimitOrder({
+                assetId: req.assetId,
+                side: OrderSide.BUY,
+                price: req.maxPrice,
+                size: req.gtd.shares,
+                expiration: expiration(req.gtd.t),
+              })
+            : await client.createMarketOrder({
+                assetId: req.assetId,
+                side: OrderSide.BUY,
+                amount: req.amount,
+                maxSpend: req.maxSpend,
+                maxPrice: req.maxPrice,
+                orderType: OrderType.FOK,
+              });
           alive();
           check(
             current.signed &&
-              order.orderType === OrderType.FOK &&
+              (req.gtd
+                ? order.orderType === OrderType.GTD &&
+                  order.expiration === expiration(req.gtd.t) &&
+                  !order.postOnly
+                : order.orderType === OrderType.FOK) &&
               order.side === OrderSide.BUY &&
               order.signatureType === SignatureType.POLY_1271 &&
               same(order.maker, wallet) &&
@@ -1239,9 +1396,29 @@ async function openWallet(
             "订单与确认内容不一致",
           );
           verifyAmount(req, order);
+          if (req.gtd) {
+            check(orderHash(current.expectedId));
+            current.signedLimit = order;
+            await req.gtd.beforePost(current.expectedId);
+            alive();
+            gtdWindow(req.gtd.t, validUntil);
+          }
           current.ready = true;
           const reply = await client.postOrder(order);
           if (!reply.ok) return { status: "rejected" };
+          if (req.gtd) {
+            if (!orderHash(reply.orderId)) throw new UnknownExecution();
+            // A different acknowledgement is only a lookup hint. Require
+            // a verified read before DELETE even if its shape looks valid.
+            if (
+              !closed &&
+              current.expectedId &&
+              same(reply.orderId, current.expectedId)
+            )
+              acceptCancel(reply.orderId);
+            // An exchange MATCHED ack may still be partial or unsettled.
+            return { status: "submitted", orderId: reply.orderId };
+          }
           if (req.automated) {
             confirmation = new AbortController();
             const confirmed =
@@ -1328,8 +1505,57 @@ async function openWallet(
     }
     await result.refresh();
     alive();
-    if (local)
+    if (local) {
       result.watchUser = makeUserWatcher(() => session, lifetime.signal);
+      result.readGtd = async (expected) => {
+        const unavailable: GtdReport = {
+          state: "unavailable",
+          filled: 0,
+          paid: 0,
+        };
+        if (!session || closed) return unavailable;
+        const input = { ...expected };
+        if (!orderHash(input.orderId))
+          return { ...unavailable, state: "review" };
+        try {
+          await connected();
+          const report = await readGtd(primary(), wallet, input);
+          await connected();
+          if (report.state === "live" || report.state === "pending")
+            acceptCancel(input.orderId);
+          else if (report.state === "closed")
+            cancellable.delete(input.orderId.toLowerCase());
+          return report;
+        } catch {
+          return unavailable;
+        }
+      };
+      result.cancelGtd = async (orderId) => {
+        check(
+          orderHash(orderId) && cancellable.has(orderId.toLowerCase()),
+          "未核实本站限价挂单，禁止撤单",
+        );
+        await connected();
+        check(session && !cancelPermit && !closed);
+        const id = orderId.toLowerCase();
+        const authorization = { id, sent: false };
+        cancelPermit = authorization;
+        try {
+          const response = await session.cancelOrder({ orderId: id });
+          check(
+            authorization.sent &&
+              response.canceled.length === 1 &&
+              same(response.canceled[0], id) &&
+              Object.keys(response.notCanceled).length === 0,
+          );
+          cancellable.delete(id);
+        } catch {
+          throw new WalletError("未确认撤单，请核对挂单与实际成交");
+        } finally {
+          cancelPermit = undefined;
+        }
+      };
+    }
     return result;
   } catch (e) {
     close();

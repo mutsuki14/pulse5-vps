@@ -6,6 +6,7 @@ import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, pct, Side } from "./ui";
 import { EarlyComparison } from "./OpeningSpeed";
+import { RestingOrder } from "./RestingOrder";
 import {
   ExecutionStatistics,
   OpeningTimeline,
@@ -144,6 +145,7 @@ export function BackgroundPanel({
   const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
   const [confirmation, setConfirmation] = useState("");
   const [entry, setEntry] = useState(entryDraft);
+  const [gtd, setGtd] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
@@ -166,17 +168,21 @@ export function BackgroundPanel({
     canChange && paused ? state.session + "/" + state.pausedAt : "";
   const confirming = !!pauseKey && confirmation === pauseKey;
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
-  const { late, error: entryError } = readEntry(entry, p?.limit ?? 0);
+  const supportsGtd = vps && state?.supportsGtd === true;
+  const modeChanged = vps && gtd !== !!p?.gtd;
+  const { late, error: entryError } = readEntry(entry, p?.limit ?? 0, gtd);
+  const blocked = !!entryError || (gtd && !supportsGtd);
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
   async function change() {
     if (!state?.session || !canChange || changingDisabled) return;
     if (paused && !confirming) {
       setEntry(entryDraft(p?.late));
+      setGtd(vps && p?.gtd === true);
       setEarlyCompare(vps && p?.earlyCompare === true);
       setConfirmation(pauseKey);
       return;
     }
-    if (paused && entryError) return;
+    if (paused && blocked) return;
     setConfirmation("");
     setSwitchError("");
     setSwitching(paused ? "resume" : "pause");
@@ -189,6 +195,7 @@ export function BackgroundPanel({
               session: state.session,
               pausedAt: state.pausedAt!,
               ...(edited ? { late: late ?? null } : {}),
+              ...(modeChanged ? { gtd } : {}),
               ...(vps && earlyCompare !== !!p?.earlyCompare
                 ? { earlyCompare }
                 : {}),
@@ -202,6 +209,7 @@ export function BackgroundPanel({
         (paused &&
           (!reply.plan ||
             (vps && !!reply.plan.earlyCompare !== earlyCompare) ||
+            (vps && !!reply.plan.gtd !== gtd) ||
             reply.plan.late?.min !== late?.min ||
             reply.plan.late?.until !== late?.until))
       )
@@ -295,6 +303,9 @@ export function BackgroundPanel({
             onChange={setEntry}
             limit={p.limit}
             disabled={busy || !!switching}
+            gtd={gtd}
+            supportsGtd={supportsGtd}
+            onGtdChange={vps ? setGtd : undefined}
           />
           {vps && (
             <EarlyOption
@@ -303,9 +314,14 @@ export function BackgroundPanel({
               onChange={setEarlyCompare}
             />
           )}
-          {edited && !entryError && (
+          {(edited || modeChanged) && !blocked && (
             <p role="status">
-              确认后更改下单时段。{entrySummary(late, p.limit)}。
+              {modeChanged
+                ? gtd
+                  ? "确认后改用限价挂单。"
+                  : "确认后改用原有模式。"
+                : "确认后更改下单时段。"}
+              {entrySummary(late, p.limit, gtd)}。
             </p>
           )}
           <div className="pm-run-actions">
@@ -319,10 +335,10 @@ export function BackgroundPanel({
             <button
               type="button"
               className="pm-button"
-              disabled={changingDisabled || !!entryError}
+              disabled={changingDisabled || blocked}
               onClick={change}
             >
-              确认继续实盘
+              {gtd ? "确认限价挂单并继续实盘" : "确认继续实盘"}
             </button>
           </div>
         </div>
@@ -441,8 +457,17 @@ export function BackgroundPanel({
             </b>
           </div>
           <div>
-            <small>{p.late ? "延长时段 · 沿用原开局" : "下单时段"}</small>
-            <b>{entrySummary(p.late, p.limit)}</b>
+            <small>
+              {p.gtd
+                ? "限价挂单 · GTD"
+                : p.late
+                  ? "延长时段 · 沿用原开局"
+                  : supportsGtd
+                    ? "原有模式 · FOK"
+                    : "下单时段"}
+            </small>
+            <b>{entrySummary(p.late, p.limit, p.gtd)}</b>
+            {p.gtd && <small>无最低触发价 · 允许部分成交</small>}
           </div>
           {vps && (
             <div>
@@ -482,7 +507,10 @@ export function BackgroundPanel({
           {" · UTC+8"}
         </p>
       )}
-      {vps && !failed && hot && state?.pricePollMs && (
+      {vps && state?.resting && (
+        <RestingOrder order={state.resting} stale={failed} />
+      )}
+      {vps && !p?.gtd && !failed && hot && state?.pricePollMs && (
         <p className="pm-meta">盘口复查目标间隔 · {state.pricePollMs} ms</p>
       )}
       {vps && !failed && hot && state?.userStream && (
@@ -546,11 +574,18 @@ export function BackgroundPanel({
           ? "任务与已用额度已保留。请在下方连接原账户，核对旧会话并重新授权，再确认恢复。"
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
-            : paused
-              ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
-              : hot
-                ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
-                : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
+            : supportsGtd && hot
+              ? (paused
+                  ? "暂停期间保留当前会话。点击「继续执行」可调整下单模式。"
+                  : "点「暂停新单 → 继续执行」可调整下单模式。工作台的改动不会更改本次任务。") +
+                (p?.gtd
+                  ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+                  : "已提交的订单仍可能成交。")
+              : paused
+                ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
+                : hot
+                  ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
+                  : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>
             {hot &&

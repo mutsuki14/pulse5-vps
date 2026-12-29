@@ -189,6 +189,8 @@ try {
     await post({ op: "status", compact: true }, "background")
   ).json();
   assert.equal(compact.health.length, 9);
+  assert.equal(compact.supportsGtd, true);
+  assert.equal(compact.resting, undefined);
   assert.deepEqual(compact.openings, []);
   for (const days of [1, 7, 30]) {
     const stats = await (

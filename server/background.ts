@@ -56,6 +56,8 @@ import { createMarketStream } from "./market-stream";
 import { warmSignalFeed } from "./prewarm";
 import { reconcile } from "./reconcile";
 import { watchReceipt } from "./watch-receipt";
+import { openGtd, recoverUnsignedGtd } from "./gtd";
+import { gtdGrantThrough } from "../shared/gtd";
 import { createTimeMonitor } from "./time-monitor";
 import { priceCadence } from "./price-cadence";
 import {
@@ -115,6 +117,7 @@ type Active = {
   client?: LiveWallet;
   stream?: ReturnType<typeof createMarketStream>;
   monitor?: ReturnType<typeof watchReceipt>;
+  gtd?: Awaited<ReturnType<typeof openGtd>>;
   watchedId?: string;
   userStream?: LocalState["userStream"];
   stopUser?: () => void;
@@ -149,6 +152,7 @@ function validPlan(p: LocalPlan) {
     modes.includes(p.mode) &&
     !badStakes(p.stakes, p.daily) &&
     (p.late === undefined || validLateEntry(p.late, p.limit)) &&
+    (p.gtd === undefined || (p.gtd === true && p.late === undefined)) &&
     (p.earlyCompare === undefined || p.earlyCompare === true) &&
     (p.total === undefined || !badStakes(p.stakes, p.total)) &&
     !badLimits({ cost: p.stakes[0], daily: p.daily, limit: p.limit })
@@ -218,6 +222,8 @@ type RunRecord = Identity & {
   pausedAt?: number;
   // Older releases must never see a usable signer when rolling back a pause.
   pausedKey?: Hex;
+  // Older programs must not silently trade FOK with a GTD-only grant.
+  gtdKey?: Hex;
 };
 
 function copyPlan(p: LocalPlan): LocalPlan {
@@ -228,6 +234,7 @@ function copyPlan(p: LocalPlan): LocalPlan {
     daily: p.daily,
     ...(p.total === undefined ? {} : { total: p.total }),
     limit: p.limit,
+    ...(p.gtd ? { gtd: true as const } : {}),
     ...(p.earlyCompare ? { earlyCompare: true as const } : {}),
     ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
   };
@@ -270,7 +277,10 @@ function parseRun(value: unknown): RunRecord {
         : Number.isSafeInteger(p.pausedAt) &&
           p.pausedAt > 0 &&
           p.sessionKey === undefined) &&
-      [p.sessionKey, p.pausedKey].every(
+      (p.plan.gtd
+        ? p.sessionKey === undefined && p.pausedKey === undefined
+        : p.gtdKey === undefined) &&
+      [p.sessionKey, p.pausedKey, p.gtdKey].every(
         (k) =>
           k === undefined ||
           (typeof k === "string" && /^0x[a-fA-F0-9]{64}$/.test(k)),
@@ -289,7 +299,15 @@ export function createBackground(
   const health = new RunHealth();
   const history = new OpeningHistory(runtime?.history);
   const clock = runtime?.clock ? createTimeMonitor(notify) : undefined;
+  const supportsGtd = !!runtime?.prewarm && !!db.configureGtd;
   function prepareWindow(plan: LocalPlan, confirmed: boolean) {
+    if (plan.gtd) {
+      ensure(
+        supportsGtd && !plan.late && db.configureGtd?.(confirmed),
+        "VPS 限价挂单账本未就绪，请检查存储及版本",
+      );
+      return;
+    }
     if (!plan.late) return;
     try {
       if (db.configureLateEntry?.(confirmed)) return;
@@ -391,9 +409,11 @@ export function createBackground(
         : undefined,
       ...(progress.paused ? { pausedAt: progress.pausedAt } : {}),
       ...(runtime.allowSigner && key
-        ? progress.paused
-          ? { pausedKey: key }
-          : { sessionKey: key }
+        ? progress.plan?.gtd
+          ? { gtdKey: key }
+          : progress.paused
+            ? { pausedKey: key }
+            : { sessionKey: key }
         : {}),
     };
     try {
@@ -436,6 +456,7 @@ export function createBackground(
     return structuredClone({
       ...state,
       pending: busy,
+      ...(supportsGtd ? { supportsGtd: true as const } : {}),
       stream,
       userStream: session?.userStream,
       pricePollMs: session && pollInterval(session, seconds()),
@@ -476,7 +497,7 @@ export function createBackground(
       ...(executionCountry ? { executionCountry } : {}),
     });
   }
-  function dispose() {
+  function dispose(cancel = false) {
     ++generation;
     ++resumeAttempt;
     missed = undefined;
@@ -494,7 +515,12 @@ export function createBackground(
       old.firstBook?.abort();
       old.earlyReceipts = undefined;
       old.stopUser?.();
-      old.signer.close();
+      if (cancel && old.gtd && !old.gtd.done)
+        old.gtd.stop(() => old.signer.close());
+      else {
+        old.gtd?.close();
+        old.signer.close();
+      }
       if (old.monitor)
         state.reconciliation =
           "自动对账已停止，请在 Polymarket 核对成交和档位。";
@@ -505,7 +531,7 @@ export function createBackground(
   function stop(reason?: string) {
     const wasRunning = !!renewal || state.phase === "running";
     renewal = undefined;
-    dispose();
+    dispose(true);
     set({
       phase: "stopped",
       paused: undefined,
@@ -770,9 +796,10 @@ export function createBackground(
     check(s);
     const { plan: p, validUntil } = input;
     ensure(validPlan(p), "请核对来源、模式、八笔本金和上限");
+    ensure(!p.gtd || supportsGtd, "此版本仅在 Linux VPS 支持限价挂单");
     ensure(
       Number.isSafeInteger(validUntil) &&
-        validUntil > slot(seconds()) + 300 + 15,
+        validUntil > slot(seconds()) + 300 + (p.gtd ? gtdGrantThrough : 15),
       "授权有效期不足以覆盖下一场开局",
     );
     ensure(
@@ -798,6 +825,10 @@ export function createBackground(
       check(s);
       const client = await s.signer.connect(validUntil);
       check(s);
+      ensure(
+        !plan.gtd || (client.cancelGtd && client.readGtd),
+        "当前交易会话不支持限价挂单",
+      );
       ensure(validGrant(s, client, validUntil), "交易账户或会话不匹配");
       await refresh(client);
       check(s);
@@ -822,7 +853,10 @@ export function createBackground(
       check(s);
       const started = seconds(),
         first = slot(started) + 300;
-      ensure(validUntil > first + 15, "授权有效期不足以覆盖下一场开局");
+      ensure(
+        validUntil > first + (plan.gtd ? gtdGrantThrough : 15),
+        "授权有效期不足以覆盖下一场开局",
+      );
       s.expires = validUntil;
       const remaining = validUntil * 1000 - Date.now();
       s.expiresMono = performance.now() + remaining;
@@ -880,6 +914,7 @@ export function createBackground(
     if (
       !runtime?.prewarm ||
       !p ||
+      p.gtd ||
       !watch ||
       !watch.ask ||
       s.completed === watch.t ||
@@ -904,6 +939,7 @@ export function createBackground(
     return (
       session === s &&
       p &&
+      !p.gtd &&
       s.priceWatch?.t === t &&
       !state.paused &&
       !state.resumeAt &&
@@ -954,6 +990,10 @@ export function createBackground(
         s.stopUser = s.client.watchUser(
           (id) => {
             if (session !== s || !/^0x[0-9a-f]{64}$/i.test(id)) return;
+            if (s.gtd?.wake(id)) {
+              channel.checkedAt = seconds();
+              return;
+            }
             const key = id.toLowerCase();
             if (key === s.watchedId) wakeReceipt(s);
             // A user event can arrive before the order POST returns. Remember
@@ -1004,6 +1044,80 @@ export function createBackground(
   }
   function wakeReceipt(s: Active) {
     if (s.monitor?.wake() && s.userStream) s.userStream.checkedAt = seconds();
+  }
+  function trackGtd(
+    s: Active,
+    t: number,
+    signing?: { id: string; candidate: string },
+  ) {
+    return openGtd(
+      db,
+      OWNER,
+      s.account,
+      s.client!,
+      t,
+      (resting) => {
+        // A manual stop may have detached this watcher to confirm cancellation.
+        // It cannot change the state of a later job, even for the same account.
+        if (
+          (session !== s &&
+            !(
+              state.phase === "stopped" && state.session === s.signer.address
+            )) ||
+          state.lastOrder !== t
+        )
+          return;
+        const final = resting.state === "closed";
+        const text = final
+          ? resting.filled === 0
+            ? "挂单已结束，确认零成交，档位不变"
+            : resting.filled < resting.shares
+              ? "挂单已结束，部分成交，按一次交易结算"
+              : "挂单已全部成交，等待官方结算"
+          : resting.state === "live"
+            ? "限价挂单在簿，等待成交或到期"
+            : resting.state === "canceling"
+              ? "正在撤销剩余挂单，结果须以平台记录为准"
+              : resting.state === "review"
+                ? "挂单结果仍待核对，请检查平台订单与成交"
+                : "限价挂单正在核对，不重复提交";
+        const changed =
+          state.resting?.state !== resting.state || state.resting?.t !== t;
+        set({
+          resting,
+          reconciliation: text,
+          ...(session === s &&
+          !state.paused &&
+          !state.waiting &&
+          !state.resumeAt &&
+          state.phase === "running"
+            ? { message: text }
+            : {}),
+        });
+        if (changed && final)
+          notify(
+            "trade",
+            resting.filled
+              ? "挂单成交已核实，等待官方结算"
+              : "挂单已结束，确认零成交",
+          );
+        if (changed && resting.state === "review")
+          notify("alert", "挂单状态待核对，请检查平台订单和成交");
+        if (
+          session === s &&
+          state.plan?.total !== undefined &&
+          state.spent >= state.plan.total
+        ) {
+          // Never cancel the just-authorized last stake simply because its
+          // reservation reached the cap. Keep only its reconciliation alive.
+          queueMicrotask(() => {
+            if (session === s && s.gtd?.done)
+              stop("已达累计上限，后台已停止。请核对平台挂单与成交。");
+          });
+        }
+      },
+      signing,
+    );
   }
   function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
     if (session !== s || !s.client) return;
@@ -1066,6 +1180,7 @@ export function createBackground(
       pausedAt,
       message: "已暂停新单，保留会话和原策略。已发出的订单仍需核对。",
     });
+    s.gtd?.cancel();
     // Deny new guards immediately, even if a read or signature is underway.
     // If persistence fails invalidate the grant rather than recover unpaused.
     try {
@@ -1097,6 +1212,14 @@ export function createBackground(
     // Only this explicit, confirmed transition can change an existing
     // task's window. Keep all other settings and budgets from the server.
     const plan = copyPlan(state.plan!);
+    if (input.gtd !== undefined) {
+      ensure(
+        typeof input.gtd === "boolean" && (!input.gtd || supportsGtd),
+        "请核对限价挂单模式",
+      );
+      if (input.gtd) plan.gtd = true;
+      else delete plan.gtd;
+    }
     if (input.earlyCompare !== undefined) {
       ensure(
         typeof input.earlyCompare === "boolean" &&
@@ -1114,6 +1237,11 @@ export function createBackground(
       );
       plan.late = { min: input.late.min, until: input.late.until };
     }
+    ensure(
+      validPlan(plan) &&
+        (!plan.gtd || (s.client.cancelGtd && s.client.readGtd)),
+      "限价挂单与延长下单不能同时启用，请核对会话和设置",
+    );
     const attempt = ++resumeAttempt,
       w = s.client;
     const guard = () => {
@@ -1145,7 +1273,10 @@ export function createBackground(
       guard();
       const now = seconds(),
         first = Math.max(slot(now) + 300, (state.lastOrder ?? 0) + 300);
-      ensure(s.expires > first + 15, "授权有效期不足以覆盖下一场开局");
+      ensure(
+        s.expires > first + (plan.gtd ? gtdGrantThrough : 15),
+        "授权有效期不足以覆盖下一场开局",
+      );
       const cost = seq.status === "ready" ? plan.stakes[seq.step - 1] : 0;
       ensure(
         Number.isFinite(w.balance) && w.balance >= cost / 100 && w.balance > 0,
@@ -1553,6 +1684,8 @@ export function createBackground(
         if (state.paused) return;
       }
       if (t < state.first! || now + 10 >= s.expires) return;
+      if (p.gtd && s.expires <= t + gtdGrantThrough && now < t + openingEnd)
+        return releaseGrant("授权无法覆盖挂单有效期，请重新授权。");
       if (s.failureSlot !== t) {
         s.failureSlot = t;
         s.failures = 0;
@@ -1844,6 +1977,7 @@ export function createBackground(
         cost,
         daily: p.daily,
         limit: p.limit,
+        ...(p.gtd ? { gtd: true as const } : {}),
         ...(p.late ? { late: p.late } : {}),
       };
       let plan;
@@ -2043,9 +2177,17 @@ export function createBackground(
             }
             // Finalizing an existing claim is required even after an emergency stop.
             ensure(op === "finish", "交易记录操作无效");
-            const finished = await ledger<T>(body);
-            aborted = (body as { status: string }).status === "aborted";
-            return finished;
+            const receipt = body as {
+              status: import("../shared/live-order").OrderRow["status"];
+              orderId?: string;
+            };
+            aborted = receipt.status === "aborted";
+            try {
+              return await ledger<T>(body);
+            } finally {
+              if (p.gtd && s.gtd?.t === t)
+                s.gtd.response(receipt.status, receipt.orderId);
+            }
           },
         },
         {
@@ -2069,11 +2211,44 @@ export function createBackground(
             history.dispatched(t);
             if (s.stopUser) s.earlyReceipts = new Set();
           },
+          beforeGtdPost: async (id, candidate) => {
+            guard();
+            ensure(
+              p.gtd && reserved && (!s.gtd || s.gtd.done),
+              "上笔挂单尚待核实",
+            );
+            const tracker = await trackGtd(s, t, { id, candidate });
+            try {
+              guard();
+            } catch (error) {
+              tracker.close();
+              throw error;
+            }
+            s.gtd = tracker;
+            set({
+              resting: {
+                t,
+                until: t + 180,
+                price: order.price,
+                shares: order.shares,
+                filled: 0,
+                paid: 0,
+                state: "sending",
+              },
+            });
+          },
         },
       );
       check(s);
       s.completed = t;
       const assumed = isUncertainReceipt(result.status);
+      if (p.gtd && assumed) {
+        entry.reason = "限价挂单已发出，核对成交与剩余挂单";
+        history.event(t, entry.reason);
+        if (!state.paused)
+          set({ message: "已提交限价挂单，等待平台核验。本场不重发。" });
+        return;
+      }
       if (assumed) observeReceipt(s, t, result.orderId);
       entry.reason = assumed
         ? "回执未确认，按已成交计算，不重复下单"
@@ -2107,7 +2282,7 @@ export function createBackground(
       set({ message: receipt + "，等待官方结果" });
     } catch (e) {
       if (session !== s) return;
-      if (claiming && !aborted) observeReceipt(s, t);
+      if (claiming && !aborted && !state.plan?.gtd) observeReceipt(s, t);
       if (state.paused) {
         if (entry && aborted) entry.reason = "已暂停，本场未发送";
         if (e instanceof InvalidSession || invalidGrant(s) || expired(s))
@@ -2358,7 +2533,11 @@ export function createBackground(
       walletLabel: wallet.slice(0, 6) + "…" + wallet.slice(-5),
       message: "正在核验上次运行的任务和平台授权。",
     });
-    const key = saved.pausedAt ? saved.pausedKey : saved.sessionKey;
+    const key = plan.gtd
+      ? saved.gtdKey
+      : saved.pausedAt
+        ? saved.pausedKey
+        : saved.sessionKey;
     const hold = saved.pendingReservation;
     if (hold) {
       // Resolve before testing the cap or allowing renewal. A precharge
@@ -2417,7 +2596,11 @@ export function createBackground(
       void recover();
       return;
     }
-    if (plan.total !== undefined && spent >= plan.total)
+    if (
+      plan.total !== undefined &&
+      spent >= plan.total &&
+      !(plan.gtd && lastOrder && seconds() < lastOrder + 300)
+    )
       return stop(totalMessage);
     if (end <= seconds() + 10) return releaseGrant(expiryMessage);
     if (!runtime?.allowSigner || !key)
@@ -2485,6 +2668,10 @@ export function createBackground(
         const client = await signer.connect(end);
         candidate.client = client;
         check(candidate);
+        ensure(
+          !plan.gtd || (client.readGtd && client.cancelGtd),
+          "挂单会话未就绪",
+        );
         await refresh(client);
         check(candidate);
         const denial = openingIssue(country, client);
@@ -2493,10 +2680,23 @@ export function createBackground(
           Number.isFinite(client.balance) && client.balance >= 0,
           "余额数据异常",
         );
+        if (lastOrder && plan.gtd) {
+          await recoverUnsignedGtd(db, OWNER, candidate.account, lastOrder);
+          check(candidate);
+        }
         const log = await list(candidate);
         check(candidate);
         const seq = log.sequence;
         ensure(seq && seq.status !== "locked", "等待核对账本档位");
+        const pending = log.rows.find(
+          (row) => row.t === lastOrder && isUncertainReceipt(row.status),
+        );
+        if (pending?.resting) {
+          candidate.gtd = await trackGtd(candidate, pending.t);
+          check(candidate);
+        }
+        if (plan.total !== undefined && spent >= plan.total && !candidate.gtd)
+          return stop(totalMessage);
         const now = seconds();
         checkpoint(candidate, sessionKey);
         renewal = undefined;
@@ -2512,10 +2712,8 @@ export function createBackground(
             : "任务已恢复，从下一场开始监测，不补发中断期间的订单。",
         });
         activate(candidate);
-        const pending = log.rows.find(
-          (row) => row.t === lastOrder && isUncertainReceipt(row.status),
-        );
-        if (pending)
+        if (candidate.gtd) candidate.gtd.restore(!!state.paused);
+        else if (pending)
           observeReceipt(candidate, pending.t, pending.orderId ?? undefined);
         notify(
           "service",

@@ -135,6 +135,24 @@ export function openDatabase(name = ":memory:") {
   }
   return {
     prepare: statement,
+    // Separate, opt-in local metadata. The core ledger can still be read
+    // after a rollback and its slot, budget and time constraints are intact.
+    configureGtd(confirmed) {
+      if (confirmed === true)
+        db.exec(`CREATE TABLE IF NOT EXISTS pulse_gtd(
+        claim_id TEXT PRIMARY KEY NOT NULL,
+        token TEXT NOT NULL,
+        candidate TEXT,
+        phase TEXT NOT NULL DEFAULT 'sending' CHECK(phase IN ('sending','live','pending','canceling','review','closed')),
+        filled REAL NOT NULL DEFAULT 0 CHECK(filled>=0),
+        paid REAL NOT NULL DEFAULT 0 CHECK(paid>=0)
+      )`);
+      return !!db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pulse_gtd'",
+        )
+        .get();
+    },
     configureLateEntry: (confirmed) => configureLateEntry(db, confirmed),
     async batch(statements) {
       db.exec("BEGIN");

@@ -23,6 +23,7 @@ export type Sequence = {
   winner?: Direction;
 };
 export type OrderIntent = Limits & {
+  gtd?: true;
   late?: LateEntry;
   account?: string;
   step?: number;
@@ -48,6 +49,7 @@ export type OrderRow = Pick<
   "t" | "venue" | "mode" | "side" | "price" | "shares" | "cost"
 > & {
   id: string;
+  resting?: import("./gtd").Resting;
   step?: number;
   assumed?: boolean;
   winner?: Direction | null;
@@ -179,11 +181,29 @@ export function validateBook(m: LiveMarket | undefined, now: number) {
 // A price or depth change is safe to retry before the first claim.
 // Never confuse it with an invalid market identity or intent.
 export class OrderCondition extends Error {}
+export function gtdSize(m: LiveMarket, limit: number, principalCents: number) {
+  const tick = Math.round(Number(m.tick) * 10000);
+  if (
+    !validStake(principalCents) ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit >= 10000 ||
+    ![1, 10, 100, 1000].includes(tick) ||
+    limit < tick
+  )
+    throw Error("请检查本金、限价和最小报价单位");
+  const cap = Math.floor(limit / tick) * tick;
+  // Convert cents to whole hundredths of a share without raising the stake.
+  const shares = Math.floor((principalCents * 10000) / cap) / 100;
+  if (!Number.isFinite(m.minSize) || m.minSize <= 0 || shares < m.minSize)
+    throw Error("本档本金按限价折算后不足市场最低挂单份数");
+  return { price: cap / 10000, shares };
+}
 export function planOrder(
   m: LiveMarket,
   now: number,
   side: Direction,
-  l: Limits & { late?: LateEntry },
+  l: Limits & { late?: LateEntry; gtd?: true },
   principalCents?: number,
 ) {
   const error = badLimits(l) || validateBook(m, now);
@@ -197,6 +217,26 @@ export function planOrder(
   const limit = Math.floor(l.limit / step) * step;
   if (!limit || limit >= 10000) throw Error("最高买价低于本场最小报价单位");
   const price = limit / 10000;
+  if (l.gtd !== undefined) {
+    if (
+      l.gtd !== true ||
+      l.late !== undefined ||
+      principalCents === undefined ||
+      ![now, m.now].every((n) => n >= m.t + 2 && n < m.t + openingEnd)
+    )
+      throw Error("限价挂单须在开局第 2 秒起至第 55 秒前提交");
+    const { shares } = gtdSize(m, l.limit, principalCents);
+    return {
+      price,
+      shares,
+      amount: principalCents / 100,
+      assetId: b.assetId,
+      conditionId: m.conditionId,
+      version: m.version,
+      negRisk: m.negRisk,
+      estimate: shares,
+    };
+  }
   if (!b.asks.length) throw new OrderCondition("当前卖盘为空");
   if (l.late !== undefined) {
     if (principalCents === undefined || !validLateEntry(l.late, l.limit))
@@ -251,6 +291,11 @@ export function planOrder(
   };
 }
 export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
+  if (
+    i.gtd !== undefined &&
+    (i.gtd !== true || !i.automated || i.late !== undefined)
+  )
+    throw Error("限价挂单仅适用于已确认的后台任务");
   if (
     i.late !== undefined &&
     (i.automated !== true || !validLateEntry(i.late, i.limit))

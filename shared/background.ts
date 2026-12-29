@@ -10,6 +10,7 @@ export type LocalPlan = {
   total?: number; // optional cumulative limit in cents for this continuous run
   limit: number;
   late?: LateEntry;
+  gtd?: true;
   earlyCompare?: true;
 };
 export type LocalTicket = { address: string; token: string };
@@ -40,6 +41,7 @@ export type LocalCommand =
       pausedAt: number;
       confirmed: true;
       late?: LateEntry | null;
+      gtd?: boolean;
       earlyCompare?: boolean;
     }
   | { op: "timeline"; t: number }
@@ -124,6 +126,8 @@ export type HealthItem = {
   note?: string;
 };
 export type LocalState = {
+  supportsGtd?: true;
+  resting?: import("./gtd").Resting;
   health?: HealthItem[];
   reservationWarning?: string;
   phase: "idle" | "preparing" | "prepared" | "starting" | "running" | "stopped";

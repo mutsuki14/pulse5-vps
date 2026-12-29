@@ -52,7 +52,7 @@ export async function liveLedger(
   owner: string,
   input: unknown,
   now: number,
-  approved?: { limit: number; late?: LateEntry },
+  approved?: { limit: number; late?: LateEntry; gtd?: true; stakes?: number[] },
 ): Promise<Response> {
   if (typeof owner !== "string" || !owner.trim())
     return fail("仅站点所有者可操作", 403);
@@ -77,32 +77,60 @@ export async function liveLedger(
           : await sequenceFor(db, owner, account, now);
       // Read totals and the latest rows from one snapshot. The daily total
       // covers all attempts, not just the visible rows.
+      const withGtd = db.configureGtd?.(false);
       const { results } = await db
         .prepare(
           `SELECT id,t,side,price,shares,cost,status,order_id AS orderId,venue,mode,step,COALESCE(winner,assumed_winner) AS winner,
+          ${withGtd ? "g.phase,g.filled,g.paid," : ""}
           (SELECT COALESCE(SUM(cost),0) FROM pulse_live_orders
             WHERE owner=? AND t>=? AND t<?) AS today
-        FROM pulse_live_orders WHERE owner=? ORDER BY t DESC LIMIT 30`,
+        FROM pulse_live_orders ${withGtd ? "LEFT JOIN pulse_gtd g ON g.claim_id=id" : ""}
+        WHERE owner=? ORDER BY t DESC LIMIT 30`,
         )
         .bind(owner, start, start + day, owner)
         .all<
-          { today: number; step: number | null; winner: number | null } & Omit<
-            OrderRow,
-            "step" | "winner"
-          >
+          {
+            today: number;
+            step: number | null;
+            winner: number | null;
+            phase?: NonNullable<OrderRow["resting"]>["state"];
+            filled?: number;
+            paid?: number;
+          } & Omit<OrderRow, "step" | "winner">
         >();
       return respond({
-        rows: results.map(({ today, step, winner, ...row }) =>
-          step === null
-            ? row
-            : {
-                ...row,
-                step,
-                winner,
-                ...(assumesFill(row.status, row.t, now)
-                  ? { assumed: true }
-                  : {}),
-              },
+        rows: results.map(
+          ({ today, step, winner, phase, filled, paid, ...row }) =>
+            step === null
+              ? row
+              : {
+                  ...row,
+                  step,
+                  winner,
+                  ...(phase
+                    ? {
+                        resting: {
+                          t: row.t,
+                          price: row.price,
+                          shares: row.shares,
+                          until: row.t + 180,
+                          state: ["aborted", "rejected", "matched"].includes(
+                            row.status,
+                          )
+                            ? "closed"
+                            : now >= row.t + 180 && phase !== "canceling"
+                              ? "review"
+                              : phase,
+                          filled,
+                          paid,
+                        },
+                      }
+                    : {}),
+                  ...((!phase || now >= row.t + 300) &&
+                  assumesFill(row.status, row.t, now)
+                    ? { assumed: true }
+                    : {}),
+                },
         ),
         today: results[0]?.today ?? 0,
         sequence,
@@ -214,6 +242,27 @@ export async function liveLedger(
     if (cost > daily) return fail("单笔金额超过每日预算", 409);
 
     const { automated, step, revision, stakes, cycleAfterEight } = request;
+    const gtd = request.gtd;
+    if (gtd !== undefined || approved?.gtd !== undefined) {
+      const principal = positive(step) && approved?.stakes?.[step - 1];
+      if (
+        gtd !== true ||
+        approved?.gtd !== true ||
+        !db.configureGtd?.(false) ||
+        request.automated !== true ||
+        request.requireAI !== false ||
+        approved.late !== undefined ||
+        request.limit !== approved.limit ||
+        price > approved.limit / 10000 ||
+        typeof request.assetId !== "string" ||
+        !/^[1-9]\d{0,77}$/.test(request.assetId) ||
+        BigInt(request.assetId) >= 1n << 256n ||
+        !positive(principal) ||
+        principal >= cost ||
+        shares !== Math.floor((principal * 10000) / Number(priceUnits)) / 100
+      )
+        return fail("限价挂单与确认的后台任务不符", 409);
+    }
     let auto: { account: string; step: number; revision: string } | undefined;
     if (automated === true) {
       if (
@@ -237,7 +286,7 @@ export async function liveLedger(
     // A single conditional INSERT serializes the daily budget test with the
     // unique owner/round claim. An earlier read must never grant permission.
     const id = crypto.randomUUID();
-    const reserved = await db
+    const insert = db
       .prepare(
         `INSERT INTO pulse_live_orders
         (id,owner,t,side,price,shares,cost,daily,venue,mode,condition_id,status,claimed,account,step,cycle_after_eight)
@@ -277,8 +326,20 @@ export async function liveLedger(
               Number(auto.revision === "" && auto.step === 1),
             ]
           : []),
-      )
-      .run();
+      );
+    // A crash cannot leave a GTD reservation indistinguishable from FOK.
+    const reserved = gtd
+      ? (
+          await db.batch([
+            insert,
+            db
+              .prepare(
+                "INSERT INTO pulse_gtd(claim_id,token) SELECT id,? FROM pulse_live_orders WHERE id=? AND owner=? AND t=?",
+              )
+              .bind(request.assetId as string, id, owner, t),
+          ])
+        )[0]
+      : await insert.run();
     if (reserved.meta.changes === 1) return respond({ ok: true, id });
     if (auto)
       return fail(

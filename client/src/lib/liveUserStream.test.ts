@@ -86,3 +86,40 @@ test("missing WebSocket or an expired wallet leaves polling alone", () => {
   expect(subscribe).not.toHaveBeenCalled();
   expect(onState.mock.calls).toEqual([["unavailable"], ["unavailable"]]);
 });
+
+test("maker events identify only the authenticated BUY leg and never forward the opposing order", async () => {
+  const { watch, subscribe, onOrder, onState } = fixture();
+  const orderId = "0x" + "ab".repeat(32),
+    takerOrderId = "0x" + "22".repeat(32);
+  const leg = { owner: "test", makerAddress: "0x1234", orderId, side: "BUY" };
+  const event = {
+    owner: "test",
+    traderSide: "MAKER",
+    takerOrderId,
+    makerOrders: [leg],
+  };
+  subscribe.mockResolvedValueOnce({
+    close: async () => {},
+    async *[Symbol.asyncIterator]() {
+      for (const p of [
+        { owner: "other" },
+        { makerOrders: null },
+        {
+          makerOrders: [
+            { ...leg, owner: "other" },
+            { ...leg, makerAddress: "0x2345" },
+            { ...leg, side: "SELL" },
+            { ...leg, orderId: "junk" },
+          ],
+        },
+        { makerOrders: [leg, leg] },
+      ]) {
+        yield { topic: "user", type: "trade", payload: { ...event, ...p } };
+      }
+    },
+  });
+  const stop = watch(onOrder, onState);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onOrder.mock.calls).toEqual([[orderId]]);
+  stop();
+});

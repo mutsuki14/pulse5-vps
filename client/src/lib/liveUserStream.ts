@@ -10,6 +10,9 @@ export type WatchUser = (
 function subscribe(client: SecureClient) {
   return client.subscribe([{ topic: "user" }]);
 }
+function isOrderId(id: unknown): id is string {
+  return typeof id === "string" && /^0x[0-9a-fA-F]{64}$/.test(id);
+}
 type Stream = Awaited<ReturnType<typeof subscribe>>;
 
 // Never forward raw authenticated payloads, client errors or credentials.
@@ -82,6 +85,26 @@ export function makeUserWatcher(
         for await (const event of stream) {
           if (stopped) return;
           if (event.topic !== "user" || event.payload.owner !== key) continue;
+          if (event.type === "trade" && event.payload.traderSide === "MAKER") {
+            // One trade can include several makers. Only wake this account's
+            // BUY leg, never the counterparty's taker ID or another maker.
+            const seen = new Set<string>();
+            for (const leg of event.payload.makerOrders ?? []) {
+              if (
+                leg.owner !== key ||
+                leg.side !== "BUY" ||
+                (leg.makerAddress != null &&
+                  leg.makerAddress.toLowerCase() !== wallet) ||
+                !isOrderId(leg.orderId) ||
+                seen.has(leg.orderId.toLowerCase())
+              )
+                continue;
+              seen.add(leg.orderId.toLowerCase());
+              void notify(onOrder, leg.orderId);
+              if (stopped) return;
+            }
+            continue;
+          }
           const maker = event.payload.makerAddress;
           if (maker != null && maker.toLowerCase() !== wallet) continue;
           let id: string;
@@ -98,8 +121,7 @@ export function makeUserWatcher(
               continue;
             id = takerOrderId;
           } else continue;
-          if (typeof id === "string" && /^0x[0-9a-fA-F]{64}$/.test(id))
-            void notify(onOrder, id);
+          if (isOrderId(id)) void notify(onOrder, id);
         }
         if (Date.now() - opened >= 30000) backoff = 2000;
       } catch {
