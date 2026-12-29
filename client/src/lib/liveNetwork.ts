@@ -2,7 +2,10 @@
 // unacknowledged reservation, submission or receipt write.
 export class NetworkPause extends Error {
   override name = "NetworkPause";
-  constructor(message = "网络暂不可用，等待重新核验") {
+  constructor(
+    message = "网络暂不可用，等待重新核验",
+    readonly rateLimited = false,
+  ) {
     super(message);
   }
 }

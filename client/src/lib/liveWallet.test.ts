@@ -1,6 +1,11 @@
 // Offline SDK integration. Inert signatures, intercepted requests, no live provider.
 import { afterEach, test, expect, vi } from "vitest";
-import { connectOKX, UnknownExecution } from "./liveWallet";
+import {
+  connectOKX,
+  InvalidSession,
+  UnknownExecution,
+  WalletRateLimit,
+} from "./liveWallet";
 import { NetworkPause } from "./liveNetwork";
 import { production } from "@polymarket/client";
 import { createLocalSigner } from "../../../server/session-wallet";
@@ -841,17 +846,148 @@ test("loss of CLOB permission refuses a Node order before signing", async () => 
   client.close();
 });
 
-test("temporary account outages do not change Node wallet failure handling", async () => {
+test.each([408, 502, 503])(
+  "only pre-reservation Node refresh reports retriable HTTP %i",
+  async (status) => {
+    const { data, grant, validUntil } = await externalGrant();
+    const client = await grant.connect(validUntil);
+    const outage = vi.fn(() => new Response("private", { status }));
+    const reset = interrupt("/balance-allowance", outage);
+    await expect(client.refresh()).rejects.toBeInstanceOf(NetworkPause);
+    expect(outage).toHaveBeenCalledOnce();
+    await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("未提交");
+    expect(data.posted).toHaveLength(0);
+    reset();
+    await client.refresh();
+    expect(client.validUntil).toBe(validUntil);
+    grant.close();
+  },
+);
+
+function stalledBody(status = 200) {
+  const cancel = vi.fn();
+  const reply = vi.fn(
+    () =>
+      new Response(new ReadableStream({ cancel }), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+  return { cancel, reply };
+}
+
+test.each(["deadline", "stop"])(
+  "Node %s cancels an account body stalled after successful headers",
+  async (reason) => {
+    const { data, grant, validUntil } = await externalGrant();
+    const client = await grant.connect(validUntil);
+    vi.useFakeTimers();
+    const { cancel, reply } = stalledBody();
+    const reset = interrupt("/balance-allowance", reply);
+    const outcome = client.refresh().catch((error) => error);
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+    if (reason === "stop") grant.close();
+    else await vi.advanceTimersByTimeAsync(6100);
+    const error = await outcome;
+    expect(error).toBeInstanceOf(Error);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenCalledOnce();
+    expect(data.posted).toHaveLength(0);
+    if (reason === "deadline") {
+      expect(error).toBeInstanceOf(NetworkPause);
+      reset();
+      await client.refresh();
+      expect(client.validUntil).toBe(validUntil);
+      grant.close();
+    } else {
+      expect(error).not.toBeInstanceOf(NetworkPause);
+      expect(client.validUntil).toBeNull();
+    }
+  },
+);
+
+test.each([401, 403, 429, 451])(
+  "Node refuses HTTP %i on headers, even when the body never arrives",
+  async (status) => {
+    const { data, grant, validUntil } = await externalGrant();
+    const client = await grant.connect(validUntil);
+    const { reply, cancel } = stalledBody(status);
+    interrupt("/balance-allowance", reply);
+    const error = await client.refresh().catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(NetworkPause);
+    if (status === 429) expect(error).toBeInstanceOf(WalletRateLimit);
+    if (status === 401) expect(error).toBeInstanceOf(InvalidSession);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenCalledOnce();
+    expect(data.posted).toHaveLength(0);
+    grant.close();
+  },
+);
+
+test("a temporary GET failure cannot mask a concurrent CLOB refusal on Node", async () => {
   const { data, grant, validUntil } = await externalGrant();
   const client = await grant.connect(validUntil);
-  interrupt(
-    "/balance-allowance",
-    () => new Response("private", { status: 503 }),
-  );
-  await expect(client.refresh()).rejects.toThrow("账户核验失败");
-  await expect(client.buy(autoReq, vi.fn())).rejects.toThrow("未提交");
+  data.closed = true;
+  interrupt("/balance-allowance", () => {
+    throw new TypeError("private");
+  });
+  await expect(client.refresh()).rejects.toThrow("只允许平仓");
   expect(data.posted).toHaveLength(0);
   grant.close();
+});
+
+test("Node retries a dropped read on the next refresh but treats TLS failure as hard", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  const failures = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError("private"))
+    .mockRejectedValueOnce(
+      new TypeError("private", { cause: { code: "CERT_HAS_EXPIRED" } }),
+    );
+  const reset = interrupt("/balance-allowance", failures);
+  await expect(client.refresh()).rejects.toBeInstanceOf(NetworkPause);
+  const tls = await client.refresh().catch((e) => e);
+  expect(tls).toBeInstanceOf(Error);
+  expect(tls).not.toBeInstanceOf(NetworkPause);
+  expect(tls.message).not.toContain("private");
+  expect(failures).toHaveBeenCalledTimes(2);
+  reset();
+  await client.refresh();
+  expect(data.posted).toHaveLength(0);
+  grant.close();
+});
+
+test("a stalled POST response is unknown and the order is never resent", async () => {
+  const { grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  vi.useFakeTimers();
+  const { cancel, reply } = stalledBody();
+  interrupt("/order", reply);
+  const outcome = client.buy(autoReq, vi.fn()).catch((error) => error);
+  await vi.waitFor(() => expect(reply).toHaveBeenCalledOnce());
+  await vi.advanceTimersByTimeAsync(20_100);
+  expect(await outcome).toBeInstanceOf(UnknownExecution);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(reply).toHaveBeenCalledOnce();
+  grant.close();
+});
+
+test("stop after dispatch still preserves the acknowledged order ID", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  const accepted = vi.fn(() => {
+    grant.close();
+    return Response.json(data.receipt);
+  });
+  interrupt("/order", accepted);
+  await expect(client.buy(autoReq, vi.fn())).resolves.toEqual({
+    status: "submitted",
+    orderId,
+  });
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(client.validUntil).toBeNull();
 });
 
 test("Node stop interrupts an order even after signature, before HTTP POST", async () => {

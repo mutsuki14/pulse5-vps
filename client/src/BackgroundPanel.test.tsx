@@ -47,6 +47,60 @@ it("distinguishes waiting, prepared, stopped and unavailable sessions", () => {
   expect(html(undefined, true)).toContain("停止后台");
   expect(html(undefined, true)).toContain("无法确定");
 });
+it("shows each opening independently of the order log with the actual venue and elapsed time", () => {
+  const t = Date.UTC(2026, 11, 29, 2) / 1000;
+  const state: LocalState = {
+    ...idle,
+    phase: "running",
+    nextCheck: t + 58,
+    openings: [
+      {
+        t,
+        at: t + 52,
+        checks: 8,
+        mode: "normal",
+        source: "auto",
+        venue: "coinbase",
+        side: -1,
+        status: "skipped",
+        reason: "限价内卖盘深度不足",
+      },
+      {
+        t: t - 300,
+        at: t - 294,
+        checks: 1,
+        mode: "base",
+        source: "gate",
+        status: "attempted",
+        reason: "预留后未发送",
+      },
+    ],
+  };
+  const view = html(state);
+  for (const text of [
+    "下次检查 10:00:58 · UTC+8",
+    "开局诊断 · 最近 2 场 · UTC+8",
+    "12-29 10:00",
+    "核验 8 轮 · 末次 +52 秒",
+    "Coinbase · 增强",
+    "看跌",
+    "已跳过",
+    "限价内卖盘深度不足",
+    "12-29 09:55",
+    "配置来源 Gate.io · 原精选",
+    "已尝试",
+    "预留后未发送",
+    "不代表订单已发送或成交",
+  ])
+    expect(view).toContain(text);
+  expect(view.indexOf("12-29 10:00")).toBeLessThan(view.indexOf("12-29 09:55"));
+  expect(html({ ...state, pending: true })).not.toContain("下次检查");
+  const stale = html(state, true);
+  expect(stale).not.toContain("下次检查");
+  expect(stale).toContain("记录可能已过时");
+  expect(html(idle)).not.toContain("开局诊断");
+  expect(html({ ...idle, openings: [] })).toContain("暂无开局核验记录");
+});
 it("does not contact the local controller from a hosted page", async () => {
   const request = vi.fn();
   vi.stubGlobal("fetch", request);

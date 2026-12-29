@@ -1,4 +1,4 @@
-import type { Source } from "./api";
+import type { ReviewVenue, Source } from "./api";
 import type { Mode } from "./pulse";
 
 export type LocalPlan = {
@@ -30,6 +30,17 @@ export type LocalCommand =
     }
   | LocalStart
   | { op: "status" | "stop" };
+export type OpeningCheck = {
+  t: number;
+  at: number;
+  checks: number;
+  source: Source;
+  mode: Mode;
+  venue?: ReviewVenue;
+  side?: 1 | -1;
+  status: "checking" | "skipped" | "attempted";
+  reason: string;
+};
 export type LocalState = {
   phase: "idle" | "preparing" | "prepared" | "starting" | "running" | "stopped";
   waiting?: "network" | "permission" | "authorization";
@@ -37,6 +48,8 @@ export type LocalState = {
   checked: number;
   spent: number;
   pending: boolean;
+  openings?: OpeningCheck[];
+  nextCheck?: number;
   session?: string;
   walletLabel?: string;
   executionCountry?: string; // VPS region pinned when preparing the run

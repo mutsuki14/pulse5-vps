@@ -282,14 +282,78 @@ describe("Polymarket BTC 5m market and order book (offline)", () => {
       await expect(loadLiveMarket(now)).rejects.toThrow();
     }
   });
-  it.each([403, 429, 451])(
+  it.each([401, 403, 429, 451])(
     "does not switch endpoints after HTTP %i",
     async (status) => {
       request.mockResolvedValueOnce(new Response("private", { status }));
-      await expect(loadLiveMarket(now)).rejects.toThrow("HTTP " + status);
+      await expect(loadLiveMarket(now)).rejects.toMatchObject({
+        message: expect.stringContaining("HTTP " + status),
+        retryable: false,
+      });
       expect(request).toHaveBeenCalledTimes(1);
     },
   );
+  it.each(["ENOTFOUND", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH"])(
+    "allows another read after a transient %s failure",
+    async (code) => {
+      request.mockRejectedValue(new TypeError("private", { cause: { code } }));
+      await expect(loadLiveMarket(now)).rejects.toMatchObject({
+        retryable: true,
+      });
+      expect(request).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("marks an exhausted read budget as transient and never starts another fetch past it", async () => {
+    request.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(15_001);
+      return Response.json([data.event]);
+    });
+    await expect(loadLiveMarket(now)).rejects.toMatchObject({
+      message: expect.stringContaining("超时"),
+      retryable: true,
+    });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled market body and verifies a fresh single-event response", async () => {
+    const expired = new AbortController();
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(expired.signal);
+    const cancel = vi.fn();
+    try {
+      request
+        .mockResolvedValueOnce(new Response(new ReadableStream({ cancel })))
+        .mockResolvedValueOnce(Response.json(data.event));
+      const read = loadLiveMarket(now);
+      await vi.advanceTimersByTimeAsync(1);
+      expired.abort();
+      expect((await read).slug).toBe(slug);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(request.mock.calls[1][0]).toBe(
+        "https://gamma-api.polymarket.com/events/slug/" + slug,
+      );
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("does not retry TLS certificate failures or a mismatched market", async () => {
+    request.mockRejectedValueOnce(
+      new TypeError("private", { cause: { code: "CERT_HAS_EXPIRED" } }),
+    );
+    await expect(loadLiveMarket(now)).rejects.toMatchObject({
+      retryable: false,
+    });
+    expect(request).toHaveBeenCalledOnce();
+    data.event.slug = "wrong";
+    await expect(loadLiveMarket(now)).rejects.toMatchObject({
+      retryable: false,
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it("surfaces only safe provider and error tags for failed DNS, TLS, timeout and malformed reads", async () => {
     for (const [code, expected] of [
       ["ENOTFOUND", "DNS"],

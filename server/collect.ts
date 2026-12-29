@@ -61,7 +61,9 @@ async function persist(
   return changes(result.slice(0, inserts));
 }
 
-async function settle(db: D1, now: number, archiveEnd: number) {
+// This only updates dashboard history. Real orders use sequenceFor() and its
+// separate condition-ID check, never this cache.
+export async function settleHistory(db: D1, now: number, archiveEnd: number) {
   const { results } = await db
     .prepare(
       `SELECT t FROM pulse_rounds
@@ -102,7 +104,7 @@ export async function collect(
   lastArchive: Round,
   now: number,
   priorBars: Bar[],
-): Promise<{ bars: Bar[]; feedOk: boolean; added: number; settled: number }> {
+): Promise<{ bars: Bar[]; feedOk: boolean; added: number }> {
   const minute = Math.floor(now / 60) * 60;
   const current = slot(now);
   const archiveEnd = lastArchive.t + 300;
@@ -117,10 +119,13 @@ export async function collect(
     current - MAX_LOOKBACK,
     Math.min(latest?.t ?? archiveEnd, current - 600),
   );
+  const opening = now - current < 55;
+  // A stale display chart alone shouldn't trigger a 920-minute download at
+  // the open. Keep the full range needed to reconstruct the strategy's prior.
   const stale = (priorBars.at(-1)?.t ?? 0) < minute - 600;
   const start = Math.min(
     from - 61 * 60,
-    minute - (stale ? CHART_BARS : 85) * 60,
+    minute - (stale && !opening ? CHART_BARS : 85) * 60,
   );
   const load = async (format: "closed" | "advanced" | "recent") => {
     try {
@@ -147,10 +152,25 @@ export async function collect(
   const formats = shortWindow
     ? (["recent", "closed", "advanced"] as const)
     : (["closed", "advanced", "recent"] as const);
+  const needOpening = opening && now >= current + 2 && latest?.t !== current;
   let update: Bar[] = [];
   for (const format of formats) {
-    update = await load(format);
-    if ((update.at(-1)?.t ?? 0) >= minute - 60 && update.length >= 61) break;
+    const candidate = await load(format);
+    if ((candidate.at(-1)?.t ?? 0) < minute - 60) continue;
+    if (candidate.length > update.length) update = candidate;
+    if (candidate.length < 61) continue;
+    // A fresh forming bar can mask a missing closed minute. Try another
+    // Coinbase format before waiting a full refresh cycle or switching venue.
+    if (needOpening) {
+      const closed = candidate.filter((bar) => bar.t < current).slice(-61);
+      if (
+        closed.length !== 61 ||
+        !closed.every((bar, i) => bar.t === current - (61 - i) * 60)
+      )
+        continue;
+    }
+    update = candidate;
+    break;
   }
   const feedOk = (update.at(-1)?.t ?? 0) >= minute - 60;
   let bars = priorBars;
@@ -175,6 +195,5 @@ export async function collect(
       added = await persist(db, previous, delta.added, delta.changed);
     }
   }
-  const settled = await settle(db, now, archiveEnd);
-  return { bars, feedOk, added, settled };
+  return { bars, feedOk, added };
 }

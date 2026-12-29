@@ -81,6 +81,10 @@ function fixture() {
 test("healthy database and HTTPS are mandatory; public health has no metadata", async () => {
   const { env, get, DB } = fixture();
   assert.deepEqual(await (await get("/_pulse/health")).json(), { ok: true });
+  env.BACKGROUND = { healthy: false };
+  assert.equal((await get("/_pulse/health")).status, 503);
+  env.BACKGROUND.healthy = true;
+  assert.deepEqual(await (await get("/_pulse/health")).json(), { ok: true });
   assert.equal(
     (await get("http://private.example/", { "x-forwarded-proto": "https" }))
       .status,

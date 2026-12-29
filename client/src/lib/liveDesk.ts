@@ -82,9 +82,11 @@ export async function region() {
         : "Polymarket 地区接口连接失败，尚未确认交易资格",
     );
   });
+  if (!result.ok) void result.body?.cancel().catch(() => {});
   if (isTransientStatus(result.status))
     throw new NetworkPause(
       "Polymarket 地区查询失败（HTTP " + result.status + "），尚未确认交易资格",
+      result.status === 429,
     );
   if (!result.ok)
     throw new RegionError(
@@ -151,6 +153,7 @@ export function checkTime(m: LiveMarket) {
   return now;
 }
 export class InsufficientFunds extends Error {}
+export class QuoteExpired extends Error {}
 export async function execute(
   wallet: LiveWallet,
   i: OrderIntent,
@@ -166,7 +169,7 @@ export async function execute(
     } = {
       status: "aborted",
     };
-  const preflight = async () => {
+  const readMarket = async () => {
     localGuard();
     const [, book] = await checkedReads(
       deps.region().then((country) => {
@@ -175,18 +178,34 @@ export async function execute(
       }),
       deps.deskMarket(),
     );
-    checkIntent(i, book, checkTime(book));
     localGuard();
+    return book;
+  };
+  const validate = (book: LiveMarket) => {
+    const now = Date.now() / 1000;
+    if (
+      now - book.now > 4 ||
+      now - Math.min(book.up.timestamp, book.down.timestamp) > 5
+    ) {
+      // Only a formerly valid quote may be classified as stale. Never reuse it.
+      checkIntent(i, book, book.now);
+      throw new QuoteExpired("等待账户或地区核验时盘口已过期");
+    }
+    checkIntent(i, book, checkTime(book));
   };
   localGuard();
-  await checkedReads(
-    preflight(),
+  const [, market] = await checkedReads(
+    // A hard account refusal or rate limit takes precedence over a
+    // simultaneous transient public quote or price change.
     wallet.refresh().then(() => {
       const issue = openingIssue(expectedCountry, wallet);
       if (issue) throw new RegionError(issue);
     }),
+    readMarket(),
   );
   localGuard();
+  // Account reads can outlast the quote. Check freshness after both return.
+  validate(market);
   if (!Number.isFinite(wallet.balance) || wallet.balance < 0)
     throw Error("暂时无法核验余额");
   if (wallet.balance < i.cost / 100)
@@ -211,7 +230,7 @@ export async function execute(
         negRisk: i.negRisk,
         automated: i.automated,
       },
-      preflight,
+      async () => validate(await readMarket()),
     );
   } catch (err) {
     const { UnknownExecution } = await import("./liveWallet");

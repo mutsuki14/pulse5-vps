@@ -203,10 +203,7 @@ function networkFailure(name: string, e: unknown, expired: boolean) {
   )
     return new MarketError(name + "连接超时，请检查网络", true);
   if (code === "ENOTFOUND" || code === "EAI_AGAIN")
-    return new MarketError(
-      name + "域名解析失败（DNS），请检查本机网络",
-      code === "EAI_AGAIN",
-    );
+    return new MarketError(name + "域名解析失败（DNS），请检查本机网络", true);
   if (
     /CERT|TLS|SSL|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE/.test(code)
   )
@@ -218,7 +215,7 @@ function networkFailure(name: string, e: unknown, expired: boolean) {
     code === "EHOSTUNREACH" ||
     code === "ENETUNREACH"
   )
-    return new MarketError(name + "连接失败，请检查网络和防火墙");
+    return new MarketError(name + "连接失败，请检查网络和防火墙", true);
   if (code === "ECONNRESET" || code === "UND_ERR_SOCKET")
     return new MarketError(name + "连接中断，请重试", true);
   return new MarketError(
@@ -233,7 +230,7 @@ async function get(
   ids?: string[],
 ): Promise<unknown> {
   const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new MarketError(name + "请求超时");
+  if (remaining <= 0) throw new MarketError(name + "请求超时", true);
   const signal = AbortSignal.timeout(Math.min(6000, remaining));
   try {
     const response = await fetch(url, {
@@ -251,7 +248,8 @@ async function get(
         : {}),
     });
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      // Preserve status even when the upstream is slow to close its stream.
+      void response.body?.cancel().catch(() => {});
       const status = response.status;
       const reason =
         status === 429
@@ -268,20 +266,25 @@ async function get(
     }
     const reader = response.body?.getReader();
     if (!reader) throw new MarketError(name + "未返回数据", true);
+    const cancel = () => void reader.cancel().catch(() => {});
+    signal.addEventListener("abort", cancel, { once: true });
     const decoder = new TextDecoder();
     let count = 0,
       text = "";
     try {
       for (;;) {
+        signal.throwIfAborted();
         const { done, value } = await reader.read();
+        signal.throwIfAborted();
         if (done) break;
         count += value.byteLength;
         ensure(count <= 1_500_000, name + "响应过大，已停止读取");
         text += decoder.decode(value, { stream: true });
       }
     } finally {
-      // Do not let an error during cleanup obscure the upstream failure.
-      await reader.cancel().catch(() => {});
+      signal.removeEventListener("abort", cancel);
+      cancel();
+      reader.releaseLock();
     }
     if (/^\s*</.test(text))
       throw new MarketError(
@@ -343,7 +346,8 @@ function checkBooks(
   ensure(up.tick === down.tick, "两侧报价精度不一致，请刷新");
   const elapsed = (Date.now() - started) / 1000;
   const received = now + (started % 1000) / 1000 + elapsed;
-  ensure(elapsed >= 0 && elapsed <= 15 && received < t + 300, STALE);
+  if (elapsed > 15) throw new MarketError(STALE, true);
+  ensure(elapsed >= 0 && received < t + 300, STALE);
   const a = up.book.timestamp,
     b = down.book.timestamp;
   ensure(

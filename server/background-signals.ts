@@ -32,20 +32,22 @@ async function primary(db: D1, t: number) {
     fetchQuote(),
   ]);
   const now = seconds();
+  if (!state.ok || !state.stored) return null;
   if (
-    !state.ok ||
-    !state.stored ||
     now - state.last_bar >= 135 ||
     now - state.refreshed >= 70 ||
     state.refreshed > now + 5 ||
     !freshQuote(quote, now)
   )
-    return null;
+    return { round: null, stale: true };
   const saved = await db
     .prepare("SELECT body FROM pulse_rounds WHERE t=?")
     .bind(t)
     .first<{ body: string }>();
-  return { round: saved ? (JSON.parse(saved.body) as Round) : null };
+  return {
+    round: saved ? (JSON.parse(saved.body) as Round) : null,
+    stale: false,
+  };
 }
 
 async function readPrimary(db: D1, t: number) {
@@ -64,12 +66,19 @@ async function readPrimary(db: D1, t: number) {
   }
 }
 
+type SignalReason = "unavailable" | "pending" | "abstain" | "stale";
+
 export async function backgroundSignal(
   db: D1,
   source: Source,
   mode: Mode,
   now: number,
+  report?: (reason: SignalReason, venue?: ReviewVenue) => void,
 ): Promise<{ venue: ReviewVenue; round: Round } | null> {
+  const reject = (reason: SignalReason, venue?: ReviewVenue) => {
+    report?.(reason, venue);
+    return null;
+  };
   const t = slot(now);
   if (
     !Number.isSafeInteger(now) ||
@@ -78,7 +87,7 @@ export async function backgroundSignal(
     !modes.includes(mode) ||
     !(source === "coinbase" || source === "auto" || isVenue(source))
   )
-    return null;
+    return reject("stale");
   const pin = pins.get(db) ?? null;
   let requested = preferredReference(source, pin, now, false);
   let round: Round | null = null;
@@ -86,7 +95,7 @@ export async function backgroundSignal(
   if (!requested) {
     const data = await readPrimary(db, t);
     const at = seconds();
-    if (!inWindow(t, at)) return null;
+    if (!inWindow(t, at)) return reject("stale", venue);
     round = data?.round ?? null;
     // A zero side means the selected strategy abstains. Do not shop for a
     // different signal. Give a healthy primary until second 15 to open.
@@ -94,24 +103,35 @@ export async function backgroundSignal(
       source,
       pins.get(db) ?? null,
       at,
-      !data || (!round && at - t >= 15),
+      !data || data.stale || (!round && at - t >= 15),
     );
+    if (!requested && !data) return reject("unavailable", venue);
+    if (!requested && data?.stale) return reject("stale", venue);
   }
   if (requested) {
     const sample = await reference(db, requested).catch(() => undefined);
     const at = seconds();
-    if (!inWindow(t, at) || !sample || !usableReference(sample, at))
-      return null;
+    const selected = isVenue(requested) ? requested : undefined;
+    if (!inWindow(t, at)) return reject("stale", selected);
+    if (!sample || !sample.quote || !sample.bars.length)
+      return reject("unavailable", selected);
+    if (!usableReference(sample, at)) return reject("stale", sample.venue);
     venue = sample.venue;
     round = sample.current;
     if (source === "auto") {
       const existing = pins.get(db);
-      if (existing?.t === t && existing.venue !== venue) return null;
+      if (existing?.t === t && existing.venue !== venue)
+        return reject("stale", existing.venue);
       pins.set(db, { t, venue });
     }
   }
-  if (!round || round.t !== t || signalError(round, mode, seconds(), false))
-    return null;
-  const side = round.picks[mode].side;
-  return side === 1 || side === -1 ? { venue, round } : null;
+  if (!round) return reject("pending", venue);
+  const at = seconds();
+  if (!inWindow(t, at) || round.t !== t || round.source !== "live")
+    return reject("stale", venue);
+  const side = round.picks[mode]?.side;
+  if (side === 0) return reject("abstain", venue);
+  if (signalError(round, mode, at, false) || (side !== 1 && side !== -1))
+    return reject("stale", venue);
+  return { venue, round };
 }

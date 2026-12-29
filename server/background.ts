@@ -2,15 +2,21 @@
 // encrypted checkpoint store. Never accept checkpoint material via HTTP.
 import { isAddress, zeroAddress, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
-import { isVenue } from "../shared/api";
+import { isVenue, type ReviewVenue } from "../shared/api";
 import { modes, slot } from "../shared/pulse";
-import type { LocalCommand, LocalState, LocalPlan } from "../shared/background";
+import type {
+  LocalCommand,
+  LocalState,
+  LocalPlan,
+  OpeningCheck,
+} from "../shared/background";
 import {
   autoCost,
   badLimits,
   badStakes,
   checkIntent,
   isUncertainReceipt,
+  OrderCondition,
   planOrder,
   signalError,
   validateBook,
@@ -22,11 +28,18 @@ import {
   region,
   openingIssue,
   InsufficientFunds,
+  QuoteExpired,
   RegionError,
   receiptLabels,
 } from "../client/src/lib/liveDesk";
 import { walletTag, sequenceNote } from "../client/src/lib/livePlan";
-import { InvalidSession, type LiveWallet } from "../client/src/lib/liveWallet";
+import {
+  InvalidSession,
+  WalletRateLimit,
+  type LiveWallet,
+} from "../client/src/lib/liveWallet";
+import { NetworkPause } from "../client/src/lib/liveNetwork";
+import { OpeningHistory, type HistoryStore } from "./opening-history";
 import type { D1 } from "./db";
 import { liveLedger } from "./live-ledger";
 import { loadLiveMarket, MarketError } from "./live-market";
@@ -48,11 +61,22 @@ const deps = {
   country: region,
 };
 type Signer = Awaited<ReturnType<typeof createLocalSigner>>;
+const interruptions = {
+  signal: "开局行情暂不可用，等待恢复",
+  ledger: "交易记录暂不可用，等待恢复",
+  book: "Polymarket 盘口暂不可用，等待恢复",
+  country: "地区查询暂不可用，等待恢复",
+  wallet: "账户核验暂不可用，等待恢复",
+} as const;
+type ReadStage = keyof typeof interruptions;
 type Active = {
   signer: Signer;
   sessionKey?: Hex;
   owner: string;
   failures: number;
+  failureSlot?: number;
+  fault?: ReadStage;
+  probeAfter?: number;
   country: string;
   account: string;
   wallet: string;
@@ -117,6 +141,7 @@ function validCountry(value: unknown): value is string {
 type EventKind = "service" | "trade" | "alert";
 export interface BackgroundRuntime {
   allowSigner: boolean;
+  history?: HistoryStore;
   load(): unknown;
   save(data: object | null): void;
   notify(kind: EventKind, text: string): void;
@@ -185,6 +210,15 @@ export function createBackground(
   runtime?: BackgroundRuntime,
 ) {
   const io = { ...deps, ...overrides };
+  const history = new OpeningHistory(runtime?.history);
+  let nextCheck: number | undefined;
+  // Watch scheduled work, not the last signal, trade, or status message.
+  // One hung request must not leave an otherwise responsive VPS looking healthy.
+  let loopDeadline = Infinity;
+  function expectProgress(delay: number) {
+    loopDeadline = performance.now() + delay + 180_000;
+    nextCheck = Math.ceil((Date.now() + delay) / 1000);
+  }
   const initial = (): LocalState => ({
     phase: "idle",
     message: "尚未启动后台交易",
@@ -212,12 +246,15 @@ export function createBackground(
       /* Reporting must never affect execution or settlement. */
     }
   }
-  function set(patch: Partial<LocalState>) {
+  function set(patch: Partial<LocalState>, fault?: ReadStage) {
     const previous = state.waiting;
     state = { ...state, ...patch, checked: seconds() };
     if (previous === state.waiting) return;
     if (state.waiting === "network")
-      notify("alert", "交易数据暂不可用，等待恢复");
+      notify(
+        "alert",
+        fault ? interruptions[fault] : "交易数据暂不可用，等待恢复",
+      );
     if (state.waiting === "permission")
       notify("alert", "交易权限异常，等待恢复");
     if (
@@ -280,11 +317,15 @@ export function createBackground(
     return structuredClone({
       ...state,
       pending: busy,
+      openings: history.list(),
+      nextCheck,
       ...(executionCountry ? { executionCountry } : {}),
     });
   }
   function dispose() {
     ++generation;
+    nextCheck = undefined;
+    loopDeadline = Infinity;
     clearTimeout(timer);
     clearTimeout(expiry);
     const old = session;
@@ -307,6 +348,7 @@ export function createBackground(
       waiting: undefined,
     });
     if (wasRunning || pendingWrite) invalidateGrant();
+    history.finish(reason ? undefined : "手动停止，已结束本场核验");
     if (wasRunning) {
       if (reason) notify("alert", "可用资金或额度不足，任务已停止");
       else notify("service", "自动执行已停止");
@@ -326,6 +368,7 @@ export function createBackground(
       resumeAt: undefined,
     });
     invalidateGrant();
+    history.finish("等待重新授权");
     notify(
       "alert",
       restarting
@@ -632,30 +675,102 @@ export function createBackground(
     if (issue) throw new QuoteUnavailable(issue);
     return book;
   }
+  function failedRead(s: Active, stage: ReadStage, message: string) {
+    s.failures++;
+    s.fault = stage;
+    s.probeAfter = seconds() + 30;
+    set({ waiting: "network", message }, stage);
+  }
+  function healthy(s: Active, stage: ReadStage) {
+    if (s.fault !== stage) return;
+    s.failures = 0;
+    s.fault = undefined;
+    s.probeAfter = undefined;
+    if (state.waiting === "network")
+      set({
+        waiting: undefined,
+        message: "数据核验已恢复，按原计划监测开局。",
+      });
+  }
+
+  // A strategy may abstain for hours. Recheck the actual failed read without
+  // requiring a trade signal, preparing an order or extending the window.
+  async function probe(s: Active, now: number) {
+    const stage = s.fault;
+    if (
+      !stage ||
+      stage === "signal" ||
+      !s.probeAfter ||
+      now < s.probeAfter ||
+      now - slot(now) > 265 ||
+      state.waiting !== "network"
+    )
+      return;
+    s.probeAfter = now + 30;
+    try {
+      if (stage === "book") await freshBook();
+      if (stage === "ledger") await list(s);
+      if (stage === "country") await verifyCountry(s.country);
+      if (stage === "wallet") {
+        const w = s.client!;
+        await w.refresh();
+        const issue = openingIssue(s.country, w);
+        requirePermission(!issue, issue);
+        if (!Number.isFinite(w.balance) || w.balance < 0) return;
+      }
+      check(s);
+      healthy(s, stage);
+    } catch (error) {
+      if (session !== s) return;
+      if (
+        error instanceof RegionError ||
+        error instanceof PermissionFailure ||
+        error instanceof InvalidSession ||
+        invalidGrant(s) ||
+        expired(s)
+      )
+        throw error;
+      if (
+        (error instanceof QuoteUnavailable && error.skipSlot) ||
+        (error instanceof NetworkPause && error.rateLimited) ||
+        error instanceof WalletRateLimit
+      )
+        s.probeAfter = slot(now) + 355;
+    }
+  }
   function schedule(s: Active) {
     if (session !== s) return;
-    const now = seconds(),
+    const ms = Date.now(),
+      now = seconds(),
       t = slot(now);
-    const next =
-      state.resumeAt && state.resumeAt > now
-        ? Math.min(
-            60_000,
-            Math.max(700, state.resumeAt * 1000 - Date.now() + 100),
-          )
-        : now - t < 55 && t >= state.first! && s.completed !== t
-          ? 2500
-          : Math.min(15000, Math.max(700, (t + 300) * 1000 - Date.now() + 100));
-    const delay = s.failures
-      ? Math.min(30_000, 2500 * 2 ** Math.min(4, s.failures - 1))
-      : 0;
-    timer = setTimeout(() => void tick(s), Math.max(next, delay));
+    const active =
+      t >= state.first! &&
+      now - t < 55 &&
+      s.completed !== t &&
+      s.attempted !== t;
+    // Never carry the previous opening's backoff into the next one. Keep
+    // separate deadlines for the first eligible read and the 55 s cutoff.
+    let delay = Math.min(15000, (t + 302) * 1000 + 100 - ms);
+    if (state.resumeAt && state.resumeAt > now)
+      delay = Math.min(60000, state.resumeAt * 1000 - ms + 100);
+    else if (active) {
+      delay =
+        now - t < 2
+          ? (t + 2) * 1000 + 100 - ms
+          : Math.min(s.failures >= 2 ? 5000 : 2500, (t + 55) * 1000 + 50 - ms);
+    }
+    delay = Math.max(100, delay);
+    expectProgress(delay);
+    timer = setTimeout(() => void tick(s), delay);
     timer.unref?.();
   }
   async function tick(s: Active) {
     if (session !== s || busy) return;
     // Only safe reads may be retried within an opening. A reservation
     // attempt always consumes this slot, including a lost response.
-    let dispatching = false,
+    nextCheck = undefined;
+    let entry: OpeningCheck | undefined;
+    let checkingLedger = true,
       claiming = false,
       reserved = false,
       aborted = false,
@@ -680,50 +795,116 @@ export function createBackground(
         });
       }
       if (t < state.first! || now + 10 >= s.expires) return;
+      if (s.failureSlot !== t) {
+        s.failureSlot = t;
+        s.failures = 0;
+      }
       if (now - t >= 55 || s.completed === t || s.attempted === t) {
-        // Refresh settlement even outside the trade window. Never collect a late signal.
+        history.finish();
+        // Leave room for the 7.5 s official-result deadline (twice if a
+        // budget day rolls over). Don't delay the next opening's first read.
         if (
+          now - t <= 280 &&
           state.lastOrder &&
           state.lastOrder < t &&
           state.step === undefined
         ) {
           const log = await list(s);
           check(s);
+          healthy(s, "ledger");
           updateProgress(log);
         }
+        if (now - t >= 55) await probe(s, now);
         return;
       }
       if (now - t < 2) return;
-      const [log, signal] = await Promise.all([
+      entry = history.begin(t, now, p);
+      const report: {
+        reason?: "pending" | "abstain" | "stale" | "unavailable";
+        venue?: ReviewVenue;
+      } = {};
+      const [records, resultSignal] = await Promise.allSettled([
         list(s),
-        io.signal(db, p.source, p.mode, now),
+        io.signal(db, p.source, p.mode, now, (reason, venue) =>
+          Object.assign(report, { reason, venue }),
+        ),
       ]);
       check(s);
-      if (!updateProgress(log)) return;
-      if (slot(seconds()) !== t || seconds() - t >= 55) return;
+      const signal =
+        resultSignal.status === "fulfilled" ? resultSignal.value : null;
+      if (signal && signal.round.t === t && signal.round.source === "live") {
+        entry.venue = signal.venue;
+        const direction = signal.round.picks[p.mode]?.side;
+        entry.side =
+          direction === 1 || direction === -1 ? direction : undefined;
+      } else if (report.venue && !entry.side) entry.venue = report.venue;
+      if (records.status === "rejected") throw records.reason;
+      const log = records.value;
+      healthy(s, "ledger");
+      const unavailable =
+        resultSignal.status === "rejected" || report.reason === "unavailable";
+      if (
+        !unavailable &&
+        (signal || report.reason === "pending" || report.reason === "abstain")
+      )
+        healthy(s, "signal");
+      if (!updateProgress(log)) {
+        entry.reason =
+          log.sequence?.status === "locked"
+            ? "上笔档位锁定，等待核对"
+            : "上笔官方结果尚未核实，无法确定下一档";
+        return;
+      }
+      checkingLedger = false;
+      if (slot(seconds()) !== t || seconds() - t >= 55) {
+        entry.reason = "开局或上笔核验完成时已过 55 秒";
+        set({ message: entry.reason + "，跳过本场。" });
+        return;
+      }
       const seq = log.sequence!;
       if (log.rows.some((row) => row.t === t)) {
         s.completed = t;
+        entry.reason = "本场已有提交记录，不重复尝试";
         set({ message: "本场已有记录，等待下一场" });
         return;
       }
+      if (unavailable) {
+        entry.reason = "所选开局行情暂不可用";
+        failedRead(s, "signal", entry.reason + "，仅在开局窗口内重试。");
+        return;
+      }
       if (!signal || (p.source !== "auto" && p.source !== signal.venue)) {
-        set({ message: "等待所选来源的实时开局，过期或缺少数据会跳过" });
+        entry.reason = signal
+          ? "实际来源与所选来源不一致"
+          : report.reason === "abstain"
+            ? "策略观望，本场没有交易信号"
+            : report.reason === "stale"
+              ? "行情不够新或缺少实时开局"
+              : "尚未取得所选来源的实时开局";
+        if (report.reason === "abstain") s.completed = t;
+        set({ message: entry.reason });
         return;
       }
       const { round, venue } = signal;
       const issue = signalError(round, p.mode, seconds(), false);
       const side = round.picks[p.mode]?.side;
       if (issue || !side || round.t !== t) {
-        set({ message: issue || "信号或场次已变化，跳过本场" });
+        entry.reason = issue || "信号或场次已变化，跳过本场";
+        set({ message: entry.reason });
         return;
       }
       const principal = p.stakes[seq.step - 1];
+      entry.reason = "正在核验 Polymarket 盘口";
       const book = await freshBook();
       check(s);
-      if (slot(seconds()) !== t || seconds() - t >= 55) return;
+      if (slot(seconds()) !== t || seconds() - t >= 55) {
+        entry.reason = "取得盘口时已过 55 秒";
+        set({ message: entry.reason + "，跳过本场。" });
+        return;
+      }
       const cost = autoCost(principal, book);
-      if (cost > p.daily)
+      if (cost > p.daily) {
+        entry.reason = "本档含费预留高于每日上限";
         return stop(
           "第 " +
             seq.step +
@@ -733,9 +914,14 @@ export function createBackground(
             money(p.daily) +
             "，后台已停止。",
         );
-      if (p.total !== undefined && state.spent + cost > p.total)
+      }
+      if (p.total !== undefined && state.spent + cost > p.total) {
+        entry.reason = totalMessage;
         return stop(totalMessage);
+      }
       if (log.today + cost > p.daily) {
+        entry.reason = "今日剩余额度不足";
+        s.completed = t;
         waitForBudget(now);
         return;
       }
@@ -743,8 +929,13 @@ export function createBackground(
       let plan;
       try {
         plan = planOrder(book, seconds(), side, limits, principal);
-      } catch {
-        set({ message: "本场盘口、最小份数或限价条件未满足，暂不下单" });
+      } catch (error) {
+        healthy(s, "book");
+        entry.reason =
+          error instanceof OrderCondition
+            ? error.message
+            : "最小份数、金额或盘口条件未满足";
+        set({ message: entry.reason });
         return;
       }
       const order: OrderIntent = {
@@ -788,7 +979,7 @@ export function createBackground(
       guard();
       checkIntent(order, book, seconds());
       set({ message: "正在复查并提交第 " + seq.step + " 笔" });
-      dispatching = true;
+      entry.reason = "正在复查账户、地区和盘口";
       const result = await execute(w, order, guard, s.country, {
         region: async () => {
           // Keep a concurrent denial visible even if the SDK normalizes
@@ -821,6 +1012,10 @@ export function createBackground(
             const issue = openingIssue(s.country, w);
             requirePermission(!issue, issue);
             s.attempted = t;
+            s.fault = undefined;
+            s.probeAfter = undefined;
+            entry!.status = "attempted";
+            entry!.reason = "已进入预留流程，请核对提交记录";
             s.failures = 0;
             // The cumulative charge must survive a crash between SQLite
             // commit and response. Never post a claim before this succeeds.
@@ -861,6 +1056,9 @@ export function createBackground(
       check(s);
       s.completed = t;
       const assumed = isUncertainReceipt(result.status);
+      entry.reason = assumed
+        ? "回执未确认，按已成交计算，不重复下单"
+        : receiptLabels[result.status];
       if (result.status !== "matched" && !assumed) {
         notify("trade", "自动订单未成交，本场不重试");
         const reason = receiptLabels[result.status] || "订单未确认";
@@ -894,7 +1092,7 @@ export function createBackground(
       if (p.total !== undefined && state.spent >= p.total)
         return stop("本场含费预留已达累计上限，后台已停止。请核对平台记录。");
       if (expired(s)) return releaseGrant(expiryMessage);
-      if (invalidGrant(s))
+      if (e instanceof InvalidSession || invalidGrant(s))
         return releaseGrant("交易会话已失效，等待原账户重新授权。");
 
       const denial = openingIssue(s.country, w);
@@ -904,47 +1102,130 @@ export function createBackground(
         e instanceof PermissionFailure ||
         e instanceof RegionError ||
         !!denial;
-      if (!permission && !claiming && e instanceof QuoteUnavailable) {
-        if (e.skipSlot) s.completed = t;
-        s.failures++;
-        set({
-          waiting: "network",
-          message: e.message + (e.skipSlot ? "，跳过本场。" : "，等待新报价。"),
-        });
+      const attempted = s.attempted === t;
+      const limited =
+        e instanceof WalletRateLimit ||
+        (countryFailure instanceof NetworkPause && countryFailure.rateLimited);
+      const closing = seconds() - t >= 55;
+      if (
+        entry &&
+        closing &&
+        !attempted &&
+        !permission &&
+        !limited &&
+        e instanceof LocalFailure
+      ) {
+        entry.reason = "核验完成时已过 55 秒";
+        set({ message: entry.reason + "，跳过本场。" });
         return;
       }
+      if (!permission && !attempted && !limited) {
+        if (e instanceof OrderCondition) {
+          healthy(s, "book");
+          if (entry) entry.reason = "提交前复查时" + e.message;
+          set({ message: "提交前复查时" + e.message });
+          return;
+        }
+        if (e instanceof QuoteUnavailable || e instanceof QuoteExpired) {
+          if (entry) entry.reason = e.message;
+          if (e instanceof QuoteUnavailable && e.skipSlot) {
+            s.completed = t;
+            if (s.fault === "book") s.probeAfter = t + 355;
+            set({ message: e.message + "，跳过本场。" });
+          } else
+            failedRead(
+              s,
+              "book",
+              e.message + (closing ? "，已过本场窗口。" : "，等待新报价。"),
+            );
+          return;
+        }
+        if (e instanceof NetworkPause && !e.rateLimited) {
+          const stage = countryFailure ? "country" : "wallet";
+          if (entry) entry.reason = interruptions[stage];
+          failedRead(s, stage, interruptions[stage]);
+          return;
+        }
+        if (checkingLedger) {
+          if (entry) entry.reason = "无法读取交易记录或档位";
+          failedRead(s, "ledger", "无法读取交易记录或档位，等待自动复查。");
+          return;
+        }
+      }
       // Only a verified, freshly read balance can stop the run.
-      if (!permission && e instanceof InsufficientFunds)
+      if (!permission && e instanceof InsufficientFunds) {
+        if (entry) entry.reason = "可用余额不足";
         return stop("可用余额不足，后台已停止。");
+      }
       if (claiming && !reserved) notify("alert", "预留结果未确认，本场不重试");
-      if (dispatching) s.completed = t;
-      s.failures++;
-      const detail = message(
-        countryFailure ?? e,
-        denial || "网络或账户核验暂不可用",
-      );
-      set({
-        waiting: permission ? "permission" : "network",
-        message:
-          claiming && !reserved
-            ? "预留结果未确认，保留本次额度，本场不重试，等待下一场核验。"
-            : aborted && quoteFailure && !permission
-              ? quoteFailure.message +
-                "，本场未发送，保留预留额度，等待下一场。"
-              : detail +
-                (dispatching
-                  ? "，跳过本场，等待下一场重新核验。"
-                  : "，等待自动复查。"),
-      });
+      if (entry || attempted) s.completed = t;
+      const detail = limited
+        ? "账户或地区接口请求受限（HTTP 429）"
+        : message(
+            countryFailure ?? e,
+            denial ||
+              (closing ? "核验完成时已过 55 秒" : "账户或提交前核验未通过"),
+          );
+      const reason =
+        claiming && !reserved
+          ? "预留结果未确认，保留本次额度，本场不重试，等待下一场核验。"
+          : aborted && quoteFailure && !permission
+            ? quoteFailure.message + "，本场未发送，保留预留额度，等待下一场。"
+            : (aborted ? "本场未发送，" : "") +
+              detail +
+              (entry ? "，跳过本场，等待下一场重新核验。" : "，等待自动复查。");
+      if (entry) entry.reason = reason;
+      if (permission) {
+        s.probeAfter = undefined;
+        set({ waiting: "permission", message: reason });
+      } else if (limited) {
+        failedRead(
+          s,
+          e instanceof WalletRateLimit ? "wallet" : "country",
+          reason,
+        );
+        s.probeAfter = t + 355;
+      } else if (e instanceof ReservationDeclined) {
+        set({ message: reason });
+      } else if (
+        aborted &&
+        (e instanceof OrderCondition || e instanceof QuoteExpired)
+      ) {
+        const detail = e.message + "，本场未发送，保留预留额度，等待下一场。";
+        if (entry) entry.reason = detail;
+        set({ message: detail });
+      } else if (attempted) {
+        const stage = !aborted
+          ? "ledger"
+          : countryFailure
+            ? "country"
+            : quoteFailure
+              ? "book"
+              : "wallet";
+        failedRead(s, stage, reason);
+        // A ledger read cannot prove that an ambiguous submission succeeded.
+        if (!aborted) s.probeAfter = undefined;
+        else if (quoteFailure?.skipSlot) s.probeAfter = t + 355;
+      } else {
+        failedRead(s, "wallet", reason);
+        // Unexpected SDK errors consume this window. Retry only a read later.
+        s.probeAfter = Math.max(t + 90, seconds() + 30);
+      }
     } finally {
       busy = false;
-      if (session === s) schedule(s);
+      if (session === s) {
+        if (entry) {
+          entry.at = Math.max(entry.at, seconds());
+          if (s.completed === t || s.attempted === t || seconds() >= t + 55)
+            history.finish();
+        }
+        schedule(s);
+      }
     }
   }
   function updateProgress(log: Ledger) {
     const seq = log.sequence;
     ensure(seq, "无法读取自动交易进度");
-    ensure(seq.status !== "locked", sequenceNote(seq));
     set({
       today: log.today,
       step: seq.status === "ready" ? seq.step : undefined,
@@ -1015,6 +1296,7 @@ export function createBackground(
     // network and ledger checks and start at a future opening, never mid-slot.
     async function retry(sessionKey: Hex) {
       if (generation !== id) return;
+      nextCheck = undefined;
       if (end <= seconds() + 10) return releaseGrant(expiryMessage);
       let candidate: Active | undefined;
       try {
@@ -1111,16 +1393,21 @@ export function createBackground(
             : "服务恢复中，暂时无法核验行情、账户、存储或账本，将自动重试。",
         });
         const delay = Math.min(30_000, 2500 * 2 ** Math.min(4, failures++));
+        expectProgress(delay);
         timer = setTimeout(() => void retry(sessionKey), delay);
         timer.unref?.();
       }
     }
+    expectProgress(0);
     timer = setTimeout(() => void retry(key), 0);
     timer.unref?.();
   }
   const saved = runtime?.load();
   if (saved !== null && saved !== undefined) restore(parseRun(saved));
   return {
+    get healthy() {
+      return performance.now() < loopDeadline;
+    },
     get active() {
       return (
         !!renewal ||
@@ -1134,6 +1421,7 @@ export function createBackground(
       shuttingDown = true;
       if (pendingWrite) invalidateGrant();
       dispose();
+      history.finish("服务重启，未完成本场核验");
       clearTimeout(pendingWrite);
       ensure(!pendingWrite, "服务器未能清理恢复记录，请检查存储");
     },

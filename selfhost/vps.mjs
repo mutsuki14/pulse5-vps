@@ -36,6 +36,13 @@ async function start() {
     join(process.env.CREDENTIALS_DIRECTORY || "/etc/pulse5", "recovery.key"),
   );
   const execution = vault("execution");
+  // Diagnostics are optional. An unreadable history must not block recovery.
+  let history;
+  try {
+    history = vault("openings");
+  } catch {
+    console.error("开局诊断暂时仅保留在内存中。");
+  }
   const push = createPushPlus(vault("pushplus"));
   const since = Math.floor(Date.now() / 1000);
   async function manage(input, update = false) {
@@ -58,6 +65,9 @@ async function start() {
       () => ({
         get active() {
           return controller?.active ?? true;
+        },
+        get healthy() {
+          return controller?.healthy ?? true;
         },
         stop() {
           controller?.stop();
@@ -101,6 +111,7 @@ async function start() {
     {},
     {
       load: execution.load,
+      history,
       save(data) {
         if (data !== null && existsSync(stopFile)) throw Error("Stop pending");
         execution.save(data);

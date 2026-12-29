@@ -186,6 +186,7 @@ async function handle(req, env, ctx) {
     return fail(403);
   const db = env.DB;
   if (path === "/_pulse/health" && req.method === "GET") {
+    if (env.BACKGROUND?.healthy === false) return fail(503);
     const row = await db
       .prepare(
         "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('pulse_state','pulse_rounds','pulse_gemini','pulse_reviews','pulse_review_slots','pulse_live_orders')",

@@ -80,6 +80,11 @@ export class UnknownExecution extends Error {
 }
 class WalletError extends Error {}
 export class InvalidSession extends WalletError {}
+export class WalletRateLimit extends WalletError {
+  constructor() {
+    super("CLOB 账户查询受限（HTTP 429）");
+  }
+}
 function check(value: unknown, message = "钱包核验未通过"): asserts value {
   if (!value) throw new WalletError(message);
 }
@@ -87,10 +92,18 @@ function safe(e: unknown, fallback: string): never {
   if (e instanceof WalletError || e instanceof UnknownExecution) throw e;
   throw new WalletError(fallback);
 }
+function rateLimited(error: unknown) {
+  return (
+    error instanceof RateLimitError ||
+    (error instanceof RequestRejectedError && error.status === 429)
+  );
+}
 // The SDK wraps fetch and pre-dispatch guard failures. A TransportError
 // alone can also mean a failed wallet check and is never enough to resume.
-function interruptedRead(error: unknown) {
-  if (error instanceof RateLimitError) return isTransientStatus(429);
+function interruptedRead(error: unknown, local: boolean) {
+  // The browser uses its existing reconnect cooldown. The daemon must not
+  // enter its short, same-opening retry loop after a rate limit.
+  if (rateLimited(error)) return !local;
   if (error instanceof RequestRejectedError)
     return !error.restriction && isTransientStatus(error.status);
   if (error instanceof NetworkPause) return true;
@@ -111,6 +124,89 @@ function interruptedRead(error: unknown) {
 const same = (a: unknown, b: string) =>
   typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const options = { retries: 0, timeout: 6000 };
+
+// The SDK's timeout ends when the transport returns response headers. Keep
+// the socket and body under one deadline, even during login and order POST.
+// Return the complete response to the SDK so its own validation still runs.
+async function walletFetch(request: Request, closed: AbortSignal) {
+  const deadline = new AbortController();
+  const read = request.method === "GET";
+  // Stop cancels reads. Once a POST was dispatched, preserve its chance of
+  // returning a definitive receipt, bounded by the same transport deadline.
+  const signal = AbortSignal.any(
+    read
+      ? [request.signal, closed, deadline.signal]
+      : [request.signal, deadline.signal],
+  );
+  // Leave time for the SDK to handle a read deadline before its own timer.
+  const timer = setTimeout(
+    () => deadline.abort(new DOMException("Wallet timeout", "TimeoutError")),
+    read ? options.timeout - 250 : 20_000,
+  );
+  try {
+    signal.throwIfAborted();
+    const response = await fetch(request, {
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal,
+    });
+    if (!response.body) return response;
+    // A definitive refusal must survive even if its error body never ends.
+    if ([401, 403, 429, 451].includes(response.status)) {
+      void response.body.cancel().catch(() => {});
+      return new Response(null, response);
+    }
+    const reader = response.body.getReader();
+    const cancel = () => void reader.cancel().catch(() => {});
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        signal.throwIfAborted();
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        size += value.byteLength;
+        check(size <= 4_000_000, "钱包接口响应过大");
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new Response(bytes, response);
+    } catch (error) {
+      cancel();
+      if (!response.ok) return new Response(null, response);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+  } catch (error) {
+    // Some fetch implementations reject a body read with AbortError even
+    // when the abort controller carries a more specific timeout reason.
+    if (deadline.signal.aborted) throw deadline.signal.reason;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function temporaryFetchFailure(error: unknown) {
+  if (error instanceof DOMException)
+    return error.name === "TimeoutError" || error.name === "NetworkError";
+  if (!(error instanceof TypeError)) return false;
+  const cause = error.cause as { code?: string } | undefined;
+  return !/CERT|TLS|SSL|ISSUER|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF_SIGNATURE/.test(
+    cause?.code ?? "",
+  );
+}
 const now = () => Math.floor(Date.now() / 1000);
 // Explicit Polygon allowlist from @polymarket/client 0.24.0 production.
 // Future exchange migrations fail closed until reviewed.
@@ -434,6 +530,7 @@ async function openWallet(
     validUntil: number | null = local?.validUntil ?? null;
   let trade: Trade | undefined, permit: Permit | undefined;
   let confirmation: AbortController | undefined;
+  const lifetime = new AbortController();
   const alive = () =>
     check(!closed && !local?.stop.aborted, "钱包已断开，请重新连接");
   const allowOpening = () =>
@@ -442,7 +539,6 @@ async function openWallet(
       closeOnly ? "该账户当前只允许平仓" : "未确认账户开仓权限",
     );
   const canPause = () =>
-    !local &&
     !closed &&
     closeOnly === false &&
     !trade?.dispatched &&
@@ -452,6 +548,7 @@ async function openWallet(
   function close() {
     if (closed) return;
     closed = true;
+    lifetime.abort();
     confirmation?.abort();
     ownerClient = admin = session = undefined;
     validUntil = null;
@@ -500,7 +597,10 @@ async function openWallet(
     try {
       return await run();
     } catch (e) {
-      if (automatic && canPause() && e instanceof NetworkPause) throw e;
+      // A daemon buy already owns a durable reservation. Only refresh() may
+      // expose a transient read as eligible for a same-opening preflight.
+      if (!local && automatic && canPause() && e instanceof NetworkPause)
+        throw e;
       safe(e, fallback);
     } finally {
       busy = false;
@@ -536,6 +636,7 @@ async function openWallet(
       await order.guard();
       alive();
       allowOpening();
+      request.signal.throwIfAborted();
       check(
         order === trade &&
           !order.dispatched &&
@@ -561,21 +662,14 @@ async function openWallet(
         "已阻止不受支持的钱包操作",
       );
     }
-    return fetch(request, {
-      redirect: "error",
-      credentials: "omit",
-      cache: "no-store",
-      referrerPolicy: "no-referrer",
-    }).catch((error: unknown) => {
+    return walletFetch(request, lifetime.signal).catch((error: unknown) => {
       // Only mark exceptions at the actual read boundary. TypeErrors in
       // signer code, arguments or response validation must remain hard errors.
       if (
         request.method === "GET" &&
         !order?.dispatched &&
         canPause() &&
-        (error instanceof TypeError ||
-          (error instanceof DOMException &&
-            (error.name === "TimeoutError" || error.name === "NetworkError")))
+        temporaryFetchFailure(error)
       )
         throw new NetworkPause();
       throw error;
@@ -724,7 +818,12 @@ async function openWallet(
           validUntil = null;
           throw new InvalidSession("本机会话已失效，请重新授权");
         }
-        if (req?.automated !== false && canPause() && interruptedRead(error))
+        if (local && !req && rateLimited(error)) throw new WalletRateLimit();
+        if (
+          req?.automated !== false &&
+          canPause() &&
+          interruptedRead(error, !!local)
+        )
           throw new NetworkPause();
         throw error;
       });
@@ -1021,7 +1120,7 @@ async function openWallet(
               return { status: "rejected" };
             throw new UnknownExecution();
           }
-          if (req.automated && canPause() && interruptedRead(error))
+          if (req.automated && canPause() && interruptedRead(error, !!local))
             throw new NetworkPause();
           throw error;
         } finally {

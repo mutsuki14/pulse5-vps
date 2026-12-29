@@ -7,7 +7,7 @@ import {
 } from "../shared/live-order";
 import { refreshingPreview } from "../shared/preview";
 import type { D1 } from "./db";
-import { collect } from "./collect";
+import { collect, settleHistory } from "./collect";
 import { decide } from "./decision";
 import { geminiOwner, geminiKey, hasGemini, manageGemini } from "./gemini";
 import { fetchQuote, fetchBars, fetchOfficial } from "./feed";
@@ -86,7 +86,6 @@ async function refresh(db: D1, owner: string, now: number) {
       .bind(now, +res.feedOk, tail, JSON.stringify(res.bars), owner)
       .run();
     if (!write.meta.changes) throw Error("Lease expired");
-    return { added: res.added, settled: res.settled, feedOk: res.feedOk };
   } catch (error) {
     await db
       .prepare(
@@ -97,6 +96,18 @@ async function refresh(db: D1, owner: string, now: number) {
     throw error;
   }
 }
+// The VPS can run with no dashboard and only poll during openings. Keep
+// updating history in that case, but never hold the candle lease for Gamma.
+const historyJobs = new WeakMap<D1, Promise<number | void>>();
+function updateHistory(db: D1, now: number) {
+  const active = historyJobs.get(db);
+  if (active) return active;
+  const work = settleHistory(db, now, lastArchive.t + 300)
+    .catch(() => console.warn("Historical settlement unavailable"))
+    .finally(() => historyJobs.delete(db));
+  historyJobs.set(db, work);
+  return work;
+}
 // Each isolate may disappear between requests. The update lease and last usable
 // bars live in D1. A second, overlapping page will read the same saved rows.
 export async function sync(db: D1, ctx: Context, scheduled = false) {
@@ -104,7 +115,9 @@ export async function sync(db: D1, ctx: Context, scheduled = false) {
   const meta = await cache(db);
   // Opening and review need prompt sampling. In between, avoid requesting a
   // new copy of the same candle on every client refresh.
-  const interval = now % 60 < 14 || refreshingPreview(now) ? 4 : 22;
+  const retryOpening = now - slot(now) < 55 && (!meta.ok || !meta.stored);
+  const interval =
+    retryOpening || now % 60 < 14 || refreshingPreview(now) ? 4 : 22;
   if (
     meta.lease > now ||
     (!scheduled &&
@@ -128,8 +141,15 @@ export async function sync(db: D1, ctx: Context, scheduled = false) {
   // Complete the write while this request is alive. Other clients holding
   // a valid snapshot can still read it instead of racing the collector.
   const job = refresh(db, owner, now);
-  ctx.waitUntil(job.catch(() => undefined));
-  await job;
+  // Register one lifetime promise per lease. A foreground opening only has
+  // to await the candle write, even though the worker keeps settling history.
+  const history = job.then(() => updateHistory(db, now));
+  ctx.waitUntil(history.catch(() => undefined));
+  // Cron callers expect to read any new results when their run completes.
+  // Their wait is outside the lease and cannot delay a live snapshot.
+  if (!scheduled && (now - slot(now) < 55 || refreshingPreview(now)))
+    await job;
+  else await history;
   return cache(db);
 }
 function positive(value: string | null) {

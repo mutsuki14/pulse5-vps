@@ -31,6 +31,15 @@ test("persists atomic isolated records across restarts and forgets a stopped run
   const data = { sessionKey: "mock-session-material", spent: 512 };
   assert.equal(run.load(), null);
   run.save(data);
+  const history = vault("openings");
+  history.save([{ reason: "mock-history" }]);
+  const historyPath = join(dir, "openings.enc");
+  assert.equal(readFileSync(historyPath).includes("mock-history"), false);
+  assert.deepEqual(openVault(dir, key)("openings").load(), [
+    { reason: "mock-history" },
+  ]);
+  writeFileSync(historyPath, readFileSync(path));
+  assert.throws(() => history.load());
   assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.equal(readFileSync(path).includes(data.sessionKey), false);
   assert.deepEqual(openVault(dir, key)("execution").load(), data);

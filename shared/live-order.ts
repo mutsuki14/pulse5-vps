@@ -161,6 +161,9 @@ export function validateBook(m: LiveMarket | undefined, now: number) {
   if (feeRate(m) === null) return "未能核验当前场次费率，暂停下单";
   return "";
 }
+// A price or depth change is safe to retry before the first claim.
+// Never confuse it with an invalid market identity or intent.
+export class OrderCondition extends Error {}
 export function planOrder(
   m: LiveMarket,
   now: number,
@@ -179,8 +182,15 @@ export function planOrder(
   const limit = Math.floor(l.limit / step) * step;
   if (!limit || limit >= 10000) throw Error("最高买价低于本场最小报价单位");
   const price = limit / 10000;
-  if (!b.asks.length || b.asks[0].price > price)
-    throw Error("卖盘为空或当前卖价超过上限");
+  if (!b.asks.length) throw new OrderCondition("当前卖盘为空");
+  if (b.asks[0].price > price)
+    throw new OrderCondition(
+      "最低卖价 " +
+        Math.round(b.asks[0].price * 10000) / 100 +
+        "¢ 超过买价上限 " +
+        limit / 100 +
+        "¢",
+    );
   // For exponent 1, taker fee <= notional * rate. Keep one extra cent for rounding.
   const amountCents =
     principalCents ?? Math.floor((l.cost - 1) / (1 + m.fee!.rate));
@@ -196,7 +206,8 @@ export function planOrder(
     estimate += spend / level.price;
     remaining -= spend;
   }
-  if (remaining > 1e-8) throw Error("限价内卖盘深度不足，跳过本次交易");
+  if (remaining > 1e-8)
+    throw new OrderCondition("限价内卖盘深度不足，跳过本次交易");
   return {
     price,
     shares,

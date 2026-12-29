@@ -333,3 +333,25 @@ test("a stale acknowledgement after token replacement cannot disable the new tok
   await valid;
   assert.match(s.status().lastResult, /已受理/);
 });
+
+test("only allows fixed read-stage alerts and never forwards extra details", async (t) => {
+  const { service, calls, tick } = fixture(t);
+  for (const name of [
+    "开局行情",
+    "交易记录",
+    "Polymarket 盘口",
+    "地区查询",
+    "账户核验",
+  ]) {
+    const text = name + "暂不可用，等待恢复";
+    service.notify("alert", text);
+    await tick(11000);
+    assert.ok(calls.at(-1)?.body.includes(text));
+    assert.ok(!calls.at(-1)?.body.includes("sensitive"));
+  }
+  assert.equal(calls.length, 5);
+  service.notify("alert", "开局行情暂不可用，等待恢复 sensitive");
+  await tick(11000);
+  assert.ok(!calls.at(-1)?.body.includes("sensitive"));
+  assert.ok(calls.at(-1)?.body.includes("请登录工作台核对"));
+});

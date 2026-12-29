@@ -718,10 +718,51 @@
 .pm-bg details[open] summary {
   margin-bottom: 6px;
 }
+.pm-openings {
+  min-width: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.pm-openings summary,
+.pm-opening-meta [data-status="checking"] {
+  color: var(--cyan);
+}
+.pm-openings .pm-scroll {
+  margin-top: 8px;
+  max-height: min(390px, 52vh);
+  scrollbar-width: thin;
+}
+.pm-openings li {
+  border-top: 1px solid var(--edge);
+  padding: 10px 4px;
+}
+.pm-opening-meta,
+.pm-opening-signal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.pm-opening-meta {
+  margin-bottom: 4px;
+}
+.pm-opening-meta [data-status="skipped"],
+.pm-openings .pm-note {
+  color: var(--gold);
+}
+.pm-opening-time {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--soft);
+}
 .pm-bg .pm-stop {
   min-height: 40px;
 }
 @media (max-width: 540px) {
+  .pm-opening-signal,
+  .pm-opening-time {
+    flex-basis: 100%;
+  }
   .pm-bg {
     padding: 14px;
   }

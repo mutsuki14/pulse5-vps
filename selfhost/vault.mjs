@@ -59,7 +59,7 @@ export function openVault(dir, credential) {
   const key = privateFile(credential, 32);
   if (key.length !== 32) throw Error("Invalid service credential");
   return function file(name) {
-    if (!["execution", "pushplus"].includes(name))
+    if (!["execution", "pushplus", "openings"].includes(name))
       throw Error("Unknown purpose");
     const path = join(dir, name + ".enc");
     const aad = Buffer.from("pulse5/linux/v1/" + name);

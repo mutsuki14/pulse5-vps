@@ -1,10 +1,10 @@
 import { onVps, vpsStop, publicVps } from "./lib/vps";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { CircleStop, Monitor, Radio } from "lucide-react";
-import type { LocalState } from "@shared/background";
+import type { LocalState, OpeningCheck } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
-import { dateTime, num } from "./ui";
+import { clock, dateTime, num, Side } from "./ui";
 import { isRunning } from "./lib/localBackground";
 
 const money = (x: number) => "$" + num(x / 100);
@@ -16,6 +16,75 @@ const captions = {
   running: "运行中",
   stopped: "已停止",
 };
+
+const checkLabels = {
+  checking: "核验中",
+  skipped: "已跳过",
+  attempted: "已尝试",
+};
+
+function OpeningHistory({
+  rows,
+  stale,
+}: {
+  rows: OpeningCheck[];
+  stale: boolean;
+}) {
+  // The desk clock ticks every second even when the diagnostics are closed.
+  const items = useMemo(
+    () =>
+      rows.map((r) => (
+        <li key={r.t}>
+          <div className="pm-opening-meta">
+            <b>{dateTime(r.t)}</b>
+            <span data-status={r.status}>{checkLabels[r.status]}</span>
+            <span className="pm-opening-signal">
+              <span>
+                {r.venue
+                  ? reviewLabel[r.venue]
+                  : "配置来源 " +
+                    (r.source === "auto" ? "自动选择" : reviewLabel[r.source])}
+                {" · "}
+                {labels[r.mode]}
+              </span>
+              {r.side && <Side value={r.side} />}
+            </span>
+            <span className="pm-opening-time">
+              核验 {r.checks} 轮 · 末次 +{r.at - r.t} 秒
+            </span>
+          </div>
+          <p>{r.reason}</p>
+        </li>
+      )),
+    [rows],
+  );
+  return (
+    <details className="pm-openings">
+      <summary>
+        开局诊断 · 最近 {rows.length} 场 · UTC+8{stale && " · 上次读取"}
+      </summary>
+      {stale && <p className="pm-note">连接中断，以下记录可能已过时。</p>}
+      {rows.length ? (
+        <>
+          <p className="pm-meta">
+            每场汇总核验轮数和最后结果。「已尝试」不代表订单已发送或成交，请核对本站提交记录和
+            Polymarket 持仓。
+          </p>
+          <ol
+            className="pm-scroll"
+            aria-label="按开局时间倒序排列"
+            tabIndex={0}
+          >
+            {items}
+          </ol>
+        </>
+      ) : (
+        <p className="pm-meta">暂无开局核验记录。</p>
+      )}
+    </details>
+  );
+}
+
 export function BackgroundPanel({
   state,
   failed,
@@ -90,6 +159,14 @@ export function BackgroundPanel({
             : state?.message}
         </span>
       </p>
+      {!failed &&
+        state?.phase === "running" &&
+        !state.pending &&
+        !!state.nextCheck && (
+          <p className="pm-meta">
+            下次检查 {clock(state.nextCheck, true)} · UTC+8
+          </p>
+        )}
       {vps && state?.executionCountry && (
         <p className="pm-meta">
           自动交易使用 VPS 出口 IP · 任务绑定地区 {state.executionCountry}
@@ -149,6 +226,9 @@ export function BackgroundPanel({
             </b>
           </div>
         </div>
+      )}
+      {state?.openings && (
+        <OpeningHistory rows={state.openings} stale={failed} />
       )}
       {p && (
         <details>

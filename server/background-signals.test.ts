@@ -5,6 +5,7 @@ import type { Source } from "../shared/api";
 import { backgroundSignal } from "./background-signals";
 import {
   fetchBars,
+  fetchOfficial,
   fetchQuote,
   fetchReferenceBars,
   fetchReferenceQuote,
@@ -127,17 +128,107 @@ it("runs Coinbase collection with no browser and freezes the opening across upda
   ).toEqual({ n: 2 });
 });
 
+it("publishes the opening and releases the lease while historical Gamma is blocked", async () => {
+  const { sync } = await import("./worker");
+  await sample("coinbase");
+  now = t + 307;
+  const blocked =
+    Promise.withResolvers<Awaited<ReturnType<typeof fetchOfficial>>>();
+  vi.mocked(fetchOfficial).mockReturnValueOnce(blocked.promise);
+  const pending: Promise<unknown>[] = [];
+  try {
+    expect((await sample("auto"))?.venue).toBe("coinbase");
+    expect(fetchReferenceBars).not.toHaveBeenCalled();
+    expect(fetchOfficial).toHaveBeenCalledWith([t]);
+    expect(
+      await db
+        .prepare("SELECT lease,ok,refreshed FROM pulse_state WHERE id=1")
+        .first(),
+    ).toEqual({ lease: 0, ok: 1, refreshed: now });
+    now += 5;
+    const state = await sync(db, { waitUntil: (job) => pending.push(job) });
+    expect(state.refreshed).toBe(now);
+    expect(fetchOfficial).toHaveBeenCalledTimes(1);
+  } finally {
+    blocked.resolve(new Map([[t, { side: 1, start: null, end: null }]]));
+    await Promise.all(pending);
+  }
+  expect(
+    await db
+      .prepare(
+        "SELECT json_extract(body,'$.official.side') side FROM pulse_rounds WHERE t=?",
+      )
+      .bind(t)
+      .first(),
+  ).toEqual({ side: 1 });
+});
+
+it.each([
+  { offset: 363, scheduled: false },
+  { offset: 308, scheduled: true },
+])(
+  "settles history before returning at +$offset for scheduled=$scheduled",
+  async ({ offset, scheduled }) => {
+    const { sync } = await import("./worker");
+    await sample("coinbase");
+    now = t + offset;
+    vi.mocked(fetchOfficial).mockResolvedValueOnce(
+      new Map([[t, { side: -1, start: null, end: null }]]),
+    );
+    await sync(db, { waitUntil() {} }, scheduled);
+    expect(fetchOfficial).toHaveBeenCalledWith([t]);
+    expect(
+      await db
+        .prepare(
+          "SELECT json_extract(body,'$.official.side') side FROM pulse_rounds WHERE t=?",
+        )
+        .bind(t)
+        .first(),
+    ).toEqual({ side: -1 });
+  },
+);
+
+it("recovers a missing closed minute using another Coinbase format before trying a backup", async () => {
+  vi.mocked(fetchBars).mockResolvedValueOnce(
+    bars().filter((b) => b.t !== t - 60),
+  );
+  expect((await sample("auto"))?.venue).toBe("coinbase");
+  expect(vi.mocked(fetchBars).mock.calls.map(([, , format]) => format)).toEqual(
+    ["recent", "closed"],
+  );
+  expect(fetchReferenceBars).not.toHaveBeenCalled();
+});
+
+it("retries failed Coinbase candles promptly after second 14 and reports the outage", async () => {
+  now = t + 17;
+  const report = vi.fn();
+  vi.mocked(fetchBars).mockResolvedValue([]);
+  expect(
+    await backgroundSignal(db, "coinbase", "base", now, report),
+  ).toBeNull();
+  expect(report).toHaveBeenCalledWith("unavailable", "coinbase");
+  vi.mocked(fetchBars).mockResolvedValue(bars());
+  now += 4;
+  expect((await sample("coinbase"))?.venue).toBe("coinbase");
+  expect(fetchReferenceBars).not.toHaveBeenCalled();
+});
+
 it("never switches an explicitly selected venue when its own quote is stale", async () => {
+  const report = vi.fn();
   vi.mocked(fetchReferenceQuote).mockResolvedValue({
     t: now - 21,
     price: 50_000,
   });
-  expect(await sample("gate")).toBeNull();
+  expect(await backgroundSignal(db, "gate", "base", now, report)).toBeNull();
+  expect(report).toHaveBeenLastCalledWith("stale", "gate");
   expect(fetchReferenceBars).toHaveBeenCalledTimes(1);
   expect(fetchReferenceBars).toHaveBeenCalledWith("gate");
   expect(fetchBars).not.toHaveBeenCalled();
   vi.mocked(fetchQuote).mockResolvedValue({ t: now - 21, price: 50_000 });
-  expect(await sample("coinbase")).toBeNull();
+  expect(
+    await backgroundSignal(db, "coinbase", "base", now, report),
+  ).toBeNull();
+  expect(report).toHaveBeenLastCalledWith("stale", "coinbase");
   expect(fetchReferenceBars).toHaveBeenCalledTimes(1);
 });
 
@@ -165,6 +256,7 @@ it("automatic mode falls back in priority order, pins the selected venue for the
 });
 
 it("does not choose a different venue for an abstaining mode, or trade backfill or a stale snapshot", async () => {
+  const report = vi.fn();
   await sample("coinbase");
   await db
     .prepare(
@@ -172,7 +264,8 @@ it("does not choose a different venue for an abstaining mode, or trade backfill 
     )
     .bind(t)
     .run();
-  expect(await sample("auto", "strict")).toBeNull();
+  expect(await backgroundSignal(db, "auto", "strict", now, report)).toBeNull();
+  expect(report).toHaveBeenLastCalledWith("abstain", "coinbase");
   expect(fetchReferenceBars).not.toHaveBeenCalled();
   expect((await sample("auto", "base"))?.venue).toBe("coinbase");
   await db
@@ -181,7 +274,8 @@ it("does not choose a different venue for an abstaining mode, or trade backfill 
     )
     .bind(t)
     .run();
-  expect(await sample("auto", "base")).toBeNull();
+  expect(await backgroundSignal(db, "auto", "base", now, report)).toBeNull();
+  expect(report).toHaveBeenLastCalledWith("stale", "coinbase");
   expect(fetchReferenceBars).not.toHaveBeenCalled();
   vi.mocked(fetchReferenceBars).mockResolvedValue(
     bars().filter((b) => b.t !== t - 60),
@@ -190,10 +284,12 @@ it("does not choose a different venue for an abstaining mode, or trade backfill 
 });
 
 it("waits for the primary before second 15 if it is healthy but has no usable history yet", async () => {
+  const report = vi.fn();
   vi.mocked(fetchBars).mockImplementation(async () =>
     bars().filter((b) => b.t !== t - 60),
   );
-  expect(await sample("auto")).toBeNull();
+  expect(await backgroundSignal(db, "auto", "base", now, report)).toBeNull();
+  expect(report).toHaveBeenCalledWith("pending", "coinbase");
   expect(fetchReferenceBars).not.toHaveBeenCalled();
   now = t + 15;
   expect((await sample("auto"))?.venue).toBe("kraken");

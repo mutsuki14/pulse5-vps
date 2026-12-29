@@ -9,7 +9,12 @@ import { createBackground } from "./background";
 import type { D1 } from "./db";
 import { fetchOfficial } from "./feed";
 import { region, RegionError } from "../client/src/lib/liveDesk";
-import { InvalidSession, UnknownExecution } from "../client/src/lib/liveWallet";
+import { NetworkPause } from "../client/src/lib/liveNetwork";
+import {
+  InvalidSession,
+  UnknownExecution,
+  WalletRateLimit,
+} from "../client/src/lib/liveWallet";
 import { walletTag } from "../client/src/lib/livePlan";
 
 vi.mock("./feed", () => ({ fetchOfficial: vi.fn() }));
@@ -17,6 +22,7 @@ vi.mock("./session-wallet", () => ({ createLocalSigner: vi.fn() }));
 vi.mock("./background-signals", () => ({ backgroundSignal: vi.fn() }));
 vi.mock("../client/src/lib/liveWallet", () => ({
   UnknownExecution: class UnknownExecution extends Error {},
+  WalletRateLimit: class WalletRateLimit extends Error {},
   InvalidSession: class InvalidSession extends Error {},
 }));
 
@@ -1693,4 +1699,359 @@ it.each([
   const store = await restartable();
   store.save({ ...store.load(), ...patch });
   expect(() => fixture("CA", store)).toThrow("任务恢复记录无效");
+});
+
+it.each(["wallet", "country"] as const)(
+  "retries only transient %s preflight reads before a reservation",
+  async (stage) => {
+    const runtime = runtimeFixture();
+    const f = fixture("CA", runtime);
+    await f.start();
+    const read = stage === "wallet" ? f.client.refresh : f.io.country;
+    read.mockRejectedValueOnce(new NetworkPause("private response"));
+    await advance(11);
+    const waiting = await f.status();
+    expect(waiting).toMatchObject({
+      waiting: "network",
+      spent: 0,
+      openings: [{ t: first, status: "checking", checks: 1 }],
+    });
+    expect(waiting.nextCheck).toBeLessThanOrEqual(first + 5);
+    expect(JSON.stringify(waiting)).not.toContain("private response");
+    expect(runtime.notify).toHaveBeenCalledWith(
+      "alert",
+      stage === "wallet"
+        ? "账户核验暂不可用，等待恢复"
+        : "地区查询暂不可用，等待恢复",
+    );
+    expect(await orders()).toHaveLength(0);
+    await advance(60);
+    expect(f.sent).toHaveBeenCalledOnce();
+    expect(await orders()).toMatchObject([{ t: first, status: "matched" }]);
+    expect((await f.status()).openings).toMatchObject([
+      { checks: 2, status: "attempted" },
+    ]);
+    expect((await f.status()).waiting).toBeUndefined();
+    f.engine.stop();
+  },
+);
+
+function coinbaseDown() {
+  const round = signal().round;
+  round.picks.normal = { side: -1, prior: 0, need: 0 };
+  return { venue: "coinbase" as const, round };
+}
+
+it("keeps the original Coinbase enhanced 60 cent cap through a brief change at recheck", async () => {
+  const f = fixture();
+  f.io.signal.mockResolvedValue(coinbaseDown());
+  const higher = quote(first + 2);
+  higher.down.asks[0].price = 0.61;
+  f.io.book
+    .mockResolvedValueOnce(quote(first + 2))
+    .mockResolvedValueOnce(higher);
+  await f.start({ source: "coinbase", mode: "normal", limit: 6000 });
+  await advance(11);
+  const state = await f.status();
+  expect(state.openings).toMatchObject([
+    {
+      t: first,
+      status: "checking",
+      mode: "normal",
+      venue: "coinbase",
+      side: -1,
+      reason: expect.stringMatching(/61¢.*60¢/),
+    },
+  ]);
+  expect(state.waiting).toBeUndefined();
+  expect(await orders()).toHaveLength(0);
+  await advance(60);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.buy.mock.calls[0][0]).toMatchObject({
+    assetId: "222",
+    maxPrice: 0.6,
+  });
+  expect(await orders()).toMatchObject([
+    { t: first, step: 1, status: "matched", side: -1 },
+  ]);
+  f.engine.stop();
+});
+
+it("persists an opening skip across restart, separately from the grant and ledger", async () => {
+  let rows: unknown;
+  const store = {
+    ...runtimeFixture(),
+    history: {
+      load: () => rows,
+      save: vi.fn((data: unknown) => {
+        rows = structuredClone(data);
+      }),
+    },
+  };
+  const f = fixture("CA", store);
+  f.io.signal.mockResolvedValue(coinbaseDown());
+  f.io.book.mockImplementation(async (now) => {
+    const book = quote(now);
+    book.down.asks[0].price = 0.61;
+    return book;
+  });
+  await f.start({ source: "coinbase", mode: "normal", limit: 6000 });
+  await advance(75);
+  f.engine.stop();
+  expect(store.history.save).toHaveBeenCalledOnce();
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  expect(store.load()).toBeNull();
+  const restart = fixture("CA", store);
+  const state = await restart.status();
+  expect(state.openings).toMatchObject([
+    {
+      t: first,
+      status: "skipped",
+      side: -1,
+      reason: expect.stringMatching(/61¢.*60¢/),
+    },
+  ]);
+  expect(state.openings![0].at).toBeLessThan(first + 55);
+  expect(JSON.stringify(rows)).not.toMatch(
+    /0x|stakes|address|token|wallet|owner|orderId|session/i,
+  );
+  expect(state.phase).toBe("idle");
+});
+
+it("clears a real feed outage on abstention, with no unrelated order or late alert", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  f.io.signal
+    .mockRejectedValueOnce(Error("sensitive request"))
+    .mockImplementation(async (_db, _s, _m, _n, report) => {
+      report?.("abstain", "gate");
+      return null;
+    });
+  await f.start();
+  await advance(11);
+  expect((await f.status()).waiting).toBe("network");
+  await advance(65);
+  const state = await f.status();
+  expect(state.waiting).toBeUndefined();
+  expect(state.openings).toMatchObject([
+    {
+      status: "skipped",
+      checks: 2,
+      reason: expect.stringContaining("策略观望"),
+    },
+  ]);
+  expect(JSON.stringify(state)).not.toContain("sensitive");
+  expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect(f.io.book).not.toHaveBeenCalled();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("probes only the failed public read after cutoff and never buys during recovery", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  f.io.book.mockImplementation(async (now) => {
+    if (now < first + 60) throw new MarketError("盘口已过期", true);
+    return quote(now);
+  });
+  await f.start();
+  await advance(68);
+  const state = await f.status();
+  expect(state.openings).toMatchObject([
+    { t: first, status: "skipped", reason: "盘口已过期" },
+  ]);
+  expect(state.waiting).toBe("network");
+  const count = f.io.signal.mock.calls.length;
+  const checked = f.client.refresh.mock.calls.length;
+  await advance(65);
+  expect(f.io.signal).toHaveBeenCalledTimes(count);
+  expect(f.client.refresh).toHaveBeenCalledTimes(checked);
+  expect((await f.status()).waiting).toBeUndefined();
+  expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+
+it("after two hours of outages checks the next opening at +2 and settles exactly once", async () => {
+  const f = fixture();
+  const target = first + 24 * 300;
+  f.io.signal.mockImplementation(async (_db, _src, _mode, at) => {
+    if (at < target) throw Error("offline");
+    return signal(slot(at));
+  });
+  await f.start();
+  await advance(target - begin + 1);
+  expect(f.sent).not.toHaveBeenCalled();
+  const attempts = f.io.signal.mock.calls.map((call) => call[3]);
+  for (let t = first; t < target; t += 300) {
+    const reads = attempts.filter((at) => slot(at) === t);
+    expect(reads[0]).toBe(t + 2);
+    expect(reads.length).toBeGreaterThanOrEqual(10);
+    expect(reads.at(-1)!).toBeLessThan(t + 55);
+  }
+  await advance(3);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ t: target, status: "matched" }]);
+  expect((await f.status()).waiting).toBeUndefined();
+  f.engine.stop();
+});
+
+it.each(["country", "wallet"] as const)(
+  "does not retry a %s rate limit even during a simultaneous quote outage",
+  async (stage) => {
+    const f = fixture();
+    await f.start();
+    f.io.book
+      .mockResolvedValueOnce(quote(first + 2))
+      .mockRejectedValueOnce(new MarketError("报价延迟", true));
+    if (stage === "country")
+      f.io.country.mockRejectedValueOnce(new NetworkPause("sensitive", true));
+    else f.client.refresh.mockRejectedValueOnce(new WalletRateLimit());
+    await advance(245);
+    expect((await f.status()).openings).toMatchObject([
+      {
+        t: first,
+        checks: 1,
+        status: "skipped",
+        reason: expect.stringContaining("429"),
+      },
+    ]);
+    expect(f.sent).not.toHaveBeenCalled();
+    expect(f.io.book).toHaveBeenCalledTimes(2);
+    await advance(80);
+    expect(await orders()).toMatchObject([
+      { t: first + 300, status: "matched" },
+    ]);
+    f.engine.stop();
+  },
+);
+
+it("never places an order after a delayed preflight crossed +55", async () => {
+  const f = fixture();
+  await f.start();
+  f.client.refresh.mockImplementationOnce(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 53000));
+  });
+  await advance(71);
+  expect(await orders()).toHaveLength(0);
+  expect(f.buy).not.toHaveBeenCalled();
+  expect((await f.status()).openings).toMatchObject([
+    { status: "skipped", reason: expect.stringContaining("55 秒") },
+  ]);
+  f.engine.stop();
+});
+
+it("reports a stuck read to the VPS watchdog without starting a second trader", async () => {
+  const f = fixture();
+  const pending = Promise.withResolvers<LiveMarket>();
+  f.io.book.mockReturnValueOnce(pending.promise);
+  await f.start();
+  await advance(185);
+  expect(f.engine.healthy).toBe(true);
+  await advance(6);
+  expect(f.engine.healthy).toBe(false);
+  expect(f.io.book).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+  pending.resolve(quote(first + 3));
+  await advance(30);
+  expect(f.engine.healthy).toBe(true);
+  expect(await orders()).toHaveLength(0);
+});
+
+it("an unavailable history does not block trading and long healthy waits do not trip the watchdog", async () => {
+  const fail = () => {
+    throw Error("bad history");
+  };
+  const f = fixture("CA", {
+    ...runtimeFixture(),
+    history: { load: fail, save: fail },
+  });
+  await f.start();
+  await advance(8 * 3600);
+  expect(f.engine.healthy).toBe(true);
+  expect(f.sent).toHaveBeenCalledOnce();
+  const state = await f.status();
+  expect(state.openings).toHaveLength(72);
+  expect(state.openings![0]).toMatchObject({
+    status: "skipped",
+    reason: expect.stringContaining("官方结果"),
+  });
+  expect(state.openings!.at(-1)!.t).toBe(first + 24 * 300);
+  expect(state.waiting).toBeUndefined();
+  f.engine.stop();
+});
+
+it.each(["country", "wallet"] as const)(
+  "discards a quote that aged during a slow %s read before reserving",
+  async (stage) => {
+    const f = fixture();
+    await f.start();
+    const slow = () =>
+      new Promise<void>((resolve) => setTimeout(resolve, 5000));
+    if (stage === "country")
+      f.io.country.mockImplementationOnce(async () => {
+        await slow();
+        return "CA";
+      });
+    else f.client.refresh.mockImplementationOnce(slow);
+    await advance(16);
+    expect((await f.status()).openings).toMatchObject([
+      { status: "checking", reason: expect.stringContaining("盘口已过期") },
+    ]);
+    expect(await orders()).toHaveLength(0);
+    await advance(20);
+    expect((await f.status()).openings).toMatchObject([
+      { checks: 2, status: "attempted" },
+    ]);
+    expect(f.sent).toHaveBeenCalledOnce();
+    expect(await orders()).toHaveLength(1);
+    f.engine.stop();
+  },
+);
+it("does not announce recovery on a rate limit and checks again after the next abstention", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start();
+  f.client.refresh
+    .mockRejectedValueOnce(new NetworkPause())
+    .mockRejectedValueOnce(new WalletRateLimit());
+  await advance(70);
+  expect(store.notify).not.toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect((await f.status()).waiting).toBe("network");
+  f.io.signal.mockImplementation(async (_db, _src, _m, _n, report) => {
+    report?.("abstain", "gate");
+    return null;
+  });
+  await advance(320);
+  expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect((await f.status()).waiting).toBeUndefined();
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+it("does not clear a post-reservation region outage with a ledger read", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start();
+  f.io.country
+    .mockResolvedValueOnce("CA")
+    .mockRejectedValue(new NetworkPause());
+  await advance(100);
+  expect(store.notify).toHaveBeenCalledWith(
+    "alert",
+    "地区查询暂不可用，等待恢复",
+  );
+  expect(store.notify).not.toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect(await orders()).toMatchObject([{ t: first, status: "aborted" }]);
+  expect((await f.status()).openings).toMatchObject([
+    { status: "attempted", reason: expect.stringContaining("未发送") },
+  ]);
+  f.io.country.mockResolvedValue("CA");
+  await advance(60);
+  expect(store.notify).toHaveBeenCalledWith("service", "交易核验已恢复");
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
 });
