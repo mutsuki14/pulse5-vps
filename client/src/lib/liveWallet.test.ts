@@ -1226,3 +1226,109 @@ test("read failures are never non-fill evidence and rate limits stop polling", a
   }
   end();
 });
+
+test("only local sessions can watch authenticated IDs, using one SDK stream across reconnects", async () => {
+  const { data, grant, ownerWallet, validUntil } = await externalGrant();
+  expect(ownerWallet.watchUser).toBeUndefined();
+  ownerWallet.close();
+  const client = await grant.connect(validUntil);
+  const before = data.paths.length;
+  const sockets: Socket[] = [];
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = 0;
+    authenticated = false;
+    constructor(readonly url: string) {
+      super();
+      sockets.push(this);
+    }
+    send(message: string) {
+      if (message === "PING") return;
+      const frame = JSON.parse(message);
+      this.authenticated =
+        frame.type === "user" && frame.auth?.apiKey === token;
+    }
+    open() {
+      this.readyState = Socket.OPEN;
+      this.dispatchEvent(new Event("open"));
+    }
+    close() {
+      this.readyState = Socket.CLOSED;
+      this.dispatchEvent(new Event("close"));
+    }
+    emit(events: unknown[]) {
+      this.dispatchEvent(
+        new MessageEvent("message", { data: JSON.stringify(events) }),
+      );
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  vi.useFakeTimers();
+  const order = {
+    event_type: "order",
+    type: "UPDATE",
+    id: orderId,
+    owner: token,
+    order_owner: token,
+    maker_address: wallet,
+    market: condition,
+    asset_id: outcome,
+    side: "BUY",
+    original_size: "6",
+    size_matched: "6",
+    price: "0.5",
+    timestamp: "1730000000000",
+  };
+  const trade = {
+    ...fill,
+    id: condition,
+    event_type: "trade",
+    type: "TRADE",
+    trade_owner: token,
+    taker_order_id: "0x" + "11".repeat(32),
+    timestamp: "1730000000000",
+  };
+  const onOrder = vi.fn().mockRejectedValueOnce(new Error("observer failed"));
+  const onState = vi.fn();
+  const stop = client.watchUser!(onOrder, onState);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sockets[0].url).toBe(
+    "wss://ws-subscriptions-clob.polymarket.com/ws/user",
+  );
+  sockets[0].open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sockets[0].authenticated).toBe(true);
+  expect(onState.mock.calls).toEqual([["connecting"], ["connected"]]);
+  sockets[0].emit([
+    { ...order, owner: "other" },
+    { ...order, order_owner: "other" },
+    { ...order, maker_address: owner },
+    { ...order, id: orderId + "a" },
+    { ...trade, trade_owner: "other" },
+    { ...trade, owner: "other" },
+    { ...trade, trader_side: "MAKER" },
+    { ...trade, taker_order_id: token },
+    order,
+    trade,
+  ]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onOrder.mock.calls).toEqual([[orderId], [trade.taker_order_id]]);
+  sockets[0].close();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(sockets).toHaveLength(2);
+  sockets[1].open();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sockets[1].authenticated).toBe(true);
+  sockets[1].emit([order]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onOrder).toHaveBeenCalledTimes(3);
+  grant.close();
+  stop();
+  await vi.advanceTimersByTimeAsync(60000);
+  expect(sockets[1].readyState).toBe(Socket.CLOSED);
+  expect(sockets).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(data.paths).toHaveLength(before);
+  expect(data.posted).toHaveLength(0);
+});

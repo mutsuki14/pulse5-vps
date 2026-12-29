@@ -90,7 +90,22 @@ export type OpeningCheck = {
   sentAt?: number;
   technical?: boolean;
 };
+export type ClockMetrics = {
+  // Signed server minus VPS estimate. /time is only precise to one second.
+  offsetMs?: number;
+  uncertaintyMs?: number;
+  rttMs?: number;
+  wallJumpMs?: number;
+  scheduling?: {
+    slot: number;
+    delayMs: number;
+    p95Ms: number;
+    count: number;
+    sustained: boolean;
+  };
+};
 export type HealthItem = {
+  clock?: ClockMetrics;
   key:
     | "signal"
     | "ledger"
@@ -124,6 +139,11 @@ export type LocalState = {
   stream?: { connected: boolean; fresh: boolean; at?: number; t?: number };
   warmAt?: number;
   reconciliation?: string;
+  userStream?: {
+    status: "connecting" | "connected" | "retrying" | "unavailable";
+    checkedAt?: number;
+  };
+  pricePollMs?: number;
   openings?: OpeningCheck[];
   nextCheck?: number;
   session?: string;

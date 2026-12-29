@@ -56,6 +56,8 @@ import { createMarketStream } from "./market-stream";
 import { warmSignalFeed } from "./prewarm";
 import { reconcile } from "./reconcile";
 import { watchReceipt } from "./watch-receipt";
+import { createTimeMonitor } from "./time-monitor";
+import { priceCadence } from "./price-cadence";
 import {
   readReservation,
   validReservation,
@@ -112,13 +114,21 @@ type Active = {
   expiresMono: number;
   client?: LiveWallet;
   stream?: ReturnType<typeof createMarketStream>;
-  monitor?: () => void;
+  monitor?: ReturnType<typeof watchReceipt>;
+  watchedId?: string;
+  userStream?: LocalState["userStream"];
+  stopUser?: () => void;
+  earlyReceipts?: Set<string>;
   trace?: OpeningTrace;
   firstBook?: AbortController;
   priceWatch?: {
     t: number;
     side: 1 | -1;
     after: number;
+    ask?: number;
+    fullAt: number;
+    principal: number;
+    slow?: boolean;
     queued?: { price: number; at: number };
   };
   opening?: { t: number; venue: ReviewVenue; side: 1 | -1 };
@@ -185,6 +195,7 @@ type EventKind = "service" | "trade" | "alert";
 export interface BackgroundRuntime {
   allowSigner: boolean;
   prewarm?: boolean;
+  clock?: boolean;
   history?: HistoryStore;
   load(): unknown;
   save(data: object | null): void;
@@ -277,6 +288,7 @@ export function createBackground(
   const io = { ...deps, ...overrides };
   const health = new RunHealth();
   const history = new OpeningHistory(runtime?.history);
+  const clock = runtime?.clock ? createTimeMonitor(notify) : undefined;
   function prepareWindow(plan: LocalPlan, confirmed: boolean) {
     if (!plan.late) return;
     try {
@@ -425,12 +437,15 @@ export function createBackground(
       ...state,
       pending: busy,
       stream,
+      userStream: session?.userStream,
+      pricePollMs: session && pollInterval(session, seconds()),
       health: health.snapshot(
         stream,
         nextCheck,
         loopDeadline,
         busy,
         session?.faults,
+        clock?.snapshot(),
       ),
       openings: history.list().map((row) => {
         if (!runtime?.prewarm && row.speed) {
@@ -472,10 +487,13 @@ export function createBackground(
     clearTimeout(expiry);
     const old = session;
     session = undefined;
+    clock?.stop();
     if (old) {
       old.sessionKey = undefined;
       old.trace?.close();
       old.firstBook?.abort();
+      old.earlyReceipts = undefined;
+      old.stopUser?.();
       old.signer.close();
       if (old.monitor)
         state.reconciliation =
@@ -856,6 +874,30 @@ export function createBackground(
       ? { balance: client.balance, balanceAt: seconds() }
       : {};
   }
+  function pollInterval(s: Active, now: number) {
+    const watch = s.priceWatch,
+      p = state.plan;
+    if (
+      !runtime?.prewarm ||
+      !p ||
+      !watch ||
+      !watch.ask ||
+      s.completed === watch.t ||
+      s.attempted === watch.t ||
+      state.paused ||
+      state.resumeAt ||
+      state.waiting ||
+      s.failures ||
+      s.faults?.size ||
+      now < watch.t + 2 ||
+      now >= watch.t + (p.late?.until ?? openingEnd)
+    )
+      return;
+    return Math.max(
+      watch.slow ? 2500 : 0,
+      priceCadence(p, now - watch.t, watch.ask),
+    );
+  }
   function mayWake(s: Active, t: number, price: number | undefined) {
     const p = state.plan,
       now = seconds();
@@ -868,6 +910,7 @@ export function createBackground(
       state.phase === "running" &&
       !state.waiting &&
       !s.failures &&
+      !s.faults?.size &&
       s.attempted !== t &&
       s.completed !== t &&
       now >= t + 2 &&
@@ -901,6 +944,31 @@ export function createBackground(
     priceTimer.unref?.();
   }
   function activate(s: Active) {
+    clock?.start();
+    if (runtime?.prewarm && s.client?.watchUser) {
+      const channel: NonNullable<LocalState["userStream"]> = {
+        status: "connecting",
+      };
+      s.userStream = channel;
+      try {
+        s.stopUser = s.client.watchUser(
+          (id) => {
+            if (session !== s || !/^0x[0-9a-f]{64}$/i.test(id)) return;
+            const key = id.toLowerCase();
+            if (key === s.watchedId) wakeReceipt(s);
+            // A user event can arrive before the order POST returns. Remember
+            // IDs only during that dispatch, never infer a missing response ID.
+            else if (s.earlyReceipts && s.earlyReceipts.size < 16)
+              s.earlyReceipts.add(key);
+          },
+          (status) => {
+            if (session === s) channel.status = status;
+          },
+        );
+      } catch {
+        channel.status = "unavailable";
+      }
+    }
     if (!runtime?.prewarm || (overrides.book && !overrides.stream)) return;
     // Coalesce a burst to one wake-up, never an order. Discard it when the
     // selected side leaves the band or the active slot or session changes.
@@ -934,9 +1002,13 @@ export function createBackground(
       },
     );
   }
+  function wakeReceipt(s: Active) {
+    if (s.monitor?.wake() && s.userStream) s.userStream.checkedAt = seconds();
+  }
   function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
     if (session !== s || !s.client) return;
     s.monitor?.();
+    s.watchedId = acknowledgedId?.toLowerCase();
     const label =
       new Date((t + OFFSET) * 1000)
         .toISOString()
@@ -948,6 +1020,7 @@ export function createBackground(
       (result) => {
         if (session !== s) return;
         s.monitor = undefined;
+        s.watchedId = undefined;
         if (result === "matched") {
           set({ reconciliation: label + "已核实成交" });
           notify("trade", "对账已确认成交，等待官方结算");
@@ -968,6 +1041,7 @@ export function createBackground(
         }
       },
     );
+    if (s.watchedId && s.earlyReceipts?.has(s.watchedId)) wakeReceipt(s);
   }
   function pause(input: Extract<LocalCommand, { op: "pause" }>) {
     const s = session;
@@ -1144,6 +1218,7 @@ export function createBackground(
   // block abstention or ledger failure on this optional, cancellable read.
   function beginBook(s: Active) {
     const start = performance.now();
+    let reported = false;
     const controller = (s.firstBook = new AbortController());
     const result = readBook(controller.signal).then(
       (value) => ({
@@ -1161,7 +1236,9 @@ export function createBackground(
           !state.paused && !controller.signal.aborted,
           "已取消本场首份盘口核验",
         );
-        health.result("book", "value" in response, Math.round(response.ms));
+        if (!reported)
+          health.result("book", "value" in response, Math.round(response.ms));
+        reported = true;
         if ("error" in response) throw response.error;
         const elapsed = Date.now() / 1000 - response.at;
         if (
@@ -1308,7 +1385,7 @@ export function createBackground(
         now - t < 2
           ? (t + 2) * 1000 + margin - ms
           : Math.min(
-              s.failures >= 2 ? 5000 : 2500,
+              pollInterval(s, now) ?? (s.failures >= 2 ? 5000 : 2500),
               (t + (now - t < openingEnd ? openingEnd : until)) * 1000 +
                 50 -
                 ms,
@@ -1444,11 +1521,15 @@ export function createBackground(
       check(s);
       const p = state.plan!,
         w = s.client!;
+      const polling = pollInterval(s, now);
       const queued = s.priceWatch?.queued;
       const woke =
         queued && Date.now() - queued.at < 2500 && mayWake(s, t, queued.price);
       if (s.priceWatch?.t !== t || now >= cutoff) s.priceWatch = undefined;
-      else s.priceWatch.queued = undefined;
+      else {
+        s.priceWatch.queued = undefined;
+        s.priceWatch.ask = undefined;
+      }
       if (state.paused) {
         await pausedTick(s);
         return;
@@ -1497,15 +1578,64 @@ export function createBackground(
       if (now - t < 2) return;
       const trace = traceFor(s, t);
       trace.stopSampler();
+      clock?.opening(t);
       entry = history.begin(t, now, p);
       entry.speed = trace.data;
       if (
         runtime?.prewarm &&
-        entry.checks === 1 &&
+        (entry.checks === 1 || polling !== undefined) &&
         !s.faults?.size &&
         !state.waiting
       )
         firstBook = beginBook(s);
+      const prior = s.priceWatch;
+      // Accelerate public prices, not every upstream API. Between regular
+      // checks a negative book can only defer work. Any possible order must
+      // still pass a fresh strategy, ledger, age, budget and dispatch check.
+      if (
+        prior &&
+        firstBook &&
+        polling &&
+        !woke &&
+        performance.now() - prior.fullAt < 2500
+      ) {
+        prior.after = Date.now() + 500;
+        const sample = await firstBook.use();
+        check(s);
+        if (state.paused) return;
+        if (seconds() >= cutoff) {
+          cutoffResult(entry, "取得盘口时已过 " + until + " 秒");
+          return;
+        }
+        if (sample) {
+          const { value, ms, at } = sample;
+          try {
+            planOrder(
+              value,
+              seconds(),
+              prior.side,
+              {
+                cost: autoCost(prior.principal, value),
+                daily: p.daily,
+                limit: p.limit,
+                late: p.late,
+              },
+              prior.principal,
+            );
+          } catch (error) {
+            if (error instanceof OrderCondition) {
+              prior.ask = (prior.side === 1 ? value.up : value.down).asks[0]
+                ?.price;
+              prior.slow = ms >= 1000;
+              trace.book(value, prior.side, prior.principal, at);
+              history.quote(t, value, p, prior.side, ms);
+              entry.reason = error.message;
+              set({ message: entry.reason });
+              return;
+            }
+          }
+        }
+      }
       const previousSide = entry.side;
       const readStart = performance.now();
       if (woke) history.event(t, "收到实时价格提醒，重新核验");
@@ -1649,9 +1779,11 @@ export function createBackground(
       const principal = p.stakes[seq.step - 1];
       entry.reason = "正在核验 Polymarket 盘口";
       if (s.priceWatch?.t !== t || s.priceWatch.side !== side)
-        s.priceWatch = { t, side, after: 0 };
+        s.priceWatch = { t, side, after: 0, fullAt: readStart, principal };
       const watch = s.priceWatch;
-      watch.after = Date.now() + 1000;
+      watch.fullAt = readStart;
+      watch.principal = principal;
+      watch.after = Date.now() + 500;
       const quote = async (first = false) => {
         const prepared = first && firstBook ? await firstBook.use() : null;
         check(s);
@@ -1659,6 +1791,8 @@ export function createBackground(
         const start = performance.now();
         const current = prepared?.value ?? (await freshBook());
         if (session === s && !state.paused && seconds() < cutoff) {
+          watch.ask = (side === 1 ? current.up : current.down).asks[0]?.price;
+          watch.slow = (prepared?.ms ?? performance.now() - start) >= 1000;
           trace.book(
             current,
             side,
@@ -1933,6 +2067,7 @@ export function createBackground(
           dispatch: () => {
             trace.dispatch();
             history.dispatched(t);
+            if (s.stopUser) s.earlyReceipts = new Set();
           },
         },
       );
@@ -2126,6 +2261,7 @@ export function createBackground(
         fault(s, "wallet", Math.max(t + 90, seconds() + 30));
       }
     } finally {
+      s.earlyReceipts = undefined;
       firstBook?.cancel();
       busy = false;
       if (session === s) {
@@ -2376,13 +2512,11 @@ export function createBackground(
             : "任务已恢复，从下一场开始监测，不补发中断期间的订单。",
         });
         activate(candidate);
-        if (
-          lastOrder &&
-          log.rows.some(
-            (row) => row.t === lastOrder && isUncertainReceipt(row.status),
-          )
-        )
-          observeReceipt(candidate, lastOrder);
+        const pending = log.rows.find(
+          (row) => row.t === lastOrder && isUncertainReceipt(row.status),
+        );
+        if (pending)
+          observeReceipt(candidate, pending.t, pending.orderId ?? undefined);
         notify(
           "service",
           state.paused ? "后台已恢复，仍暂停新单" : "后台已恢复原任务",

@@ -482,6 +482,27 @@ export function BackgroundPanel({
           {" · UTC+8"}
         </p>
       )}
+      {vps && !failed && hot && state?.pricePollMs && (
+        <p className="pm-meta">盘口复查目标间隔 · {state.pricePollMs} ms</p>
+      )}
+      {vps && !failed && hot && state?.userStream && (
+        <p className="pm-meta">
+          账户回执 ·{" "}
+          {
+            {
+              connecting: "正在订阅",
+              connected: "已订阅",
+              retrying: "等待重连",
+              unavailable: "订阅不可用",
+            }[state.userStream.status]
+          }{" "}
+          · 保留 HTTP 定时对账
+          {state.userStream.checkedAt &&
+            " · 最近触发核验 " +
+              dateTime(state.userStream.checkedAt) +
+              " UTC+8"}
+        </p>
+      )}
       {state?.reconciliation && (
         <p className="pm-meta">
           订单对账{failed ? "（上次读取）" : ""} · {state.reconciliation}

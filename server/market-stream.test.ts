@@ -172,6 +172,24 @@ it("warms the next slot once and waits for post-open prices from both exact outc
   expect(wake).toHaveBeenCalledWith(T, 0.59, 0.41);
 });
 
+it("uses only prewarmed IDs to start both fresh books alongside Gamma at +2", async () => {
+  vi.setSystemTime((T - 20) * 1000);
+  await stream.warm(T);
+  sockets[0].open().receive(pair());
+  fetchPublic.mockClear();
+  vi.setSystemTime((T + 2) * 1000);
+  const pending = stream.book(T + 2);
+  expect(fetchPublic.mock.calls.map(([url]) => url)).toEqual([
+    "https://gamma-api.polymarket.com/events?slug=btc-updown-5m-" + T,
+    "https://clob.polymarket.com/book?token_id=" + ids[1],
+    "https://clob.polymarket.com/book?token_id=" + ids[0],
+  ]);
+  const market = await pending;
+  expect(market.up.asks[0].price).toBe(0.63);
+  expect(market.down.asks[0].price).toBe(0.63);
+  expect(fetchPublic).toHaveBeenCalledTimes(3);
+});
+
 it("supports price wakeups during the extension but never past +180", async () => {
   vi.setSystemTime((T + 179) * 1000);
   await stream.warm(T);
@@ -244,7 +262,7 @@ it("keeps observer and subscription alive after cancellation of a speculative HT
   abort.abort();
   await failed;
   expect(cancel).toHaveBeenCalledOnce();
-  expect(fetchPublic).toHaveBeenCalledTimes(2);
+  expect(fetchPublic).toHaveBeenCalledTimes(4); // warmup + three parallel reads
   expect(ws.close).not.toHaveBeenCalled();
   ws.receive(pair());
   expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
@@ -386,7 +404,14 @@ it("replaces mismatched prewarmed asset IDs with the newly verified live pair", 
   const old = sockets[0].open();
   old.receive(pair());
   ids = ["222", "223"];
-  await stream.book(T + 4);
+  const market = await stream.book(T + 4);
+  expect(market.up.assetId).toBe("223");
+  expect(market.down.assetId).toBe("222");
+  expect(
+    fetchPublic.mock.calls
+      .slice(2)
+      .map(([url]) => new URL(url).searchParams.get("token_id")),
+  ).toEqual(["113", "112", "223", "222"]);
   expect(old.close).toHaveBeenCalledOnce();
   expect(stream.status().fresh).toBe(false);
   const ws = sockets[1].open();

@@ -2232,14 +2232,14 @@ it("warms the next slot at -60 without reusing a balance or submitting before +2
   expect(book).not.toHaveBeenCalled();
   const count = f.client.refresh.mock.calls.length;
   const high = quote(first + 302);
-  high.up.asks[0].price = 0.51;
+  high.up.asks[0].price = 0.65;
   book.mockResolvedValueOnce(high);
   await advance(61.2);
   expect(book).toHaveBeenCalledOnce();
   expect(f.sent).not.toHaveBeenCalled();
   wake(first + 300, 0.5, 0.5);
   // The next price leaves the band before the queued check becomes due.
-  await advance(0.4);
+  await advance(0.1);
   expect(book).toHaveBeenCalledOnce();
   wake(first, 0.49, 0.5);
   wake(first + 300, 0.51, 0.45);
@@ -2652,7 +2652,7 @@ it("uses late in-band stream wakes only to recheck the selected side over HTTP",
   let wake: (t: number, up?: number, down?: number) => void = () => {};
   let available = false;
   const book = vi.fn(async (now: number) =>
-    ask(now, now < first + 55 ? 0.61 : available ? 0.55 : 0.49),
+    ask(now, now < first + 55 ? 0.71 : available ? 0.55 : 0.39),
   );
   const f = fixture(
     "CA",
@@ -2672,7 +2672,7 @@ it("uses late in-band stream wakes only to recheck the selected side over HTTP",
   );
   await f.start(extended());
   await advance(first - begin + 75);
-  // Align with the polling tick, then let the 1s price-wake cooldown elapse.
+  // Align with the 2s polling tick. In-range events can wake it earlier.
   await vi.advanceTimersToNextTimerAsync();
   await advance(1.1);
   const reads = book.mock.calls.length;
@@ -3002,14 +3002,14 @@ it.each(["busy", "cooldown"] as const)(
     await advance(first - begin + 2.2);
     expect(book).toHaveBeenCalledOnce();
     if (phase === "cooldown") {
-      pending.resolve(ask(first + 2, 0.62));
+      pending.resolve(ask(first + 2, 0.72));
       await advance(0.1);
     }
     for (let i = 0; i < 30; i++) wake(first, 0.51 + (i % 5) / 100, 0.43);
-    if (phase === "busy") pending.resolve(ask(first + 2, 0.63));
-    await advance(0.5);
+    if (phase === "busy") pending.resolve(ask(first + 2, 0.73));
+    await advance(0.1);
     expect(book).toHaveBeenCalledOnce();
-    await advance(0.6);
+    await advance(0.25);
     expect(f.sent).toHaveBeenCalledOnce();
     expect((await f.status()).openings?.[0]).toMatchObject({
       checks: 2,
@@ -3515,5 +3515,205 @@ it("does not enable early mode through a desktop or malformed plan", async () =>
     expect((await f.handle(input)).status).toBe(409);
     expect(f.sent).not.toHaveBeenCalled();
     f.engine.stop();
+  }
+});
+
+it("paces only public books near the cap and always rechecks strategy before reserving", async () => {
+  let price = 0.81;
+  const times: number[] = [];
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    {
+      prime: async () => {},
+      book: async (now) => {
+        times.push(Date.now() - first * 1000);
+        return ask(now, price);
+      },
+    },
+  );
+  await f.start(extended());
+  await advance(first - begin + 2.1);
+  for (const [next, delay] of [
+    [0.71, 3000],
+    [0.65, 2000],
+    [0.62, 1000],
+    [0.61, 500],
+  ]) {
+    expect((await f.status()).pricePollMs).toBe(delay);
+    price = next;
+    await advance(delay / 1000);
+  }
+  expect(times).toEqual([2000, 5000, 7000, 8000, 8500]);
+  const signals = f.io.signal.mock.calls.length;
+  await advance(0.5);
+  expect(f.io.signal).toHaveBeenCalledTimes(signals);
+  price = 0.59;
+  f.io.signal.mockResolvedValueOnce(null);
+  await advance(0.5);
+  expect(f.io.signal).toHaveBeenCalledTimes(signals + 1);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+it("an accelerated book read cannot overrun a rate limit or replay a slot", async () => {
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    { prime: async () => {} },
+  );
+  f.io.book
+    .mockResolvedValueOnce(ask(first + 2, 0.61))
+    .mockRejectedValueOnce(new MarketError("CLOB 请求频率过高（HTTP 429）"));
+  await f.start(extended());
+  await advance(first - begin + 180);
+  expect(f.io.book).toHaveBeenCalledTimes(2);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect((await f.status()).pricePollMs).toBeUndefined();
+  f.engine.stop();
+});
+it("slow quotes restore a conservative interval until a new healthy read", async () => {
+  const pending = Promise.withResolvers<LiveMarket>();
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    { prime: async () => {} },
+  );
+  f.io.book
+    .mockReturnValueOnce(pending.promise)
+    .mockImplementation(async (now) => ask(now, 0.61));
+  await f.start(extended());
+  await advance(first - begin + 3.5);
+  pending.resolve(ask(first + 3, 0.61));
+  await advance(0.1);
+  expect((await f.status()).pricePollMs).toBe(2500);
+  await advance(2.3);
+  expect(f.io.book).toHaveBeenCalledOnce();
+  await advance(0.2);
+  expect((await f.status()).pricePollMs).toBe(500);
+  f.engine.stop();
+});
+const orderHash = "0x" + "ab".repeat(32);
+function mockUser(f: ReturnType<typeof fixture>) {
+  let emit: (id: string) => void = () => {};
+  const stop = vi.fn();
+  const watchUser: NonNullable<LiveWallet["watchUser"]> = (onOrder, state) => {
+    emit = onOrder;
+    state("connected");
+    return stop;
+  };
+  Object.assign(f.client, { watchUser });
+  return { event: (id: string) => emit(id), stop };
+}
+it.each(["early", "paused", "no-id"] as const)(
+  "verified account hints are read-only and order-specific (%s)",
+  async (kind) => {
+    const reconcile = vi.fn(async () => "matched" as const);
+    const f = fixture(
+      "CA",
+      { ...runtimeFixture(), prewarm: true },
+      { prime: async () => {}, reconcile },
+    );
+    const ws = mockUser(f);
+    f.buy.mockImplementationOnce(async (_req, guard, dispatch) => {
+      await guard();
+      dispatch?.();
+      if (kind !== "paused") ws.event(orderHash);
+      expect(reconcile).not.toHaveBeenCalled();
+      return f.sent();
+    });
+    f.sent.mockResolvedValueOnce({
+      status: "submitted",
+      orderId: kind === "no-id" ? undefined : orderHash,
+    });
+    await f.start();
+    await advance(first - begin + 2.1);
+    expect(f.sent).toHaveBeenCalledOnce();
+    if (kind === "paused") {
+      await f.handle(hold);
+      ws.event("0x" + "cd".repeat(32));
+      await advance(0.2);
+      expect(reconcile).not.toHaveBeenCalled();
+    }
+    for (let i = 0; i < 40; i++) ws.event(orderHash.toUpperCase());
+    await advance(0.1);
+    const status = await f.status();
+    expect(status.userStream?.status).toBe("connected");
+    expect(JSON.stringify(status)).not.toContain(orderHash);
+    if (kind === "no-id") {
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(status.reconciliation).toContain("正在核对");
+    } else {
+      expect(reconcile).toHaveBeenCalledOnce();
+      expect(reconcile.mock.calls[0].at(-1)).toBe(orderHash);
+      expect(status.reconciliation).toContain("已核实成交");
+      expect(status.userStream?.checkedAt).toBe(first + 2);
+    }
+    f.engine.stop();
+    ws.event(orderHash);
+    await advance(61);
+    expect(reconcile).toHaveBeenCalledTimes(kind === "no-id" ? 0 : 1);
+    expect(ws.stop).toHaveBeenCalledOnce();
+    expect(await orders()).toHaveLength(1);
+  },
+);
+it("rejoins a persisted pending ID after restart and keeps HTTP polling if a subscription drops", async () => {
+  const store = { ...runtimeFixture(), prewarm: true };
+  const f = fixture("CA", store, { prime: async () => {} });
+  f.sent.mockResolvedValueOnce({ status: "submitted", orderId: orderHash });
+  await f.start();
+  await advance(first - begin + 2.1);
+  f.engine.shutdown();
+  const reconcile = vi.fn(async () => "pending" as const);
+  const g = fixture("CA", store, { prime: async () => {}, reconcile });
+  const ws = mockUser(g);
+  await advance(1);
+  await flushRecovery();
+  ws.event(orderHash);
+  await advance(0.1);
+  expect(reconcile).toHaveBeenCalledOnce();
+  expect(reconcile.mock.calls[0].at(-1)).toBe(orderHash);
+  await advance(61);
+  expect(reconcile).toHaveBeenCalledTimes(5);
+  expect(g.sent).not.toHaveBeenCalled();
+  g.engine.stop();
+});
+
+it("samples the VPS clock away from the opening without changing the dispatch time", async () => {
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true, clock: true },
+    { prime: async () => {} },
+  );
+  const http = vi.mocked(fetch);
+  http.mockImplementation(async () =>
+    Response.json(Math.floor(Date.now() / 1000) + 60),
+  );
+  try {
+    await f.start();
+    await advance(first - begin + 1.99);
+    expect(f.sent).not.toHaveBeenCalled();
+    await advance(0.11);
+    expect(f.sent).toHaveBeenCalledOnce();
+    expect(http).not.toHaveBeenCalled();
+    await advance(9);
+    expect(http).toHaveBeenCalledOnce();
+    expect(http.mock.calls[0][0]).toBe("https://clob.polymarket.com/time");
+    const state = await f.status();
+    expect(state.health?.find((i) => i.key === "clock")).toMatchObject({
+      status: "error",
+      clock: {
+        offsetMs: 60500,
+        scheduling: { slot: first, delayMs: 0, count: 1 },
+      },
+    });
+    expect(state.phase).toBe("running");
+    expect(state.waiting).toBeUndefined();
+    f.engine.stop();
+    await advance(120);
+    expect(http).toHaveBeenCalledOnce();
+  } finally {
+    f.engine.stop();
+    http.mockClear();
   }
 });

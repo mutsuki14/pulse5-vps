@@ -384,8 +384,18 @@ export function createMarketStream(onChange?: Change, onObserve?: Change) {
     if (closed) throw new MarketError("行情订阅已关闭");
     // The regular full HTTP validation supersedes any warmup in flight.
     // A cancelled speculative read leaves separate warmups undisturbed.
-    if (!signal) entries.get(slot(at))?.pending?.controller.abort();
-    const market = await loadLiveMarket(at, false, signal);
+    const t = slot(at);
+    const tracked = entries.get(t);
+    if (!signal) tracked?.pending?.controller.abort();
+    // Only slot-specific public identifiers can help start the HTTP reads.
+    // Quotes, timestamps and eligibility never come from the warmup.
+    const ids = tracked?.channel?.ids;
+    const market = await loadLiveMarket(
+      at,
+      false,
+      signal,
+      ids ? { t, ...ids } : undefined,
+    );
     if (signal?.aborted) throw new DOMException("盘口请求已取消", "AbortError");
     const entry = track(market.t);
     if (entry) {

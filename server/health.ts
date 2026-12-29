@@ -61,6 +61,7 @@ export class RunHealth {
     deadline: number,
     busy: boolean,
     probes?: ReadonlyMap<string, number>,
+    clock?: HealthItem,
   ): HealthItem[] {
     return keys.map((key): HealthItem => {
       if (key === "loop")
@@ -100,6 +101,13 @@ export class RunHealth {
               : "提醒不可用，继续通过 HTTP 核验",
         };
       const value = this.entries.get(key) ?? { key, status: "idle" as const };
+      if (key === "clock" && clock) {
+        // A remote time check is purely observational. It can never clear
+        // the execution path's existing local clock rollback guard.
+        if (value.status === "error")
+          return { ...clock, status: "error", note: value.note };
+        return clock;
+      }
       const due = probes?.get(key);
       return Number.isFinite(due) ? { ...value, next: due } : value;
     });

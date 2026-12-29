@@ -26,6 +26,34 @@ const statusNames = {
   idle: "待检查",
 };
 
+function ClockReadings({ item }: { item: NonNullable<HealthItem["clock"]> }) {
+  const { offsetMs, uncertaintyMs, rttMs, wallJumpMs, scheduling } = item;
+  const signed = (n: number) => (n > 0 ? "+" : "") + n + " ms";
+  return (
+    <>
+      {offsetMs != null && uncertaintyMs != null && (
+        <p className="pm-meta">
+          Polymarket 时间减 VPS 时间约 {signed(offsetMs)}（±{uncertaintyMs}{" "}
+          ms）。接口仅精确到秒。
+        </p>
+      )}
+      {rttMs != null && <p className="pm-meta">对时往返 {rttMs} ms</p>}
+      {wallJumpMs != null && (
+        <p className="pm-caution">
+          本机时间相对单调时钟跳变 {signed(wallJumpMs)}
+        </p>
+      )}
+      {scheduling && (
+        <p className={scheduling.sustained ? "pm-caution" : "pm-meta"}>
+          {clock(scheduling.slot, true)} 场 · 首次核验比第 2 秒晚{" "}
+          {scheduling.delayMs} ms · 最近 {scheduling.count} 场 P95 为{" "}
+          {scheduling.p95Ms} ms
+        </p>
+      )}
+    </>
+  );
+}
+
 export const SystemHealth = memo(function SystemHealth({
   items,
   stale,
@@ -73,6 +101,7 @@ export const SystemHealth = memo(function SystemHealth({
                 .join(" · ")}
             </div>
             {i.note && <p>{i.note}</p>}
+            {i.clock && <ClockReadings item={i.clock} />}
           </li>
         ))}
       </ul>

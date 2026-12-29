@@ -7,6 +7,7 @@ const slug = "btc-updown-5m-" + T;
 const conditionId =
   "0x011e7fd6ec513220e76720c34e047b1149000000000000000000000000000000";
 const ids = [String(BigInt(conditionId)), String(BigInt(conditionId) + 1n)];
+const hint = { t: T, conditionId, upId: ids[1], downId: ids[0] };
 const gamma = "https://gamma-api.polymarket.com/events?slug=" + slug;
 const clob = "https://clob.polymarket.com/book?token_id=";
 const iso = (t: number) => new Date(t * 1000).toISOString();
@@ -114,6 +115,172 @@ describe("Polymarket BTC 5m market and order book (offline)", () => {
       expect(init.body).toBeUndefined();
       expect(Object.keys(init.headers)).toEqual(["Accept", "Cache-Control"]);
     }
+  });
+
+  it("waits for newly verified Gamma terms even if both hinted books finish first", async () => {
+    const ready = Promise.withResolvers<Response>();
+    request.mockReturnValueOnce(ready.promise);
+    const done = vi.fn();
+    const pending = loadLiveMarket(now, false, undefined, hint).then(done);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(done).not.toHaveBeenCalled();
+    data.market.feeSchedule.rate = 0.09;
+    ready.resolve(Response.json([data.event]));
+    await pending;
+    expect(done).toHaveBeenCalledWith(
+      expect.objectContaining({ fee: data.market.feeSchedule }),
+    );
+  });
+
+  it.each([1, 2, 55, 179, 180])(
+    "limits concurrent reads to the current opening and extension at +%is",
+    async (offset) => {
+      const at = T + offset;
+      vi.setSystemTime(at * 1000);
+      data.up.timestamp = data.down.timestamp = String(at * 1000);
+      const pending = loadLiveMarket(at, false, undefined, hint);
+      expect(request).toHaveBeenCalledTimes(
+        offset >= 2 && offset < 180 ? 3 : 1,
+      );
+      await pending;
+      expect(request).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("does not request contracts from another slot", async () => {
+    const pending = loadLiveMarket(now, false, undefined, {
+      ...hint,
+      t: T - 300,
+      upId: "125",
+      downId: "124",
+    });
+    expect(request).toHaveBeenCalledOnce();
+    await pending;
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      gamma,
+      clob + ids[1],
+      clob + ids[0],
+    ]);
+  });
+
+  it.each(["condition", "direction", "Gamma retry"])(
+    "discards both hinted books on a changed %s",
+    async (cause) => {
+      const changed = { ...hint };
+      if (cause === "condition") changed.conditionId = "0x" + "a".repeat(64);
+      if (cause === "direction") [changed.upId, changed.downId] = ids;
+      request
+        .mockResolvedValueOnce(
+          cause === "Gamma retry"
+            ? new Response(null, { status: 503 })
+            : Response.json([data.event]),
+        )
+        .mockResolvedValueOnce(Response.json({ ...data.up, asks: [] }))
+        .mockResolvedValueOnce(Response.json({ ...data.down, asks: [] }));
+      if (cause === "Gamma retry")
+        request.mockResolvedValueOnce(Response.json(data.event));
+      const market = await loadLiveMarket(now, false, undefined, changed);
+      expect(market.up.asks[0].price).toBe(0.61);
+      expect(market.down.asks[0].price).toBe(0.61);
+      expect(request.mock.calls.slice(-2).map(([url]) => url)).toEqual([
+        clob + ids[1],
+        clob + ids[0],
+      ]);
+      expect(request).toHaveBeenCalledTimes(cause === "Gamma retry" ? 6 : 5);
+    },
+  );
+
+  it.each([401, 403, 429, 451])(
+    "cancels a stalled sibling on HTTP %i and suppresses simultaneous transient retries",
+    async (status) => {
+      const cancelled = vi.fn();
+      request
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(
+          new Response(new ReadableStream({ cancel: cancelled })),
+        )
+        .mockResolvedValueOnce(new Response(null, { status }));
+      await expect(
+        loadLiveMarket(now, false, undefined, hint),
+      ).rejects.toMatchObject({
+        retryable: false,
+        message: expect.stringContaining("HTTP " + status),
+      });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(cancelled).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("discards concurrent books if fresh Gamma disallows trading", async () => {
+    data.market.acceptingOrders = false;
+    request
+      .mockResolvedValueOnce(Response.json([data.event]))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(loadLiveMarket(now, false, undefined, hint)).rejects.toThrow(
+      "不接受交易",
+    );
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("never replaces a mismatched book on a transient error on the other side", async () => {
+    request
+      .mockResolvedValueOnce(Response.json([data.event]))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ ...data.down, asset_id: ids[1] }));
+    await expect(loadLiveMarket(now, false, undefined, hint)).rejects.toThrow(
+      "不匹配",
+    );
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("replaces both parallel books if a snapshot is pre-open, even within the five second freshness bound", async () => {
+    vi.setSystemTime((T + 2) * 1000);
+    const up = { ...data.up, timestamp: String(T * 1000 + 300) };
+    const down = { ...data.down, timestamp: String(T * 1000 + 400) };
+    request
+      .mockResolvedValueOnce(Response.json([data.event]))
+      .mockResolvedValueOnce(
+        Response.json({ ...up, timestamp: String(T * 1000 - 1) }),
+      )
+      .mockResolvedValueOnce(Response.json({ ...down, asks: [] }))
+      .mockResolvedValueOnce(Response.json([down, up]));
+    const result = await loadLiveMarket(T + 2, false, undefined, hint);
+    expect(result.down.asks[0].price).toBe(0.61);
+    expect(result.up.timestamp).toBe(T + 0.3);
+    expect(request.mock.calls[3][0]).toBe("https://clob.polymarket.com/books");
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("checks freshness again after waiting for Gamma", async () => {
+    const ready = Promise.withResolvers<Response>();
+    request
+      .mockReturnValueOnce(ready.promise)
+      .mockResolvedValueOnce(Response.json(data.up))
+      .mockResolvedValueOnce(Response.json(data.down))
+      .mockResolvedValueOnce(Response.json([data.down, data.up]));
+    const pending = loadLiveMarket(now, false, undefined, hint);
+    await vi.advanceTimersByTimeAsync(5400);
+    ready.resolve(Response.json([data.event]));
+    await expect(pending).rejects.toThrow("过期");
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("cancels all three concurrent sources without secondary requests", async () => {
+    const stop = new AbortController();
+    const cancel = vi.fn();
+    request.mockImplementation(
+      async () => new Response(new ReadableStream({ cancel })),
+    );
+    const pending = loadLiveMarket(now, false, stop.signal, hint);
+    await vi.advanceTimersByTimeAsync(1);
+    stop.abort(new Error("private"));
+    await expect(pending).rejects.toMatchObject({
+      name: "AbortError",
+      message: "盘口请求已取消",
+    });
+    expect(cancel).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenCalledTimes(3);
   });
 
   it("uses the encoded token list for CTF and never guesses an empty ask", async () => {

@@ -41,6 +41,7 @@ import {
 import { generatePrivateKey } from "viem/accounts";
 import { polygon } from "viem/chains";
 import { checkedReads, isTransientStatus, NetworkPause } from "./liveNetwork";
+import { makeUserWatcher, type WatchUser } from "./liveUserStream";
 
 type Buy = {
   assetId: string;
@@ -77,6 +78,7 @@ export type LiveWallet = {
   readonly validUntil: number | null;
   refresh(): Promise<void>;
   verifyReceipt?(request: ReceiptCheck): Promise<ReceiptResult>;
+  watchUser?: WatchUser;
   authorize(
     relayerKey: string,
     beforeGrant?: (address: string) => void,
@@ -1326,6 +1328,8 @@ async function openWallet(
     }
     await result.refresh();
     alive();
+    if (local)
+      result.watchUser = makeUserWatcher(() => session, lifetime.signal);
     return result;
   } catch (e) {
     close();

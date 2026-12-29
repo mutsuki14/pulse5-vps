@@ -334,6 +334,34 @@ it("validates late entry prices and exclusive seconds before a real launch or re
 });
 
 const ten = Date.UTC(2026, 11, 29, 2) / 1000;
+it("shows the UTC+8 clock sample uncertainty, round trip and opening lag including zero values", () => {
+  const view = html({
+    ...running,
+    health: [
+      {
+        key: "clock",
+        status: "ok",
+        clock: {
+          offsetMs: 0,
+          uncertaintyMs: 590,
+          rttMs: 180,
+          scheduling: {
+            slot: ten,
+            delayMs: 0,
+            p95Ms: 5,
+            count: 8,
+            sustained: false,
+          },
+        },
+      },
+    ],
+  });
+  expect(view).toContain("Polymarket 时间减 VPS 时间约 0 ms（±590 ms）");
+  expect(view).toContain("对时往返 180 ms");
+  expect(view).toContain("10:00:00 场 · 首次核验比第 2 秒晚 0 ms");
+  expect(view).toContain("最近 8 场 P95 为 5 ms");
+});
+
 it("prioritizes unhealthy checks and the reservation warning, and hides stale retry times", () => {
   const state: LocalState = {
     ...running,

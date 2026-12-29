@@ -1,3 +1,4 @@
+import { latestEntryEnd } from "../shared/entry-window";
 import type { LiveBook, LiveLevel, LiveMarket } from "../shared/live-market";
 
 const GAMMA = "https://gamma-api.polymarket.com/events?slug=";
@@ -311,41 +312,96 @@ async function get(
 }
 
 type EventInfo = ReturnType<typeof identify>;
+type Identifiers = Pick<EventInfo, "conditionId" | "upId" | "downId">;
+
+// Wait for all transient failures before selecting a fallback. Denials, rate
+// limits, cancellations and invalid event data reject the whole group at once.
+async function attempt<T>(request: Promise<T>) {
+  try {
+    return { value: await request } as const;
+  } catch (error) {
+    if (!(error instanceof MarketError && error.retryable)) throw error;
+    return { error } as const;
+  }
+}
+
+async function requestBooks(
+  ids: Identifiers,
+  deadline: number,
+  stop?: AbortSignal,
+) {
+  const tokens = [ids.upId, ids.downId].map(asset);
+  ensure(tokens[0] !== tokens[1]);
+  return Promise.all(
+    tokens.map((id, i) =>
+      attempt(
+        get(
+          BOOK + id,
+          i === 0 ? "CLOB 上涨盘口" : "CLOB 下跌盘口",
+          deadline,
+          undefined,
+          stop,
+        ),
+      ),
+    ),
+  );
+}
+type RawBooks = Awaited<ReturnType<typeof requestBooks>>;
+
 // Reuse ONLY validated public event metadata in the display poll for up to
 // ten seconds. All order checks fetch the event again. Books are never cached.
 let displayEvent: { t: number; at: number; info: EventInfo } | undefined;
-async function currentEvent(
+async function marketSources(
   slug: string,
   t: number,
   deadline: number,
   display: boolean,
   stop?: AbortSignal,
-) {
+  hint?: Identifiers,
+): Promise<{ info: EventInfo; books?: RawBooks }> {
   if (
     display &&
     displayEvent?.t === t &&
     Date.now() >= displayEvent.at &&
     Date.now() - displayEvent.at < 10000
   )
-    return displayEvent.info;
-  let data;
-  try {
-    data = await get(GAMMA + slug, "Gamma 场次", deadline, undefined, stop);
-  } catch (e) {
-    if (stop?.aborted || !(e instanceof MarketError && e.retryable)) throw e;
-    data = [
-      await get(
-        "https://gamma-api.polymarket.com/events/slug/" + slug,
-        "Gamma 场次详情",
-        deadline,
-        undefined,
-        stop,
+    return { info: displayEvent.info };
+  const [event, books] = await Promise.all([
+    attempt(
+      get(GAMMA + slug, "Gamma 场次", deadline, undefined, stop).then((data) =>
+        identify(data, slug, t),
       ),
-    ];
-  }
-  const info = identify(data, slug, t);
+    ),
+    hint ? requestBooks(hint, deadline, stop) : undefined,
+  ]);
+  checkReading(stop);
+  const info =
+    event.value ??
+    identify(
+      [
+        await get(
+          "https://gamma-api.polymarket.com/events/slug/" + slug,
+          "Gamma 场次详情",
+          deadline,
+          undefined,
+          stop,
+        ),
+      ],
+      slug,
+      t,
+    );
   if (display) displayEvent = { t, at: Date.now(), info };
-  return info;
+  // A Gamma retry or changed contract/direction discards BOTH responses.
+  // Read both new books only after verifying the complete current event.
+  if (
+    event.value &&
+    hint &&
+    hint.conditionId.toLowerCase() === info.conditionId.toLowerCase() &&
+    hint.upId === info.upId &&
+    hint.downId === info.downId
+  )
+    return { info, books };
+  return { info };
 }
 
 // A warmup may discover the next slot's public subscription identifiers.
@@ -355,7 +411,9 @@ export async function subscriptionIds(t: number, stop: AbortSignal) {
     Number.isSafeInteger(t) && t >= 1e9 && t < 1e10 && t % 300 === 0,
     STALE,
   );
-  const { conditionId, upId, downId } = await currentEvent(
+  const {
+    info: { conditionId, upId, downId },
+  } = await marketSources(
     "btc-updown-5m-" + t,
     t,
     Date.now() + 5000,
@@ -406,34 +464,20 @@ async function currentBooks(
   started: number,
   deadline: number,
   stop?: AbortSignal,
+  prepared?: RawBooks,
 ) {
   const ids = [m.upId, m.downId];
   try {
-    const results = await Promise.allSettled(
-      ids.map(async (id, i) =>
-        readBook(
-          await get(
-            BOOK + id,
-            i === 0 ? "CLOB 上涨盘口" : "CLOB 下跌盘口",
-            deadline,
-            undefined,
-            stop,
-          ),
-          id,
-          m,
-        ),
-      ),
+    const results = prepared ?? (await requestBooks(m, deadline, stop));
+    checkReading(stop);
+    // Parse every successful side against fresh Gamma terms before deciding
+    // to retry. A mismatched side must outrank a transient peer failure.
+    const [up, down] = results.map(
+      (result, i) => result.error ?? readBook(result.value, ids[i], m),
     );
-    // A hard failure (permission, rate limit, identity mismatch) wins over
-    // any simultaneous network failure. Never mix data across attempts.
-    const failures = results.filter((r) => r.status === "rejected");
-    for (const f of failures)
-      if (!(f.reason instanceof MarketError && f.reason.retryable))
-        throw f.reason;
-    const [up, down] = results;
-    if (up.status === "rejected") throw up.reason;
-    if (down.status === "rejected") throw down.reason;
-    return checkBooks(up.value, down.value, t, now, started);
+    if (up instanceof MarketError) throw up;
+    if (down instanceof MarketError) throw down;
+    return checkBooks(up, down, t, now, started);
   } catch (e) {
     checkReading(stop);
     if (!(e instanceof MarketError && e.retryable) || Date.now() >= deadline)
@@ -462,6 +506,7 @@ export async function loadLiveMarket(
   now: number,
   display = false,
   stop?: AbortSignal,
+  hint?: Identifiers & { t: number },
 ): Promise<LiveMarket> {
   checkReading(stop);
   ensure(Number.isSafeInteger(now) && now >= 1e9 && now < 1e10, STALE);
@@ -469,18 +514,49 @@ export async function loadLiveMarket(
     deadline = started + 15000,
     t = Math.floor(now / 300) * 300;
   const slug = "btc-updown-5m-" + t;
-  const m = await currentEvent(slug, t, deadline, display, stop);
-  const books = await currentBooks(m, t, now, started, deadline, stop);
-  checkReading(stop);
-  return {
-    t,
-    closesAt: t + 300,
-    slug,
-    conditionId: m.conditionId,
-    version: m.version,
-    minSize: m.minSize,
-    negRisk: m.negRisk,
-    fee: m.fee,
-    ...books,
-  };
+  const parallel =
+    !display &&
+    hint?.t === t &&
+    now >= t + 2 &&
+    now < t + latestEntryEnd &&
+    started >= (t + 2) * 1000 &&
+    started < (t + latestEntryEnd) * 1000;
+  // A rejected leg cancels only siblings of this read, never the stream,
+  // the caller's signal, or a separate read for the same slot.
+  const group = new AbortController();
+  const signal = stop ? AbortSignal.any([group.signal, stop]) : group.signal;
+  try {
+    const { info: m, books: prepared } = await marketSources(
+      slug,
+      t,
+      deadline,
+      display,
+      signal,
+      parallel ? hint : undefined,
+    );
+    const books = await currentBooks(
+      m,
+      t,
+      now,
+      started,
+      deadline,
+      signal,
+      prepared,
+    );
+    checkReading(stop);
+    return {
+      t,
+      closesAt: t + 300,
+      slug,
+      conditionId: m.conditionId,
+      version: m.version,
+      minSize: m.minSize,
+      negRisk: m.negRisk,
+      fee: m.fee,
+      ...books,
+    };
+  } catch (error) {
+    group.abort();
+    throw error;
+  }
 }
