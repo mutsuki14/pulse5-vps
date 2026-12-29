@@ -56,6 +56,35 @@ export function entrySummary(late: LateEntry | undefined, limit: number) {
     : "第 2 秒起，第 55 秒截止";
 }
 
+export function EarlyOption({
+  checked,
+  onChange,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled: boolean;
+}) {
+  return (
+    <div className="pm-entry">
+      <label className="pm-check">
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        极速开局模拟（只读）
+      </label>
+      <p className="pm-meta">
+        开局后前 2
+        秒尝试计算模拟信号，对比标准信号和两次卖价。模拟不下单、不占额度，也不会自动切换到实盘。
+        实盘仍按标准信号从第 2 秒起核验。
+      </p>
+    </div>
+  );
+}
+
 export function EntryWindow({
   draft,
   limit,

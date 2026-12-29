@@ -18,7 +18,10 @@ type Timer = ReturnType<typeof setTimeout>;
 type Frame = Record<string, unknown>;
 type Side = {
   at: number;
-  asks: Set<number>;
+  // Each level retains its last confirmation time. An update far from
+  // the best price must not carry a pre-open best ask into diagnostics.
+  emptyAt: number;
+  asks: Map<number, number>;
   epoch?: string;
   seq?: number;
 };
@@ -65,14 +68,14 @@ function advance(side: Side, row: Frame, at: number, snapshot = false) {
 }
 
 function best(side: Side) {
-  return side.asks.size ? Math.min(...side.asks) : undefined;
+  return side.asks.size ? Math.min(...side.asks.keys()) : undefined;
 }
 
 // Keep just the occupied ask levels needed to wake a price/depth check.
 // Only loadLiveMarket can produce an executable, fully validated quote.
 function apply(sides: Map<string, Side>, ids: Ids, frame: Frame) {
   const type = frame.event_type;
-  if (type === "last_trade_price") return false;
+  if (type === "last_trade_price") return;
   check(
     (type === "book" || type === "price_change") &&
       typeof frame.market === "string" &&
@@ -81,17 +84,23 @@ function apply(sides: Map<string, Side>, ids: Ids, frame: Frame) {
   const stamp = decimal(frame.timestamp);
   const at = stamp / 1000;
   check(Number.isSafeInteger(stamp) && at > 1e9 && at <= now() + 2);
+  const observedAt = Math.min(at, now());
   if (type === "book") {
     const id = frame.asset_id;
     check(id === ids.upId || id === ids.downId);
     const asks = readDepth(frame.asks, false),
       bids = readDepth(frame.bids, true);
     check(!asks.length || !bids.length || bids[0].price < asks[0].price);
-    const side = sides.get(id) ?? { at: 0, asks: new Set<number>() };
+    const side = sides.get(id) ?? {
+      at: 0,
+      emptyAt: 0,
+      asks: new Map<number, number>(),
+    };
     advance(side, frame, at, true);
-    side.asks = new Set(asks.map((level) => level.price));
+    side.asks = new Map(asks.map((level) => [level.price, observedAt]));
+    if (!side.asks.size) side.emptyAt = observedAt;
     sides.set(id, side);
-    return true;
+    return "change";
   }
   const changes = frame.price_changes;
   check(Array.isArray(changes) && changes.length && changes.length <= 10000);
@@ -109,19 +118,23 @@ function apply(sides: Map<string, Side>, ids: Ids, frame: Frame) {
     if (row.best_ask != null) reported.set(side, decimal(row.best_ask));
     if (row.side === "SELL") {
       if (size === 0) side.asks.delete(price);
-      else side.asks.add(price);
+      else side.asks.set(price, observedAt);
       check(side.asks.size <= 10000);
+      if (!side.asks.size) side.emptyAt = observedAt;
       changed = true;
     }
   }
   for (const [side, ask] of reported) {
     const computed = best(side);
     check(computed == null ? ask === 1 || ask === 0 : ask === computed);
+    if (computed === undefined) side.emptyAt = observedAt;
+    else side.asks.set(computed, observedAt);
   }
-  return changed;
+  if (changed) return "change";
+  if (reported.size) return "quote";
 }
 
-function subscribe(t: number, ids: Ids, onChange?: Change) {
+function subscribe(t: number, ids: Ids, onChange?: Change, onObserve?: Change) {
   const sides = new Map<string, Side>();
   let socket: WebSocket | undefined;
   let timeout: Timer | undefined,
@@ -220,14 +233,18 @@ function subscribe(t: number, ids: Ids, onChange?: Change) {
           pong = true;
           return;
         }
-        let changed = false;
+        let changed = false,
+          quoted = false;
         try {
           check(typeof data === "string" && data.length <= 1_500_000);
           const parsed = JSON.parse(data);
           const frames = Array.isArray(parsed) ? parsed : [parsed];
           check(frames.length && frames.length <= 10000);
-          for (const frame of frames)
-            changed = apply(sides, ids, frame) || changed;
+          for (const frame of frames) {
+            const update = apply(sides, ids, frame);
+            if (update) quoted = true;
+            if (update === "change") changed = true;
+          }
         } catch {
           lost();
           return;
@@ -235,14 +252,32 @@ function subscribe(t: number, ids: Ids, onChange?: Change) {
         if (!fresh()) return;
         failures = 0;
         seen = Date.now();
-        lastPair = Math.floor(now());
-        if (changed && now() >= t + 2 && now() < t + latestEntryEnd) {
+        const at = now();
+        lastPair = Math.floor(at);
+        if (!quoted || at < t || at >= t + latestEntryEnd) return;
+        const up = sides.get(ids.upId)!,
+          down = sides.get(ids.downId)!;
+        const upAsk = best(up),
+          downAsk = best(down);
+        const upAt = upAsk === undefined ? up.emptyAt : up.asks.get(upAsk)!,
+          downAt =
+            downAsk === undefined ? down.emptyAt : down.asks.get(downAsk)!;
+        // The observer has no order authority. Only report independently
+        // confirmed, post-open pairs, never PONGs or pre-open timestamps.
+        if (
+          onObserve &&
+          Math.min(upAt, downAt) >= Math.max(t, at - 5) &&
+          Math.abs(upAt - downAt) <= 2
+        ) {
           try {
-            onChange?.(
-              t,
-              best(sides.get(ids.upId)!),
-              best(sides.get(ids.downId)!),
-            );
+            onObserve(t, upAsk, downAsk);
+          } catch {
+            // Diagnostics cannot interfere with a live price check.
+          }
+        }
+        if (changed && at >= t + 2 && socket === ws) {
+          try {
+            onChange?.(t, upAsk, downAsk);
           } catch {
             // A wake-up is optional. Leave the regular polling timer intact.
           }
@@ -268,7 +303,7 @@ function subscribe(t: number, ids: Ids, onChange?: Change) {
 
 // One public subscription per slot. Never copy a quote between slots, never
 // subscribe with a wallet credential, and never wait for warmup on an order.
-export function createMarketStream(onChange?: Change) {
+export function createMarketStream(onChange?: Change, onObserve?: Change) {
   type Entry = {
     expiry: Timer;
     attempted: number;
@@ -319,7 +354,7 @@ export function createMarketStream(onChange?: Change) {
     )
       return;
     entry.channel?.close();
-    entry.channel = subscribe(t, ids, onChange);
+    entry.channel = subscribe(t, ids, onChange, onObserve);
     entry.attempted = Date.now();
   }
 
@@ -345,11 +380,13 @@ export function createMarketStream(onChange?: Change) {
     return task;
   }
 
-  async function book(at: number) {
+  async function book(at: number, signal?: AbortSignal) {
     if (closed) throw new MarketError("行情订阅已关闭");
     // The regular full HTTP validation supersedes any warmup in flight.
-    entries.get(slot(at))?.pending?.controller.abort();
-    const market = await loadLiveMarket(at);
+    // A cancelled speculative read leaves separate warmups undisturbed.
+    if (!signal) entries.get(slot(at))?.pending?.controller.abort();
+    const market = await loadLiveMarket(at, false, signal);
+    if (signal?.aborted) throw new DOMException("盘口请求已取消", "AbortError");
     const entry = track(market.t);
     if (entry) {
       entry.pending?.controller.abort();

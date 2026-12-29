@@ -56,6 +56,7 @@ import { VpsPanel } from "./VpsPanel";
 import { useVpsStatus, onVps, recoveryText } from "./lib/vps";
 import { BackgroundPanel } from "./BackgroundPanel";
 import {
+  EarlyOption,
   EntryWindow,
   entryDraft,
   entrySummary,
@@ -381,6 +382,7 @@ export default function Trading({
     [cap, setCap] = useState("");
   const [automated, setAutomated] = useState(false);
   const [entry, setEntry] = useState(entryDraft);
+  const [earlyCompare, setEarlyCompare] = useState(false);
   const [fields, setFields] = useState(readDraft);
   const [draftError, setDraftError] = useState(false);
   const [accountId, setAccountId] = useState("");
@@ -429,6 +431,7 @@ export default function Trading({
     setDay(amount(p.daily));
     setCap(amount(p.limit));
     setEntry(entryDraft(p.late));
+    setEarlyCompare(vps && p.earlyCompare === true);
     setTotalText(p.total === undefined ? "" : amount(p.total));
     setAutomated(true);
     setMode(p.mode);
@@ -507,6 +510,7 @@ export default function Trading({
   const backendPlan = localActive ? background.data?.plan : undefined;
   const { late, error: entryError } = readEntry(entry, limits.limit);
   const plannedEntry = local && automated ? late : undefined;
+  const compare = vps && local && automated && earlyCompare;
   const shownEntry = localActive ? backendPlan?.late : plannedEntry;
   const aiRequired = !automated && requireAI;
   // Sequence progress and market fees may change; the authorized settings cannot.
@@ -528,6 +532,7 @@ export default function Trading({
           limits.daily,
           limits.limit,
           plannedEntry,
+          ...(vps && local && automated ? [compare] : []),
           mode,
           source,
           automated ? null : actual,
@@ -1273,6 +1278,7 @@ export default function Trading({
                 ...(total !== undefined ? { total } : {}),
                 limit: limits.limit,
                 ...(plannedEntry ? { late: plannedEntry } : {}),
+                ...(compare ? { earlyCompare: true as const } : {}),
               },
               validUntil,
               step: sheet.step,
@@ -1281,6 +1287,10 @@ export default function Trading({
             if (reply.phase !== "running")
               throw Error("未能确认启动，请核对后台状态。");
             ticket.current = null;
+            if (vps && !!reply.plan?.earlyCompare !== compare)
+              throw Error(
+                "实盘任务已运行，极速开局模拟设置未确认。请核对 VPS 后台状态。",
+              );
             setFeedback("");
           } finally {
             await background.refetch();
@@ -2110,6 +2120,13 @@ export default function Trading({
                     disabled={disabled}
                     onChange={setEntry}
                   />
+                  {vps && (
+                    <EarlyOption
+                      checked={compare}
+                      disabled={disabled}
+                      onChange={setEarlyCompare}
+                    />
+                  )}
                   <CashInput
                     label="本次运行累计上限（可选）"
                     unit="USD"
@@ -2452,6 +2469,13 @@ export default function Trading({
                         <Line name={plannedEntry ? "延长时段" : "下单时段"}>
                           {entrySummary(plannedEntry, limits.limit)}
                         </Line>
+                        {vps && (
+                          <Line name="极速开局模拟">
+                            {compare
+                              ? "开启 · 只读，实盘按标准信号执行"
+                              : "关闭"}
+                          </Line>
+                        )}
                         <Line name="本次累计上限（含费）">
                           {total !== undefined
                             ? money(total)

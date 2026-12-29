@@ -316,6 +316,75 @@ describe("Polymarket BTC 5m market and order book (offline)", () => {
     expect(request).toHaveBeenCalledOnce();
   });
 
+  it("does not start a speculative read after cancellation or expose its reason", async () => {
+    const stop = new AbortController();
+    stop.abort(new Error("private"));
+    await expect(loadLiveMarket(now, false, stop.signal)).rejects.toMatchObject(
+      { name: "AbortError", message: "盘口请求已取消" },
+    );
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each(["gamma", "books", "batch"] as const)(
+    "cancels all %s bodies without falling back, and leaves a concurrent order check intact",
+    async (stage) => {
+      const stop = new AbortController();
+      const cancel = vi.fn();
+      const pending = () => new Response(new ReadableStream({ cancel }));
+      if (stage === "gamma") request.mockResolvedValueOnce(pending());
+      else {
+        request.mockResolvedValueOnce(Response.json([data.event]));
+        if (stage === "books")
+          request
+            .mockResolvedValueOnce(pending())
+            .mockResolvedValueOnce(pending());
+        else
+          request
+            .mockResolvedValueOnce(new Response(null, { status: 503 }))
+            .mockResolvedValueOnce(Response.json(data.down))
+            .mockResolvedValueOnce(pending());
+      }
+      const read = loadLiveMarket(now, false, stop.signal);
+      const failed = expect(read).rejects.toMatchObject({ name: "AbortError" });
+      await vi.advanceTimersByTimeAsync(1);
+      const count = stage === "gamma" ? 1 : stage === "books" ? 3 : 4;
+      expect(request).toHaveBeenCalledTimes(count);
+      const independent = loadLiveMarket(now);
+      stop.abort(new Error("private"));
+      await failed;
+      expect(cancel).toHaveBeenCalledTimes(stage === "books" ? 2 : 1);
+      expect((await independent).slug).toBe(slug);
+      expect(request).toHaveBeenCalledTimes(count + 3);
+    },
+  );
+
+  it("propagates speculative cancellation to both CLOB fetches before response headers", async () => {
+    const stop = new AbortController();
+    const cancels = vi.fn();
+    const waiting = (_url: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal!.addEventListener(
+          "abort",
+          () => {
+            cancels();
+            reject(new DOMException("aborted", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    request
+      .mockResolvedValueOnce(Response.json([data.event]))
+      .mockImplementationOnce(waiting)
+      .mockImplementationOnce(waiting);
+    const read = loadLiveMarket(now, false, stop.signal);
+    const failed = expect(read).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(1);
+    stop.abort();
+    await failed;
+    expect(cancels).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
   it("cancels a stalled market body and verifies a fresh single-event response", async () => {
     const expired = new AbortController();
     const timeout = vi

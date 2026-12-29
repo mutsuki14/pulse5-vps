@@ -6,6 +6,7 @@ import type { HealthItem, OpeningCheck } from "@shared/background";
 import type { RunCounts, RunStats } from "@shared/run-stats";
 import { localCommand } from "./lib/localBackground";
 import { clock, dateTime, num, pct } from "./ui";
+import { OpeningPriceTrace, openingOffset as offset } from "./OpeningSpeed";
 
 const healthNames = {
   signal: "开局信号",
@@ -79,12 +80,6 @@ export const SystemHealth = memo(function SystemHealth({
   );
 });
 
-// Keep the sub-second resolution without showing floating point artefacts.
-function offset(at: number, t: number) {
-  const seconds = Math.round((at - t) * 1000) / 1000;
-  return (seconds >= 0 ? "+" : "") + seconds + " 秒";
-}
-
 function TimelineEvents({
   t,
   timeline,
@@ -141,10 +136,21 @@ function TimelineLoader({ t }: { t: number }) {
     );
   if (!query.data.timeline.length)
     return <p className="pm-meta">没有可显示的执行步骤。</p>;
-  return <TimelineEvents t={t} timeline={query.data.timeline} />;
+  return (
+    <>
+      {query.data.speed && <OpeningPriceTrace speed={query.data.speed} t={t} />}
+      <TimelineEvents t={t} timeline={query.data.timeline} />
+    </>
+  );
 }
 
-export function OpeningTimeline({ row }: { row: OpeningCheck }) {
+export function OpeningTimeline({
+  row,
+  vps,
+}: {
+  row: OpeningCheck;
+  vps: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const {
     timeline,
@@ -156,7 +162,9 @@ export function OpeningTimeline({ row }: { row: OpeningCheck }) {
     t,
   } = row;
   const count = timeline?.length || row.timelineCount;
+  const speed = vps ? row.speed : undefined;
   if (
+    !speed &&
     !count &&
     [firstInRange, lastInRange, maxDepth, claimedAt, sentAt].every(
       (x) => x == null,
@@ -170,6 +178,7 @@ export function OpeningTimeline({ row }: { row: OpeningCheck }) {
     >
       <summary>
         执行时间线{!!count && " · " + count + " 条"}
+        {speed && " · 开局卖价追踪"}
         {firstInRange != null && " · 首次符合价格 " + offset(firstInRange, t)}
         {maxDepth != null && " · 限价内最大深度 $" + num(maxDepth)}
       </summary>
@@ -182,6 +191,9 @@ export function OpeningTimeline({ row }: { row: OpeningCheck }) {
           .filter(Boolean)
           .join(" · ")}
       </p>
+      {open && speed && (timeline?.length || !count) && (
+        <OpeningPriceTrace speed={speed} t={t} />
+      )}
       {open &&
         !!count &&
         (timeline?.length ? (

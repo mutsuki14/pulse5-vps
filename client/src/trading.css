@@ -784,6 +784,7 @@
   overflow-wrap: anywhere;
 }
 .pm-health summary,
+.pm-compare summary,
 .pm-statistics summary,
 .pm-openings > summary,
 .pm-opening-meta [data-status="checking"] {
@@ -847,6 +848,55 @@
 }
 .pm-timeline summary {
   font-size: 13px;
+}
+.pm-speed,
+.pm-compare {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pm-compare .pm-bg-grid {
+  margin: 10px 0;
+}
+.pm-speed {
+  margin-block: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  background: #0b111a;
+  font-size: 13px;
+}
+.pm-speed b {
+  color: var(--cyan);
+}
+.pm-speed table {
+  margin-block: 8px;
+  table-layout: fixed;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+.pm-speed th,
+.pm-speed td {
+  padding: 7px 4px;
+  text-align: right;
+  border-bottom: 1px solid var(--edge);
+}
+.pm-speed th:first-child {
+  width: 32%;
+  text-align: left;
+}
+.pm-speed th:nth-child(2) {
+  width: 28%;
+}
+.pm-speed tbody th {
+  background: transparent;
+  color: var(--white);
+}
+.pm-speed th small {
+  display: block;
+  margin-top: 3px;
+  color: var(--soft);
+}
+.pm-speed tbody tr {
+  cursor: default;
 }
 .pm-timeline ol {
   margin: 8px 6px;
@@ -920,6 +970,14 @@
   min-height: 40px;
 }
 @media (max-width: 540px) {
+  .pm-speed {
+    padding: 8px 4px;
+  }
+  .pm-speed th,
+  .pm-speed td {
+    padding: 7px 2px;
+    font-size: 12px;
+  }
   .pm-opening-signal,
   .pm-opening-time {
     flex-basis: 100%;

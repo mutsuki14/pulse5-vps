@@ -3162,3 +3162,358 @@ it("persists observation times, original price band and dispatch but no secrets;
   expect((await next.status()).openings?.[0]).toEqual(entry);
   next.engine.stop();
 });
+
+// Reproduce the observed 643 ms signal and 697 ms order-book latency on a
+// deterministic clock. No SDK/exchange requests are made by this fixture.
+function timingFixture() {
+  const runtime = { ...runtimeFixture(), prewarm: true };
+  const sample = vi.fn(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    return {
+      venue: "gate" as const,
+      side: -1 as -1 | 1 | 0,
+      at: Date.now() / 1000,
+    };
+  });
+  const prepare = vi.fn(async () => {});
+  const close = vi.fn();
+  const early = vi.fn(() => ({ prepare, sample, close }));
+  const book = vi.fn(async (now: number, _stop?: AbortSignal) => quote(now));
+  let observe: (t: number, up?: number, down?: number) => void = () => {};
+  const f = fixture("CA", runtime, {
+    early,
+    prime: async () => {},
+    stream: (_change, onObserve) => {
+      observe = onObserve!;
+      return {
+        book,
+        warm: async () => {},
+        status: () => ({ connected: true, fresh: true, t: first }),
+        close() {},
+      };
+    },
+  });
+  return {
+    ...f,
+    early,
+    sample,
+    earlyPrepare: prepare,
+    close,
+    book,
+    runtime,
+    observe: (up: number, down: number, t = first) => observe(t, up, down),
+  };
+}
+
+it("replays the 74-cent opening with parallel reads, captures the early cross, never sends and preserves price as the cutoff reason", async () => {
+  const f = timingFixture();
+  const start = first - 20;
+  vi.setSystemTime(start * 1000);
+  f.sample.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    return { venue: "gate", side: 1, at: Date.now() / 1000 };
+  });
+  f.io.signal.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 643));
+    return signal();
+  });
+  f.book.mockImplementation(async (now) => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 697));
+    return ask(now, 0.74);
+  });
+  const input = await f.prepare({ ...extended(), earlyCompare: true });
+  input.validUntil = start + 179 * day;
+  f.client.validUntil = input.validUntil;
+  expect((await f.handle(input)).status).toBe(200);
+  await advance(9.9);
+  expect(f.earlyPrepare).not.toHaveBeenCalled();
+  await advance(0.1);
+  expect(f.earlyPrepare).toHaveBeenCalledOnce();
+  expect(f.sample).not.toHaveBeenCalled();
+  f.observe(0.21, 0.77);
+  await advance(10);
+  expect(f.sample).toHaveBeenCalledOnce();
+  f.observe(0.53, 0.47);
+  await advance(0.5);
+  f.observe(0.57, 0.43);
+  await advance(0.5);
+  f.observe(0.59, 0.41);
+  await advance(0.99);
+  expect(f.io.signal).not.toHaveBeenCalled();
+  expect(f.book).not.toHaveBeenCalled();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  await advance(0.01);
+  f.observe(0.72, 0.28);
+  expect(f.io.signal).toHaveBeenCalledOnce();
+  expect(f.book).toHaveBeenCalledOnce();
+  await advance(0.4);
+  f.observe(0.73, 0.27);
+  await advance(0.3);
+  const initial = (await f.status()).openings![0];
+  expect(initial.speed).toMatchObject({
+    compare: true,
+    limit: 6000,
+    early: { at: first + 0.3, side: 1, price: { up: 0.53 } },
+    standard: { at: first + 2.643, side: 1, price: { up: 0.73 } },
+    firstCheck: { at: first + 2.697, up: 0.74 },
+    minAsk: 0.74,
+    wsInRangeAt: first,
+  });
+  expect(initial.speed?.samples.map((p) => p.offset)).toEqual([0, 0.5, 1, 2]);
+  expect(initial.speed?.enoughAt).toBeUndefined();
+  expect(initial.maxDepth).toBe(0);
+  await advance(179);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect((await f.status()).openings![0]).toMatchObject({
+    technical: false,
+    status: "skipped",
+  });
+  f.engine.stop();
+});
+
+it.each(["price", "depth", "gap"] as const)(
+  "classifies a polling reply at +180 without hiding a real outage: %s",
+  async (type) => {
+    const f = timingFixture();
+    const late = Promise.withResolvers<LiveMarket>();
+    f.book.mockImplementation(async (now) => {
+      if (now >= first + (type === "gap" ? 135 : 177)) return late.promise;
+      const q = ask(now, type === "depth" ? 0.55 : 0.74);
+      if (type === "depth") q.up.asks[0].size = 0.1;
+      return q;
+    });
+    await f.start(extended());
+    await advance(first - begin + 180);
+    expect((await f.status()).pending).toBe(true);
+    late.resolve(ask(first + 180, 0.55));
+    await advance(1);
+    const row = (await f.status()).openings![0];
+    expect(row.technical).toBe(type === "gap");
+    expect(row.reason).toMatch(
+      type === "price"
+        ? /未观察到符合价格/
+        : type === "depth"
+          ? /深度不足/
+          : /已过 180/,
+    );
+    expect(row.timeline?.some((i) => i.text.includes("已过 180"))).toBe(true);
+    expect(
+      f.runtime.notify.mock.calls.filter(([, text]) =>
+        text.includes("技术核验未通过"),
+      ),
+    ).toHaveLength(type === "gap" ? 1 : 0);
+    expect(await orders()).toEqual([]);
+    f.engine.stop();
+  },
+);
+
+it("does not let an opposite early signal affect the asset, amount, step or dispatch of a standard order", async () => {
+  const f = timingFixture();
+  f.buy.mockImplementationOnce(async (_req, guard, send) => {
+    await guard();
+    send?.();
+    return f.sent();
+  });
+  f.book.mockImplementation(async (now) => ask(now, 0.56));
+  await f.start({ ...extended(), earlyCompare: true });
+  await advance(first - begin + 0.1);
+  f.observe(0.75, 0.25);
+  await advance(1.8);
+  expect(f.sample).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  await advance(1);
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.buy.mock.calls[0][0]).toMatchObject({
+    amount: 5,
+    assetId: "111",
+    maxPrice: 0.6,
+  });
+  expect(await orders()).toMatchObject([
+    { t: first, side: 1, step: 1, status: "matched" },
+  ]);
+  const row = (await f.status()).openings![0];
+  expect(row.speed).toMatchObject({
+    early: { side: -1 },
+    standard: { side: 1 },
+    dispatch: { up: 0.56 },
+  });
+  expect(row.speed?.enoughAt).toBeGreaterThanOrEqual(first + 2);
+  expect(row.sentAt).toBeGreaterThanOrEqual(row.speed!.dispatch!.at);
+  const compact = await (
+    await f.handle({ op: "status", compact: true })
+  ).json();
+  expect(compact.openings[0].speed.samples).toEqual([]);
+  expect(compact.openings[0].speed.early.side).toBe(-1);
+  expect(compact.openings[0].speed.firstCheck).toBeUndefined();
+  const details = await (await f.handle({ op: "timeline", t: first })).json();
+  expect(details.speed).toEqual(row.speed);
+  f.engine.stop();
+});
+
+it("cancels an unused HTTP read on abstention, never waits for it, and ignores late experimental data", async () => {
+  const f = timingFixture();
+  const late = Promise.withResolvers<Awaited<ReturnType<typeof f.sample>>>();
+  f.sample.mockImplementationOnce(() => late.promise);
+  let aborted = false;
+  f.book.mockImplementationOnce(
+    (_now, cancel) =>
+      new Promise((_resolve, reject) => {
+        cancel?.addEventListener("abort", () => {
+          aborted = true;
+          reject(Error("unused"));
+        });
+      }),
+  );
+  f.io.signal.mockImplementationOnce(
+    async (_db, _source, _mode, _now, report) => {
+      report?.("abstain", "gate");
+      return null;
+    },
+  );
+  await f.start({ earlyCompare: true });
+  await advance(first - begin + 2.1);
+  expect(f.close).toHaveBeenCalledOnce();
+  expect(aborted).toBe(true);
+  late.resolve({ at: first + 1, venue: "gate", side: -1 });
+  await advance(1);
+  const state = await f.status();
+  expect(state.openings![0].speed?.early).toBeUndefined();
+  expect(state.openings![0].speed?.standard?.side).toBe(0);
+  expect(state.pending).toBe(false);
+  expect(state.waiting).toBeUndefined();
+  expect(state.health?.find((h) => h.key === "book")?.status).toBe("idle");
+  expect(f.buy).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("rechecks a stale speculative book after a slow signal, without claiming on the former cheaper price", async () => {
+  const f = timingFixture();
+  f.io.signal.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 1100));
+    return signal();
+  });
+  f.book
+    .mockImplementationOnce(async (now) => ask(now, 0.51))
+    .mockImplementation(async (now) => ask(now, 0.79));
+  await f.start(extended());
+  await advance(first - begin + 3.3);
+  expect(f.early).not.toHaveBeenCalled();
+  expect(f.book).toHaveBeenCalledTimes(2);
+  expect((await f.status()).openings![0].speed).toMatchObject({
+    compare: false,
+    firstCheck: { up: 0.79 },
+  });
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+
+it.each(["pause", "stop", "shutdown"] as const)(
+  "cancels a running comparison on %s and rejects its late answer",
+  async (action) => {
+    const f = timingFixture();
+    const pending =
+      Promise.withResolvers<Awaited<ReturnType<typeof f.sample>>>();
+    f.sample.mockImplementationOnce(() => pending.promise);
+    await f.start({ earlyCompare: true });
+    await advance(first - begin + 0.2);
+    expect(f.sample).toHaveBeenCalledOnce();
+    if (action === "pause") await f.handle(hold);
+    else if (action === "shutdown") f.engine.shutdown();
+    else f.engine.stop();
+    expect(f.close).toHaveBeenCalledOnce();
+    pending.resolve({ at: first + 0.2, venue: "gate", side: -1 });
+    await advance(10);
+    expect(f.buy).not.toHaveBeenCalled();
+    expect(f.io.signal).not.toHaveBeenCalled();
+    expect(await orders()).toHaveLength(0);
+    f.engine.stop();
+  },
+);
+
+it("saves optional comparison only on confirmation and preserves the live window on pause and resume", async () => {
+  const f = timingFixture();
+  await f.start(extended());
+  expect(f.runtime.load()?.plan).not.toHaveProperty("earlyCompare");
+  const paused = await (await f.handle(hold)).json();
+  expect(
+    (await f.handle({ ...go(paused), earlyCompare: 1 as unknown as true }))
+      .status,
+  ).toBe(409);
+  expect((await f.handle({ ...go(paused), earlyCompare: true })).status).toBe(
+    200,
+  );
+  expect(f.runtime.load()?.plan).toMatchObject({
+    ...extended(),
+    earlyCompare: true,
+  });
+  f.engine.shutdown();
+  const g = fixture("CA", f.runtime, { prime: async () => {}, early: f.early });
+  await flushRecovery();
+  expect((await g.status()).plan?.earlyCompare).toBe(true);
+  await advance(1);
+  const held = await (await g.handle(hold)).json();
+  expect(held).toMatchObject({ paused: true });
+  const resumed = await g.handle({ ...go(held), earlyCompare: false });
+  expect(await resumed.json()).toMatchObject({
+    phase: "running",
+    plan: extended(),
+  });
+  expect(f.runtime.load()?.plan).toEqual({ ...plan(), ...extended() });
+  g.engine.stop();
+});
+
+it("never uses the initial HTTP book as the final price guard, even on the faster path", async () => {
+  const f = timingFixture();
+  f.book
+    .mockImplementationOnce(async (now) => ask(now, 0.52))
+    .mockImplementation(async (now) => ask(now, 0.74));
+  await f.start(extended());
+  await advance(first - begin + 4);
+  const row = (await f.status()).openings![0];
+  expect(row.reason).toMatch(/74¢/);
+  expect(row.speed?.firstCheck?.up).toBe(0.52);
+  expect(row.speed?.dispatch).toBeUndefined();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  f.engine.stop();
+});
+
+it("aborts a speculative book when stopped while a live signal is pending", async () => {
+  const f = timingFixture();
+  const pending = Promise.withResolvers<ReturnType<typeof signal>>();
+  f.io.signal.mockImplementationOnce(() => pending.promise);
+  const cancel = vi.fn();
+  f.book.mockImplementationOnce(
+    (_at, stop) =>
+      new Promise((_resolve, reject) => {
+        stop?.addEventListener("abort", () => {
+          cancel();
+          reject(Error("cancelled"));
+        });
+      }),
+  );
+  await f.start();
+  await advance(first - begin + 2.05);
+  expect(f.book).toHaveBeenCalledOnce();
+  f.engine.stop();
+  expect(cancel).toHaveBeenCalledOnce();
+  pending.resolve(signal());
+  await advance(3);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+});
+
+it("does not enable early mode through a desktop or malformed plan", async () => {
+  for (const [runtime, flag] of [
+    [undefined, true],
+    [{ ...runtimeFixture(), prewarm: true }, "live"],
+  ] as const) {
+    const f = fixture("CA", runtime);
+    const input = await f.prepare({ earlyCompare: flag as true });
+    expect((await f.handle(input)).status).toBe(409);
+    expect(f.sent).not.toHaveBeenCalled();
+    f.engine.stop();
+  }
+});

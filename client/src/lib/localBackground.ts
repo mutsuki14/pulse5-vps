@@ -10,6 +10,7 @@ import type {
 } from "@shared/background";
 
 type TimelineResponse = {
+  speed?: OpeningCheck["speed"];
   t: number;
   timeline: NonNullable<OpeningCheck["timeline"]>;
 };
@@ -72,6 +73,13 @@ export async function localCommand<T extends LocalCommand>(
   if (
     body.op === "timeline" &&
     (data.t !== body.t ||
+      (data.speed !== undefined &&
+        (!data.speed ||
+          !Array.isArray(data.speed.samples) ||
+          data.speed.samples.length > 4 ||
+          !data.speed.samples.every(
+            (p: unknown) => p && typeof p === "object",
+          ))) ||
       !Array.isArray(data.timeline) ||
       !data.timeline.every(
         (event: TimelineResponse["timeline"][number]) =>

@@ -7,6 +7,8 @@ import { modes, slot } from "../shared/pulse";
 import { openingEnd, validLateEntry } from "../shared/entry-window";
 import { runStats } from "./run-stats";
 import { RunHealth } from "./health";
+import { createEarlySignal } from "./early-signal";
+import { OpeningTrace } from "./opening-speed";
 import { fetchQuote, fetchReferenceQuote } from "./feed";
 export { runStats };
 import type {
@@ -76,6 +78,7 @@ const deps = {
   country: region,
   stream: createMarketStream,
   prime: warmSignalFeed,
+  early: createEarlySignal,
   async ticker(venue: ReviewVenue) {
     const quote = await (isVenue(venue)
       ? fetchReferenceQuote(venue)
@@ -110,6 +113,8 @@ type Active = {
   client?: LiveWallet;
   stream?: ReturnType<typeof createMarketStream>;
   monitor?: () => void;
+  trace?: OpeningTrace;
+  firstBook?: AbortController;
   priceWatch?: {
     t: number;
     side: 1 | -1;
@@ -134,6 +139,7 @@ function validPlan(p: LocalPlan) {
     modes.includes(p.mode) &&
     !badStakes(p.stakes, p.daily) &&
     (p.late === undefined || validLateEntry(p.late, p.limit)) &&
+    (p.earlyCompare === undefined || p.earlyCompare === true) &&
     (p.total === undefined || !badStakes(p.stakes, p.total)) &&
     !badLimits({ cost: p.stakes[0], daily: p.daily, limit: p.limit })
   );
@@ -211,6 +217,7 @@ function copyPlan(p: LocalPlan): LocalPlan {
     daily: p.daily,
     ...(p.total === undefined ? {} : { total: p.total }),
     limit: p.limit,
+    ...(p.earlyCompare ? { earlyCompare: true as const } : {}),
     ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
   };
 }
@@ -426,9 +433,28 @@ export function createBackground(
         session?.faults,
       ),
       openings: history.list().map((row) => {
+        if (!runtime?.prewarm && row.speed) {
+          const { speed: _, ...withoutSpeed } = row;
+          row = withoutSpeed;
+        }
         if (!compact || row.status === "checking" || !row.timeline?.length)
           return row;
-        const { timeline, ...summary } = row;
+        const { timeline, speed, ...summary } = row;
+        // Poll only the pair needed to compute the comparison totals.
+        // The historical 0–2s snapshots are loaded on expansion.
+        if (speed) {
+          const { compare, limit, early, standard } = speed;
+          return {
+            ...summary,
+            timelineCount: timeline.length,
+            speed: {
+              compare,
+              limit,
+              samples: [],
+              ...(compare ? { early, standard } : {}),
+            },
+          };
+        }
         return { ...summary, timelineCount: timeline.length };
       }),
       nextCheck,
@@ -448,6 +474,8 @@ export function createBackground(
     session = undefined;
     if (old) {
       old.sessionKey = undefined;
+      old.trace?.close();
+      old.firstBook?.abort();
       old.signer.close();
       if (old.monitor)
         state.reconciliation =
@@ -729,6 +757,10 @@ export function createBackground(
         validUntil > slot(seconds()) + 300 + 15,
       "授权有效期不足以覆盖下一场开局",
     );
+    ensure(
+      !p.earlyCompare || runtime?.prewarm,
+      "极速开局模拟仅适用于 VPS 后台",
+    );
     const plan = copyPlan(p);
     if (renewal)
       ensure(
@@ -872,24 +904,35 @@ export function createBackground(
     if (!runtime?.prewarm || (overrides.book && !overrides.stream)) return;
     // Coalesce a burst to one wake-up, never an order. Discard it when the
     // selected side leaves the band or the active slot or session changes.
-    s.stream = io.stream((t, up, down) => {
-      const watch = s.priceWatch;
-      if (!watch || watch.t !== t || session !== s) return;
-      const price = watch.side === 1 ? up : down;
-      if (price === undefined || !mayWake(s, t, price)) {
-        watch.queued = undefined;
-        return;
-      }
-      const queued = watch.queued;
-      watch.queued = { price, at: Date.now() };
-      if (busy) return;
-      if (Date.now() < watch.after) {
-        if (!queued) scheduleWake(s);
-        return;
-      }
-      clearTimeout(timer);
-      void tick(s);
-    });
+    s.stream = io.stream(
+      (t, up, down) => {
+        const watch = s.priceWatch;
+        if (!watch || watch.t !== t || session !== s) return;
+        const price = watch.side === 1 ? up : down;
+        if (price === undefined || !mayWake(s, t, price)) {
+          watch.queued = undefined;
+          return;
+        }
+        const queued = watch.queued;
+        watch.queued = { price, at: Date.now() };
+        if (busy) return;
+        if (Date.now() < watch.after) {
+          if (!queued) scheduleWake(s);
+          return;
+        }
+        clearTimeout(timer);
+        void tick(s);
+      },
+      (t, up, down) => {
+        if (
+          session === s &&
+          !state.paused &&
+          !state.resumeAt &&
+          s.trace?.t === t
+        )
+          s.trace.observe(up, down);
+      },
+    );
   }
   function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
     if (session !== s || !s.client) return;
@@ -939,6 +982,9 @@ export function createBackground(
     if (state.paused) return status();
     const pausedAt = Math.max(seconds(), (s.lastPause ?? 0) + 1);
     s.lastPause = pausedAt;
+    s.trace?.close();
+    s.trace = undefined;
+    s.firstBook?.abort();
     s.priceWatch = undefined;
     missed = undefined;
     set({
@@ -977,6 +1023,15 @@ export function createBackground(
     // Only this explicit, confirmed transition can change an existing
     // task's window. Keep all other settings and budgets from the server.
     const plan = copyPlan(state.plan!);
+    if (input.earlyCompare !== undefined) {
+      ensure(
+        typeof input.earlyCompare === "boolean" &&
+          (!input.earlyCompare || runtime?.prewarm),
+        "请核对极速模拟设置",
+      );
+      if (input.earlyCompare) plan.earlyCompare = true;
+      else delete plan.earlyCompare;
+    }
     if (input.late === null) delete plan.late;
     else if (input.late !== undefined) {
       ensure(
@@ -1072,9 +1127,12 @@ export function createBackground(
   function freshBook() {
     return health.read("book", readBook);
   }
-  async function readBook() {
+  async function readBook(stop?: AbortSignal) {
     const book = await (
-      session?.stream?.book(seconds()) ?? io.book(seconds())
+      stop
+        ? (session?.stream?.book(seconds(), stop) ??
+          io.book(seconds(), false, stop))
+        : (session?.stream?.book(seconds()) ?? io.book(seconds()))
     ).catch((e: unknown) => {
       throw unavailable(e);
     });
@@ -1082,6 +1140,45 @@ export function createBackground(
     if (issue) throw new QuoteUnavailable(issue);
     return book;
   }
+  // The first public snapshot does not depend on the chosen side. Never
+  // block abstention or ledger failure on this optional, cancellable read.
+  function beginBook(s: Active) {
+    const start = performance.now();
+    const controller = (s.firstBook = new AbortController());
+    const result = readBook(controller.signal).then(
+      (value) => ({
+        value,
+        at: Date.now() / 1000,
+        ms: performance.now() - start,
+      }),
+      (error: unknown) => ({ error, ms: performance.now() - start }),
+    );
+    return {
+      async use() {
+        const response = await result;
+        check(s);
+        ensure(
+          !state.paused && !controller.signal.aborted,
+          "已取消本场首份盘口核验",
+        );
+        health.result("book", "value" in response, Math.round(response.ms));
+        if ("error" in response) throw response.error;
+        const elapsed = Date.now() / 1000 - response.at;
+        if (
+          elapsed < 0 ||
+          elapsed > 0.75 ||
+          validateBook(response.value, seconds())
+        )
+          return null;
+        return response;
+      },
+      cancel() {
+        controller.abort();
+        if (s.firstBook === controller) s.firstBook = undefined;
+      },
+    };
+  }
+
   function fault(s: Active, stage: ReadStage, due = seconds() + 30) {
     (s.faults ??= new Map()).set(stage, due);
   }
@@ -1156,12 +1253,44 @@ export function createBackground(
     if (errors.length)
       throw errors.find((e) => e instanceof InvalidSession) ?? errors[0];
   }
+  function traceFor(s: Active, t: number) {
+    if (s.trace?.t === t) return s.trace;
+    s.trace?.close();
+    const plan = state.plan!;
+    const trace = (s.trace = new OpeningTrace(t, plan));
+    if (runtime?.prewarm && plan.earlyCompare)
+      trace.arm(
+        () => io.early(db, plan.source, plan.mode, t),
+        () =>
+          session === s &&
+          s.trace === trace &&
+          state.phase === "running" &&
+          !state.paused &&
+          !state.resumeAt &&
+          !state.waiting &&
+          t >= state.first! &&
+          seconds() >= s.previousClock - 2 &&
+          !expired(s) &&
+          !invalidGrant(s),
+      );
+    return trace;
+  }
   function schedule(s: Active) {
     if (session !== s) return;
     const ms = Date.now(),
       now = seconds(),
       t = slot(now),
       until = state.plan?.late?.until ?? openingEnd;
+    if (
+      runtime?.prewarm &&
+      !state.paused &&
+      !state.resumeAt &&
+      now >= t + 240 &&
+      t + 300 >= state.first! &&
+      now >= s.previousClock - 2 &&
+      t + 310 < s.expires
+    )
+      traceFor(s, t + 300);
     const active =
       t >= state.first! &&
       now - t < until &&
@@ -1169,14 +1298,15 @@ export function createBackground(
       s.attempted !== t;
     // Never carry the previous opening's backoff into the next one. Keep
     // separate deadlines for the first eligible read, floor and cutoff.
-    let delay = Math.min(15000, (t + 302) * 1000 + 100 - ms);
+    const margin = runtime?.prewarm ? 0 : 100;
+    let delay = Math.min(15000, (t + 302) * 1000 + margin - ms);
     if (state.paused) delay = 30000;
     else if (state.resumeAt && state.resumeAt > now)
       delay = Math.min(60000, state.resumeAt * 1000 - ms + 100);
     else if (active) {
       delay =
         now - t < 2
-          ? (t + 2) * 1000 + 100 - ms
+          ? (t + 2) * 1000 + margin - ms
           : Math.min(
               s.failures >= 2 ? 5000 : 2500,
               (t + (now - t < openingEnd ? openingEnd : until)) * 1000 +
@@ -1201,6 +1331,9 @@ export function createBackground(
     timer.unref?.();
   }
   function finishOpening() {
+    const current = history.activeSlot;
+    if (current !== undefined && session?.trace?.t === current)
+      session.trace.close();
     history.finish(undefined, missed !== undefined);
     if (missed !== undefined) {
       notify("alert", "本场有信号，技术核验未通过，请查看开局诊断");
@@ -1218,6 +1351,7 @@ export function createBackground(
       return;
     // Network work for next market metadata and the current minute is
     // independent. It cannot make an order eligible or suppress a real read.
+    traceFor(s, t);
     if (s.warmed !== t) {
       s.warmed = t;
       set({ warmAt: now });
@@ -1280,6 +1414,7 @@ export function createBackground(
     // attempt always consumes this slot, including a lost response.
     nextCheck = undefined;
     let entry: OpeningCheck | undefined;
+    let firstBook: ReturnType<typeof beginBook> | undefined;
     let checkingLedger = true,
       claiming = false,
       reserved = false,
@@ -1293,6 +1428,18 @@ export function createBackground(
       until = state.plan?.late?.until ?? openingEnd,
       cutoff = t + until,
       missedDeadline = "核验完成时已过 " + until + " 秒";
+    const cutoffResult = (row: OpeningCheck, reason: string) => {
+      const diagnosis = history.cutoffReason(t, cutoff);
+      if (diagnosis) {
+        history.event(t, reason);
+        row.reason = diagnosis + "，末次核验跨过 " + until + " 秒截止时间";
+        missed = undefined;
+      } else {
+        row.reason = reason;
+        if (row.side) missed = t;
+      }
+      set({ message: row.reason + "，跳过本场。" });
+    };
     try {
       check(s);
       const p = state.plan!,
@@ -1348,7 +1495,17 @@ export function createBackground(
         return;
       }
       if (now - t < 2) return;
+      const trace = traceFor(s, t);
+      trace.stopSampler();
       entry = history.begin(t, now, p);
+      entry.speed = trace.data;
+      if (
+        runtime?.prewarm &&
+        entry.checks === 1 &&
+        !s.faults?.size &&
+        !state.waiting
+      )
+        firstBook = beginBook(s);
       const previousSide = entry.side;
       const readStart = performance.now();
       if (woke) history.event(t, "收到实时价格提醒，重新核验");
@@ -1361,19 +1518,42 @@ export function createBackground(
       } = {};
       const [records, resultSignal] = await Promise.allSettled([
         list(s),
-        health.read(
-          "signal",
-          () =>
-            io.signal(
-              db,
-              pinned?.venue ?? p.source,
-              p.mode,
-              now,
-              (reason, venue) => Object.assign(report, { reason, venue }),
-              until,
-            ),
-          () => report.reason !== "unavailable" && report.reason !== "stale",
-        ),
+        health
+          .read(
+            "signal",
+            () =>
+              io.signal(
+                db,
+                pinned?.venue ?? p.source,
+                p.mode,
+                now,
+                (reason, venue) => Object.assign(report, { reason, venue }),
+                until,
+              ),
+            () => report.reason !== "unavailable" && report.reason !== "stale",
+          )
+          .then((signal) => {
+            if (session === s && !state.paused && !trace.data.standard) {
+              const side = signal?.round.picks[p.mode]?.side;
+              if (
+                signal &&
+                signal.round.t === t &&
+                signal.round.source === "live" &&
+                (p.source === "auto" || signal.venue === p.source) &&
+                (side === 1 || side === -1 || side === 0)
+              ) {
+                trace.standard(signal.venue, side);
+                if (side)
+                  history.event(
+                    t,
+                    side === 1 ? "开局信号看涨" : "开局信号看跌",
+                    performance.now() - readStart,
+                  );
+              } else if (!signal && report.reason === "abstain" && report.venue)
+                trace.standard(report.venue, 0);
+            }
+            return signal;
+          }),
       ]);
       check(s);
       if (state.paused) return;
@@ -1400,12 +1580,6 @@ export function createBackground(
         entry.side =
           direction === 1 || direction === -1 ? direction : undefined;
       } else if (report.venue && !entry.side) entry.venue = report.venue;
-      if (entry.side && previousSide !== entry.side)
-        history.event(
-          t,
-          entry.side === 1 ? "开局信号看涨" : "开局信号看跌",
-          performance.now() - readStart,
-        );
       const unavailable =
         resultSignal.status === "rejected" || report.reason === "unavailable";
       if (unavailable) {
@@ -1431,9 +1605,7 @@ export function createBackground(
       }
       checkingLedger = false;
       if (slot(seconds()) !== t || seconds() >= cutoff) {
-        entry.reason = "开局或上笔" + missedDeadline;
-        if (entry.side) missed = t;
-        set({ message: entry.reason + "，跳过本场。" });
+        cutoffResult(entry, "开局或上笔" + missedDeadline);
         return;
       }
       const seq = log.sequence!;
@@ -1480,20 +1652,34 @@ export function createBackground(
         s.priceWatch = { t, side, after: 0 };
       const watch = s.priceWatch;
       watch.after = Date.now() + 1000;
-      const quote = async () => {
+      const quote = async (first = false) => {
+        const prepared = first && firstBook ? await firstBook.use() : null;
+        check(s);
+        ensure(!state.paused && seconds() < cutoff, "已暂停或过了下单时段");
         const start = performance.now();
-        const current = await freshBook();
-        if (session === s)
-          history.quote(t, current, p, side, performance.now() - start);
+        const current = prepared?.value ?? (await freshBook());
+        if (session === s && !state.paused && seconds() < cutoff) {
+          trace.book(
+            current,
+            side,
+            principal,
+            prepared?.at ?? Date.now() / 1000,
+          );
+          history.quote(
+            t,
+            current,
+            p,
+            side,
+            prepared?.ms ?? performance.now() - start,
+          );
+        }
         return current;
       };
-      const book = await quote();
+      const book = await quote(true);
       check(s);
       if (state.paused) return;
       if (slot(seconds()) !== t || seconds() >= cutoff) {
-        entry.reason = "取得盘口时已过 " + until + " 秒";
-        missed = t;
-        set({ message: entry.reason + "，跳过本场。" });
+        cutoffResult(entry, "取得盘口时已过 " + until + " 秒");
         return;
       }
       const cost = autoCost(principal, book);
@@ -1744,7 +1930,10 @@ export function createBackground(
             )
               healthy(s, "wallet");
           },
-          dispatch: () => history.dispatched(t),
+          dispatch: () => {
+            trace.dispatch();
+            history.dispatched(t);
+          },
         },
       );
       check(s);
@@ -1840,8 +2029,7 @@ export function createBackground(
         !limited &&
         e instanceof LocalFailure
       ) {
-        entry.reason = missedDeadline;
-        set({ message: entry.reason + "，跳过本场。" });
+        cutoffResult(entry, missedDeadline);
         return;
       }
       if (!permission && !attempted && !limited) {
@@ -1938,6 +2126,7 @@ export function createBackground(
         fault(s, "wallet", Math.max(t + 90, seconds() + 30));
       }
     } finally {
+      firstBook?.cancel();
       busy = false;
       if (session === s) {
         // Wait for every parallel check to settle before announcing recovery.
@@ -2273,7 +2462,11 @@ export function createBackground(
               row && Number.isSafeInteger(input.t),
               "该场次的诊断已不可用",
             );
-            return Response.json({ t: row.t, timeline: row.timeline ?? [] });
+            return Response.json({
+              t: row.t,
+              timeline: row.timeline ?? [],
+              ...(runtime?.prewarm && row.speed ? { speed: row.speed } : {}),
+            });
           }
           case "status":
             return Response.json(status(input.compact === true));

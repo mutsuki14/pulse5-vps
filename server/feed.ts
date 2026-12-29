@@ -52,12 +52,16 @@ async function json(
   url: URL,
   source: FeedSource,
   deadline: number,
+  cancel?: AbortSignal,
 ): Promise<unknown> {
+  cancel?.throwIfAborted();
   await pace(source, deadline);
+  cancel?.throwIfAborted();
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new Error("Feed deadline exceeded");
+  const timeout = AbortSignal.timeout(Math.min(REQUEST_TIMEOUT, remaining));
   const response = await fetch(url, {
-    signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT, remaining)),
+    signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout,
     redirect: "error",
     credentials: "omit",
     headers: {
@@ -177,6 +181,7 @@ export async function fetchBars(
   end: number,
   format: "unix" | "iso" | "recent" | "advanced" | "closed" = "unix",
   stopAt = Infinity,
+  cancel?: AbortSignal,
 ): Promise<Bar[]> {
   if (!unix(start) || !unix(end) || end < start || end - start > 3 * DAY)
     throw new RangeError(
@@ -209,7 +214,7 @@ export async function fetchBars(
           : hi;
       url.searchParams.set("end", stamp(until));
     }
-    const data = await json(url, "coinbase", deadline);
+    const data = await json(url, "coinbase", deadline, cancel);
     const items = record(data)?.candles;
     const rows =
       advanced && Array.isArray(items)
@@ -248,11 +253,18 @@ export async function fetchQuote(): Promise<Quote> {
 async function referenceRows(
   venue: ReferenceVenue,
   kind: "bars" | "trades",
+  stopAt = Infinity,
+  cancel?: AbortSignal,
 ): Promise<unknown[]> {
   if (typeof venue !== "string" || !Object.hasOwn(REFERENCE, venue))
     throw new RangeError("Unknown reference venue");
   const url = new URL(REFERENCE[venue][kind]);
-  const payload = await json(url, venue, Date.now() + 6_500);
+  const payload = await json(
+    url,
+    venue,
+    Math.min(stopAt, Date.now() + 6_500),
+    cancel,
+  );
   let rows: unknown;
   if (venue === "kraken") {
     const body = record(payload);
@@ -272,8 +284,10 @@ async function referenceRows(
 /** Keep the forming minute for charts. Only the exchange can supply missing minutes. */
 export async function fetchReferenceBars(
   venue: ReferenceVenue,
+  stopAt = Infinity,
+  cancel?: AbortSignal,
 ): Promise<Bar[]> {
-  const rows = await referenceRows(venue, "bars");
+  const rows = await referenceRows(venue, "bars", stopAt, cancel);
   const bars = new MinuteBars();
   const end = Math.floor(Date.now() / 60_000) * 60 + 60;
   const start = end - (venue === "kraken" ? 720 : 240) * 60;

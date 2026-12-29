@@ -3,6 +3,7 @@ import type { LocalPlan, OpeningCheck } from "../shared/background";
 import { modes } from "../shared/pulse";
 import type { LiveMarket } from "../shared/live-market";
 import { openingEnd } from "../shared/entry-window";
+import { parseSpeed } from "./opening-speed";
 
 // Separate from both the authorization checkpoint and the trading ledger.
 // The engine never uses these diagnostics to decide whether it may place an order.
@@ -60,25 +61,19 @@ function parse(row: OpeningCheck): OpeningCheck[] {
   )
     item.maxDepth = row.maxDepth;
   if (typeof row.technical === "boolean") item.technical = row.technical;
+  if (row.speed) item.speed = parseSpeed(row.speed, t);
   if (Array.isArray(row.timeline))
-    item.timeline = row.timeline
-      .slice(0, eventLimit)
-      .flatMap((e) =>
-        e &&
-        timestamp(e.at) &&
-        typeof e.text === "string" &&
-        e.text.length <= 120
-          ? [
-              {
-                at: e.at,
-                text: e.text,
-                ...(Number.isSafeInteger(e.ms) && e.ms! >= 0
-                  ? { ms: e.ms }
-                  : {}),
-              },
-            ]
-          : [],
-      );
+    item.timeline = row.timeline.slice(0, eventLimit).flatMap((e) =>
+      e && timestamp(e.at) && typeof e.text === "string" && e.text.length <= 120
+        ? [
+            {
+              at: e.at,
+              text: e.text,
+              ...(Number.isSafeInteger(e.ms) && e.ms! >= 0 ? { ms: e.ms } : {}),
+            },
+          ]
+        : [],
+    );
   return [item];
 }
 
@@ -86,6 +81,7 @@ export class OpeningHistory {
   private rows: OpeningCheck[] = [];
   private current?: OpeningCheck;
   private lastPrice?: string;
+  private lastBookAt?: number;
 
   constructor(private store?: HistoryStore) {
     try {
@@ -102,6 +98,31 @@ export class OpeningHistory {
       : this.rows;
   }
 
+  get activeSlot() {
+    return this.current?.t;
+  }
+
+  // A last poll can straddle the close after many valid, unbuyable books.
+  // Keep the actual condition as the main reason, but never infer that a
+  // prolonged data gap or an interruption after a viable check was harmless.
+  cutoffReason(t: number, cutoff: number) {
+    const row = this.current;
+    if (
+      !row ||
+      row.t !== t ||
+      !row.side ||
+      !row.speed ||
+      row.status !== "checking" ||
+      !this.lastBookAt ||
+      cutoff - this.lastBookAt > 10 ||
+      row.speed.enoughAt
+    )
+      return;
+    if (row.firstInRange !== undefined)
+      return "窗口内价格曾达标，但限价内卖盘深度不足";
+    return "窗口内未观察到符合价格条件的有效卖盘";
+  }
+
   begin(t: number, at: number, { source, mode }: LocalPlan) {
     if (this.current?.t !== t) {
       this.finish();
@@ -115,6 +136,7 @@ export class OpeningHistory {
         reason: "正在核验开局和上笔结果",
       };
       this.lastPrice = undefined;
+      this.lastBookAt = undefined;
       this.event(t, "开始核验开局和账本");
     }
     this.current.checks++;
@@ -159,6 +181,7 @@ export class OpeningHistory {
     if (!row || row.t !== t || book.t !== t) return;
     const now = Date.now() / 1000;
     if (now >= t + (plan.late?.until ?? openingEnd)) return;
+    this.lastBookAt = now;
     const asks = (side === 1 ? book.up : book.down).asks;
     const step = Math.round(Number(book.tick) * 10000);
     const cap = (Math.floor(plan.limit / step) * step) / 10000;

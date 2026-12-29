@@ -112,19 +112,25 @@ export function review(snapshot: Opening, first: Bar): Review {
  * outcome and review never change the original proxy-gated opening streak.
  */
 export function nextPrior(prev: Round | null): ByMode<number> {
-  const result = blank();
   if (
     !prev ||
     (prev.proxy !== 1 && prev.proxy !== -1) ||
     prev.end === null ||
     !Number.isFinite(prev.end)
   )
-    return result;
+    return blank();
+  return priorForProxy(prev, prev.proxy);
+}
+
+/** A read-only comparison can compute both outcomes before the final minute
+ * closes. Only the confirmed proxy selects a branch for the live strategy. */
+export function priorForProxy(prev: Round, proxy: Direction): ByMode<number> {
+  const result = blank();
   for (const mode of modes) {
     const pick = prev.picks[mode];
     const before = count(pick.prior);
     result[mode] =
-      pick.side === 0 ? before : pick.side === prev.proxy ? 0 : before + 1;
+      pick.side === 0 ? before : pick.side === proxy ? 0 : before + 1;
   }
   return result;
 }

@@ -10,6 +10,7 @@ export type LocalPlan = {
   total?: number; // optional cumulative limit in cents for this continuous run
   limit: number;
   late?: LateEntry;
+  earlyCompare?: true;
 };
 export type LocalTicket = { address: string; token: string };
 export type LocalStart = LocalTicket & {
@@ -39,11 +40,38 @@ export type LocalCommand =
       pausedAt: number;
       confirmed: true;
       late?: LateEntry | null;
+      earlyCompare?: boolean;
     }
   | { op: "timeline"; t: number }
   | { op: "status"; compact?: boolean }
   | { op: "stop" };
+// Prices are dollars per share. Timestamps are local receipt times, seconds.
+export type PricePoint = {
+  at: number;
+  up?: number;
+  down?: number;
+  offset?: 0 | 0.5 | 1 | 2;
+};
+export type TimedSignal = {
+  at: number;
+  side: -1 | 0 | 1;
+  venue: ReviewVenue;
+  price?: PricePoint;
+};
+export type OpeningSpeed = {
+  compare: boolean;
+  early?: TimedSignal;
+  standard?: TimedSignal;
+  samples: PricePoint[];
+  firstCheck?: PricePoint;
+  dispatch?: PricePoint;
+  wsInRangeAt?: number;
+  enoughAt?: number;
+  minAsk?: number;
+  limit: number;
+};
 export type OpeningCheck = {
+  speed?: OpeningSpeed;
   t: number;
   at: number;
   checks: number;

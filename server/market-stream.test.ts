@@ -8,6 +8,7 @@ const iso = (t: number) => new Date(t * 1000).toISOString();
 const advance = (seconds: number) =>
   vi.advanceTimersByTimeAsync(seconds * 1000);
 const wake = vi.fn();
+const observe = vi.fn();
 const sockets: Socket[] = [];
 let stream: ReturnType<typeof createMarketStream>;
 let ids: string[];
@@ -129,7 +130,8 @@ beforeEach(() => {
   fetchPublic.mockClear();
   vi.stubGlobal("fetch", fetchPublic);
   wake.mockClear();
-  stream = createMarketStream(wake);
+  observe.mockReset();
+  stream = createMarketStream(wake, observe);
 });
 afterEach(() => {
   stream.close();
@@ -179,6 +181,75 @@ it("supports price wakeups during the extension but never past +180", async () =
   vi.setSystemTime((T + 180) * 1000);
   ws.receive(change(ids[1]));
   expect(wake).toHaveBeenCalledOnce();
+  expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
+});
+
+it("observes paired asks from +0 while leaving the real wake-up gated until +2", async () => {
+  vi.setSystemTime((T - 1) * 1000);
+  await stream.warm(T);
+  const ws = sockets[0].open();
+  ws.receive(pair());
+  expect(observe).not.toHaveBeenCalled();
+  await advance(1);
+  ws.receive(pair());
+  expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
+  ws.receive("PONG");
+  ws.receive({ event_type: "last_trade_price" });
+  expect(observe).toHaveBeenCalledOnce();
+  await advance(0.5);
+  ws.receive(change(ids[1]));
+  expect(observe).toHaveBeenLastCalledWith(T, 0.49, 0.48);
+  await advance(1.499);
+  ws.receive(change(ids[1], { seq: 13, size: "0" }));
+  expect(observe).toHaveBeenLastCalledWith(T, 0.59, 0.48);
+  expect(wake).not.toHaveBeenCalled();
+  await advance(0.001);
+  observe.mockImplementationOnce(() => {
+    throw Error("diagnostic failed");
+  });
+  ws.receive(change(ids[0], { price: "0.47" }));
+  expect(wake).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.47);
+  expect(stream.status().connected).toBe(true);
+  expect(fetchPublic).toHaveBeenCalledOnce();
+});
+
+it("never infers a post-open best price from a pre-open snapshot, buys or other levels", async () => {
+  vi.setSystemTime(T * 1000 - 500);
+  await stream.warm(T);
+  const ws = sockets[0].open();
+  ws.receive(pair().map((row) => ({ ...row, timestamp: String(T * 1000) })));
+  await advance(0.5);
+  ws.receive(book(ids[1]));
+  ws.receive(change(ids[0], { side: "BUY" }));
+  ws.receive(change(ids[0], { price: "0.73", seq: 13 }));
+  expect(observe).not.toHaveBeenCalled();
+  ws.receive(change(ids[0], { side: "BUY", seq: 14, best_ask: "0.48" }));
+  expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
+  ws.receive(change(ids[0], { price: "0.48", seq: 15, size: "0" }));
+  expect(observe).toHaveBeenLastCalledWith(T, 0.59, 0.73);
+  expect(wake).not.toHaveBeenCalled();
+});
+
+it("keeps observer and subscription alive after cancellation of a speculative HTTP book", async () => {
+  await stream.warm(T);
+  const ws = sockets[0].open();
+  const abort = new AbortController();
+  const cancel = vi.fn();
+  fetchPublic.mockResolvedValueOnce(
+    new Response(new ReadableStream({ cancel })),
+  );
+  const read = stream.book(T + 4, abort.signal);
+  const failed = expect(read).rejects.toMatchObject({ name: "AbortError" });
+  await advance(0.1);
+  abort.abort();
+  await failed;
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(fetchPublic).toHaveBeenCalledTimes(2);
+  expect(ws.close).not.toHaveBeenCalled();
+  ws.receive(pair());
+  expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
+  expect((await stream.book(T + 4)).up.asks[0].price).toBe(0.63);
+  expect(sockets).toHaveLength(1);
 });
 it("tracks per-asset changes and removals, and rechecks real HTTP terms on every read even with a live feed", async () => {
   await stream.warm(T);
@@ -357,6 +428,33 @@ it.each(["close", "order"])(
     expect(sockets).toHaveLength(why === "close" ? 0 : 1);
   },
 );
+
+it("leaves an independent subscription warmup running when a first book is abandoned", async () => {
+  const ready = Promise.withResolvers<void>();
+  const stop = new AbortController();
+  const cancel = vi.fn();
+  const original = fetchPublic.getMockImplementation()!;
+  fetchPublic
+    .mockImplementationOnce(async (url, options?: RequestInit) => {
+      await ready.promise;
+      expect(options?.signal?.aborted).toBe(false);
+      return original(url);
+    })
+    .mockResolvedValueOnce(new Response(new ReadableStream({ cancel })));
+  const warm = stream.warm(T);
+  const pending = expect(stream.book(T + 4, stop.signal)).rejects.toMatchObject(
+    { name: "AbortError" },
+  );
+  await advance(0.01);
+  stop.abort();
+  await pending;
+  expect(cancel).toHaveBeenCalledOnce();
+  ready.resolve();
+  await warm;
+  expect(sockets).toHaveLength(1);
+  sockets[0].open().receive(pair());
+  expect(observe).toHaveBeenCalledExactlyOnceWith(T, 0.59, 0.48);
+});
 
 it("remains HTTP-only when WebSocket is unavailable", async () => {
   vi.stubGlobal("WebSocket", undefined);

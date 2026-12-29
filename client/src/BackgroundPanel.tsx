@@ -5,6 +5,7 @@ import type { LocalState, OpeningCheck } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, pct, Side } from "./ui";
+import { EarlyComparison } from "./OpeningSpeed";
 import {
   ExecutionStatistics,
   OpeningTimeline,
@@ -12,6 +13,7 @@ import {
 } from "./ExecutionDashboard";
 import { isRunning, localCommand } from "./lib/localBackground";
 import {
+  EarlyOption,
   EntryWindow,
   entryDraft,
   entrySummary,
@@ -38,9 +40,11 @@ const checkLabels = {
 const OpeningHistory = memo(function OpeningHistory({
   rows,
   stale,
+  vps,
 }: {
   rows: OpeningCheck[];
   stale: boolean;
+  vps: boolean;
 }) {
   const [onlyMisses, setOnlyMisses] = useState(false);
   const tagged = rows.filter(
@@ -69,7 +73,7 @@ const OpeningHistory = memo(function OpeningHistory({
         </span>
       </div>
       <p>{r.reason}</p>
-      <OpeningTimeline row={r} />
+      <OpeningTimeline row={r} vps={vps} />
     </li>
   ));
   return (
@@ -140,6 +144,7 @@ export function BackgroundPanel({
   const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
   const [confirmation, setConfirmation] = useState("");
   const [entry, setEntry] = useState(entryDraft);
+  const [earlyCompare, setEarlyCompare] = useState(false);
   const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
   const hot = isRunning(state) || !!state?.waiting,
@@ -167,6 +172,7 @@ export function BackgroundPanel({
     if (!state?.session || !canChange || changingDisabled) return;
     if (paused && !confirming) {
       setEntry(entryDraft(p?.late));
+      setEarlyCompare(vps && p?.earlyCompare === true);
       setConfirmation(pauseKey);
       return;
     }
@@ -183,6 +189,9 @@ export function BackgroundPanel({
               session: state.session,
               pausedAt: state.pausedAt!,
               ...(edited ? { late: late ?? null } : {}),
+              ...(vps && earlyCompare !== !!p?.earlyCompare
+                ? { earlyCompare }
+                : {}),
             }
           : { op: "pause", session: state.session },
       );
@@ -192,6 +201,7 @@ export function BackgroundPanel({
         reply.session !== state.session ||
         (paused &&
           (!reply.plan ||
+            (vps && !!reply.plan.earlyCompare !== earlyCompare) ||
             reply.plan.late?.min !== late?.min ||
             reply.plan.late?.until !== late?.until))
       )
@@ -286,6 +296,13 @@ export function BackgroundPanel({
             limit={p.limit}
             disabled={busy || !!switching}
           />
+          {vps && (
+            <EarlyOption
+              checked={earlyCompare}
+              disabled={busy || !!switching}
+              onChange={setEarlyCompare}
+            />
+          )}
           {edited && !entryError && (
             <p role="status">
               确认后更改下单时段。{entrySummary(late, p.limit)}。
@@ -427,6 +444,13 @@ export function BackgroundPanel({
             <small>{p.late ? "延长时段 · 沿用原开局" : "下单时段"}</small>
             <b>{entrySummary(p.late, p.limit)}</b>
           </div>
+          {vps && (
+            <div>
+              <small>极速开局模拟</small>
+              <b>{p.earlyCompare ? "已开启 · 只读" : "关闭"}</b>
+              <small>实盘使用标准信号</small>
+            </div>
+          )}
           {hot && state.resumeAt && (
             <div>
               <small>{paused ? "额度重置时间" : "恢复时间"} · UTC+8</small>
@@ -464,8 +488,15 @@ export function BackgroundPanel({
         </p>
       )}
       {state?.health && <SystemHealth items={state.health} stale={failed} />}
+      {vps && state?.openings && (
+        <EarlyComparison
+          rows={state.openings}
+          enabled={hot && !!p?.earlyCompare}
+          stale={failed}
+        />
+      )}
       {state?.openings && (
-        <OpeningHistory rows={state.openings} stale={failed} />
+        <OpeningHistory rows={state.openings} stale={failed} vps={vps} />
       )}
       {state && <ExecutionStatistics stale={failed} />}
       {p && (
@@ -501,6 +532,9 @@ export function BackgroundPanel({
                 : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>
+            {hot &&
+              state?.waiting !== "authorization" &&
+              "确认继续时也可开关极速开局模拟。"}
             {publicVps()
               ? "关闭浏览器或电脑不会停止 VPS 上的任务。"
               : "断开 SSH 或关闭电脑不会停止 VPS 上的任务。"}

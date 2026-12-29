@@ -223,6 +223,11 @@ function networkFailure(name: string, e: unknown, expired: boolean) {
     true,
   );
 }
+// A no-longer-needed speculative request must not generate a retry or
+// expose its caller-provided abort reason. Provider timeouts still retry.
+function checkReading(stop?: AbortSignal) {
+  if (stop?.aborted) throw new DOMException("盘口请求已取消", "AbortError");
+}
 async function get(
   url: string,
   name: string,
@@ -230,6 +235,7 @@ async function get(
   ids?: string[],
   stop?: AbortSignal,
 ): Promise<unknown> {
+  checkReading(stop);
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new MarketError(name + "请求超时", true);
   const timeout = AbortSignal.timeout(Math.min(6000, remaining));
@@ -298,6 +304,7 @@ async function get(
       throw new MarketError(name + "返回的数据格式异常，未获得有效 JSON", true);
     }
   } catch (e) {
+    checkReading(stop);
     if (e instanceof MarketError) throw e;
     throw networkFailure(name, e, signal.aborted);
   }
@@ -398,6 +405,7 @@ async function currentBooks(
   now: number,
   started: number,
   deadline: number,
+  stop?: AbortSignal,
 ) {
   const ids = [m.upId, m.downId];
   try {
@@ -408,6 +416,8 @@ async function currentBooks(
             BOOK + id,
             i === 0 ? "CLOB 上涨盘口" : "CLOB 下跌盘口",
             deadline,
+            undefined,
+            stop,
           ),
           id,
           m,
@@ -425,6 +435,7 @@ async function currentBooks(
     if (down.status === "rejected") throw down.reason;
     return checkBooks(up.value, down.value, t, now, started);
   } catch (e) {
+    checkReading(stop);
     if (!(e instanceof MarketError && e.retryable) || Date.now() >= deadline)
       throw e;
     // The batch endpoint is a public order-book read. It may return the two
@@ -434,6 +445,7 @@ async function currentBooks(
       "CLOB 双边盘口",
       deadline,
       ids,
+      stop,
     );
     ensure(Array.isArray(batch) && batch.length === 2, "CLOB 双边盘口不完整");
     const [up, down] = ids.map((id) =>
@@ -449,14 +461,17 @@ async function currentBooks(
 export async function loadLiveMarket(
   now: number,
   display = false,
+  stop?: AbortSignal,
 ): Promise<LiveMarket> {
+  checkReading(stop);
   ensure(Number.isSafeInteger(now) && now >= 1e9 && now < 1e10, STALE);
   const started = Date.now(),
     deadline = started + 15000,
     t = Math.floor(now / 300) * 300;
   const slug = "btc-updown-5m-" + t;
-  const m = await currentEvent(slug, t, deadline, display);
-  const books = await currentBooks(m, t, now, started, deadline);
+  const m = await currentEvent(slug, t, deadline, display, stop);
+  const books = await currentBooks(m, t, now, started, deadline, stop);
+  checkReading(stop);
   return {
     t,
     closesAt: t + 300,
