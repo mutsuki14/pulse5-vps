@@ -25,8 +25,7 @@ let now = t + 3;
 let db: ReturnType<typeof openDatabase>;
 
 // A large wick in the final closed minute makes the base direction unambiguous.
-function bars(sign = 1): Bar[] {
-  const current = slot(now);
+function bars(sign = 1, current = slot(now)): Bar[] {
   return Array.from({ length: 120 }, (_, i) => {
     const o = 50_000 + (i % 7);
     const wick = i === 118;
@@ -347,4 +346,122 @@ it("warms the selected backup only and skips last-second history downloads", asy
   await warmSignalFeed(db, "auto", t);
   expect(fetchBars).not.toHaveBeenCalled();
   expect(fetchQuote).not.toHaveBeenCalled();
+});
+
+function currentBars(sign: number) {
+  // Deliberately reverse the first-minute result after the opening is saved.
+  return bars(sign, Math.floor(now / 60) * 60).map((b) =>
+    b.t === slot(now)
+      ? { ...b, c: b.o + sign * 200, h: b.o + 210, l: b.o - 210 }
+      : b,
+  );
+}
+
+const extended = (source: Source, until = 180) =>
+  backgroundSignal(db, source, "base", now, undefined, until);
+
+it.each(["coinbase", "gate"] as const)(
+  "keeps the frozen %s pick through minute changes, ignoring a contrary review",
+  async (source) => {
+    const first = await sample(source);
+    expect(first!.round.source).toBe("live");
+    const side = first!.round.picks.base.side;
+    vi.mocked(fetchBars).mockImplementation(async () => currentBars(-side));
+    vi.mocked(fetchReferenceBars).mockImplementation(async () =>
+      currentBars(-side),
+    );
+    for (const offset of [55, 65, 125, 179]) {
+      now = t + offset;
+      expect(await sample(source)).toBeNull();
+      const late = await extended(source);
+      expect(late?.venue).toBe(source);
+      expect(late?.round.t).toBe(t);
+      expect(late?.round.picks).toEqual(first!.round.picks);
+      if (offset >= 65) expect(late?.round.review?.side).toBe(-side);
+    }
+    now = t + 180;
+    expect(await extended(source)).toBeNull();
+  },
+);
+
+it("cannot manufacture a new live opening in the remaining five seconds or use a backfill", async () => {
+  for (const offset of [55, 59, 122]) {
+    now = t + offset;
+    for (const source of ["auto", "coinbase", "gate"] as const) {
+      const report = vi.fn();
+      expect(
+        await backgroundSignal(db, source, "base", now, report, 180),
+      ).toBeNull();
+      expect(report.mock.calls[0][0]).toBe("stale");
+    }
+  }
+  expect(fetchReferenceBars).not.toHaveBeenCalled();
+  expect(fetchBars).not.toHaveBeenCalled();
+  expect(
+    await db.prepare("SELECT COUNT(*) AS n FROM pulse_rounds").first(),
+  ).toEqual({ n: 0 });
+  const { sync } = await import("./worker");
+  vi.mocked(fetchBars).mockImplementation(async () => currentBars(1));
+  await sync(db, { waitUntil() {} });
+  expect(
+    await db
+      .prepare(
+        "SELECT json_extract(body,'$.source') AS source FROM pulse_rounds WHERE t=?",
+      )
+      .bind(t)
+      .first(),
+  ).toEqual({ source: "backfill" });
+  expect(await extended("coinbase")).toBeNull();
+});
+
+it("uses only a previously captured auto fallback and rejects stale data from that venue", async () => {
+  const first = await sample("gate");
+  now = t + 55;
+  expect((await extended("auto"))?.round.picks).toEqual(first!.round.picks);
+  expect(
+    vi.mocked(fetchReferenceQuote).mock.calls.map(([source]) => source),
+  ).toEqual(["gate", "gate"]);
+  now = t + 123;
+  vi.mocked(fetchReferenceBars).mockImplementation(async () => currentBars(1));
+  vi.mocked(fetchReferenceQuote).mockResolvedValueOnce({
+    t: now - 21,
+    price: 50_000,
+  });
+  expect(await extended("auto")).toBeNull();
+  expect((await extended("auto"))?.venue).toBe("gate");
+  expect(fetchQuote).not.toHaveBeenCalled();
+});
+
+it("rejects invalid extension times, stale primary quotes and completion at the chosen cutoff", async () => {
+  for (const until of [0, 54, 55.5, 181, NaN, Infinity])
+    expect(await extended("coinbase", until)).toBeNull();
+  expect(fetchQuote).not.toHaveBeenCalled();
+  await sample("coinbase");
+  now = t + 75;
+  vi.mocked(fetchBars).mockImplementation(async () => currentBars(1));
+  vi.mocked(fetchQuote).mockResolvedValueOnce({ t: now - 21, price: 50_000 });
+  expect(await extended("coinbase")).toBeNull();
+  vi.mocked(fetchQuote).mockImplementationOnce(async () => {
+    now = t + 76;
+    return { t: now, price: 50_000 };
+  });
+  expect(await extended("coinbase", 76)).toBeNull();
+  expect((await extended("coinbase", 77))?.venue).toBe("coinbase");
+});
+
+it("publishes extended foreground candle checks without waiting for historical settlement", async () => {
+  await sample("coinbase");
+  now = t + 307;
+  await sample("coinbase");
+  const blocked =
+    Promise.withResolvers<Awaited<ReturnType<typeof fetchOfficial>>>();
+  vi.mocked(fetchOfficial).mockReturnValueOnce(blocked.promise);
+  vi.mocked(fetchBars).mockImplementation(async () => currentBars(-1));
+  now = t + 365;
+  try {
+    expect((await extended("coinbase"))?.venue).toBe("coinbase");
+    expect(fetchOfficial).toHaveBeenCalledTimes(2);
+  } finally {
+    blocked.resolve(new Map());
+  }
 });

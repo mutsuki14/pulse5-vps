@@ -76,5 +76,31 @@ JS
   echo "Web update $result. Ledger, settings, credentials and archives verified."
 }
 test_update 900.0.1 900.0.1 success
+# Updating must leave the default window alone. Simulate explicit opt-in
+# against this container's disposable ledger before the rollback exercise.
+su-exec pulse5 node --input-type=module - "$db" <<'JS'
+import assert from "node:assert/strict";
+const dir = "/opt/pulse5/current/app";
+process.chdir(dir);
+const {openDatabase} = await import(dir + "/sqlite.mjs");
+const ledger = openDatabase(process.argv[2]);
+assert.equal(ledger.configureLateEntry(false), false);
+assert.equal(ledger.configureLateEntry(true), true);
+await ledger.prepare(`INSERT INTO pulse_live_orders
+  (id,owner,t,side,price,shares,cost,daily,venue,mode,condition_id,status,claimed,account,step)
+  VALUES('late-test','offline',600,-1,0.6,5,320,500,'gate','strict','offline','matched',779,?,1)`).bind("b".repeat(64)).run();
+ledger.close();
+JS
 sleep 10
 test_update 900.0.2 900.0.1 rolledBack
+su-exec pulse5 node --input-type=module - "$db" <<'JS'
+import assert from "node:assert/strict";
+const dir = "/opt/pulse5/current/app";
+process.chdir(dir);
+const {openDatabase} = await import(dir + "/sqlite.mjs");
+const ledger = openDatabase(process.argv[2]);
+assert.equal(ledger.configureLateEntry(false), true);
+assert.equal((await ledger.prepare("SELECT claimed-t AS age FROM pulse_live_orders WHERE id='late-test'").first()).age, 179);
+ledger.close();
+console.log("Late order timestamp and ledger verified after rollback.");
+JS

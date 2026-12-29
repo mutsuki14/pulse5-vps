@@ -1,4 +1,5 @@
 import { refreshingPreview } from "../shared/preview";
+import { openingEnd } from "../shared/entry-window";
 import type { D1 } from "./db";
 import { type Bar, type Round, slot, seconds } from "../shared/pulse";
 import { freshQuote, type Reference, type Venue } from "../shared/api";
@@ -10,6 +11,7 @@ import { derive } from "./derive";
 const snapshotId: Record<Venue, number> = { kraken: 2, bitstamp: 3, gate: 4 };
 type Snapshot = { bars: Bar[]; rounds: Round[] };
 type Cached = Snapshot & { refreshed: number };
+type Sample = Reference & { missingOpening?: true };
 const minute = (t: number) => Math.floor(t / 60) * 60;
 
 async function cached(db: D1, venue: Venue): Promise<Cached> {
@@ -49,8 +51,8 @@ function logUnavailable(venue: Venue, kind: string, error: unknown) {
   console.warn("Reference feed unavailable", venue, kind, reason);
 }
 
-async function snapshot(db: D1, venue: Venue, now: number) {
-  const old = await cached(db, venue);
+async function snapshot(db: D1, venue: Venue, now: number, prior?: Cached) {
+  const old = prior ?? (await cached(db, venue));
   const t = slot(now);
   const round = old.rounds.find((r) => r.t === t);
   const due =
@@ -97,9 +99,34 @@ async function snapshot(db: D1, venue: Venue, now: number) {
   return write.meta.changes ? { ...win, refreshed: now } : cached(db, venue);
 }
 
-async function sample(db: D1, venue: Venue): Promise<Reference> {
+async function sample(
+  db: D1,
+  venue: Venue,
+  executionSlot?: number,
+): Promise<Sample> {
+  const at = seconds();
+  let prior: Cached | undefined;
+  if (executionSlot !== undefined && at >= executionSlot + openingEnd) {
+    // A new round first derived at +55..59 would still be labelled "live".
+    // In an extended order window only refresh pre-existing openings. Check
+    // each fallback separately in case a slow earlier source crossed +55.
+    prior = await cached(db, venue);
+    if (
+      slot(at) !== executionSlot ||
+      !prior.rounds.some((r) => r.t === executionSlot && r.source === "live")
+    )
+      return {
+        venue,
+        missingOpening: true,
+        now: at,
+        bars: [],
+        quote: null,
+        current: null,
+        ready: false,
+      };
+  }
   const [data, quote] = await Promise.all([
-    snapshot(db, venue, seconds()),
+    snapshot(db, venue, at, prior),
     fetchReferenceQuote(venue).catch((error) => {
       logUnavailable(venue, "quote", error);
       return null;
@@ -125,14 +152,15 @@ async function sample(db: D1, venue: Venue): Promise<Reference> {
 export async function reference(
   db: D1,
   choice: Venue | "auto",
-): Promise<Reference> {
-  if (choice !== "auto") return sample(db, choice);
+  executionSlot?: number,
+): Promise<Sample> {
+  if (choice !== "auto") return sample(db, choice, executionSlot);
   // Prefer the two USD markets before falling back to BTC/USDT. Always
   // return a single venue's entire snapshot, even when only a chart is usable.
-  let best = await sample(db, "kraken");
+  let best = await sample(db, "kraken", executionSlot);
   for (const venue of ["bitstamp", "gate"] as const) {
     if (best.ready) break;
-    const next = await sample(db, venue);
+    const next = await sample(db, venue, executionSlot);
     if (next.ready || (next.bars.at(-1)?.t ?? 0) > (best.bars.at(-1)?.t ?? 0))
       best = next;
   }

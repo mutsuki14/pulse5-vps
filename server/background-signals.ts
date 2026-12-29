@@ -11,6 +11,7 @@ import {
   type Pin,
 } from "../shared/selection";
 import { signalError } from "../shared/live-order";
+import { openingEnd, latestEntryEnd } from "../shared/entry-window";
 import type { D1 } from "./db";
 import { fetchQuote } from "./feed";
 import { reference } from "./reference";
@@ -19,16 +20,27 @@ import { reference } from "./reference";
 // Coinbase recovers or the selected fallback later becomes unavailable.
 const pins = new WeakMap<D1, Pin>();
 
-function inWindow(t: number, now: number) {
-  return now >= t + 2 && now < t + 55;
+function inWindow(t: number, now: number, until: number) {
+  return now >= t + 2 && now < t + until;
 }
 
 async function primary(db: D1, t: number) {
   // Use the same collection lease and immutable openings as /api/state, without
   // loading the history view, starting an AI review or needing a browser cookie.
   const { sync } = await import("./worker");
+  // Never create a new Coinbase opening while checking a late price.
+  // In particular +55..59 would otherwise qualify as live during collection.
+  if (seconds() >= t + openingEnd) {
+    const prior = await db
+      .prepare(
+        "SELECT 1 FROM pulse_rounds WHERE t=? AND json_extract(body,'$.source')='live'",
+      )
+      .bind(t)
+      .first();
+    if (!prior) return { round: null, stale: true };
+  }
   const [state, quote] = await Promise.all([
-    sync(db, { waitUntil() {} }),
+    sync(db, { waitUntil() {} }, false, undefined, true),
     fetchQuote(),
   ]);
   const now = seconds();
@@ -74,6 +86,7 @@ export async function backgroundSignal(
   mode: Mode,
   now: number,
   report?: (reason: SignalReason, venue?: ReviewVenue) => void,
+  until: number = openingEnd,
 ): Promise<{ venue: ReviewVenue; round: Round } | null> {
   const reject = (reason: SignalReason, venue?: ReviewVenue) => {
     report?.(reason, venue);
@@ -82,8 +95,11 @@ export async function backgroundSignal(
   const t = slot(now);
   if (
     !Number.isSafeInteger(now) ||
-    !inWindow(t, now) ||
-    !inWindow(t, seconds()) ||
+    !Number.isSafeInteger(until) ||
+    until < openingEnd ||
+    until > latestEntryEnd ||
+    !inWindow(t, now, until) ||
+    !inWindow(t, seconds(), until) ||
     !modes.includes(mode) ||
     !(source === "coinbase" || source === "auto" || isVenue(source))
   )
@@ -95,7 +111,7 @@ export async function backgroundSignal(
   if (!requested) {
     const data = await readPrimary(db, t);
     const at = seconds();
-    if (!inWindow(t, at)) return reject("stale", venue);
+    if (!inWindow(t, at, until)) return reject("stale", venue);
     round = data?.round ?? null;
     // A zero side means the selected strategy abstains. Do not shop for a
     // different signal. Give a healthy primary until second 15 to open.
@@ -109,10 +125,11 @@ export async function backgroundSignal(
     if (!requested && data?.stale) return reject("stale", venue);
   }
   if (requested) {
-    const sample = await reference(db, requested).catch(() => undefined);
+    const sample = await reference(db, requested, t).catch(() => undefined);
     const at = seconds();
     const selected = isVenue(requested) ? requested : undefined;
-    if (!inWindow(t, at)) return reject("stale", selected);
+    if (!inWindow(t, at, until)) return reject("stale", selected);
+    if (sample?.missingOpening) return reject("stale", selected);
     if (!sample || !sample.quote || !sample.bars.length)
       return reject("unavailable", selected);
     if (!usableReference(sample, at)) return reject("stale", sample.venue);
@@ -127,11 +144,11 @@ export async function backgroundSignal(
   }
   if (!round) return reject("pending", venue);
   const at = seconds();
-  if (!inWindow(t, at) || round.t !== t || round.source !== "live")
+  if (!inWindow(t, at, until) || round.t !== t || round.source !== "live")
     return reject("stale", venue);
   const side = round.picks[mode]?.side;
   if (side === 0) return reject("abstain", venue);
-  if (signalError(round, mode, at, false) || (side !== 1 && side !== -1))
+  if (signalError(round, mode, at, false, until) || (side !== 1 && side !== -1))
     return reject("stale", venue);
   return { venue, round };
 }

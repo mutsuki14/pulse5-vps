@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LiveMarket } from "./live-market";
 import type { Direction, Round } from "./pulse";
+import { defaultMinimum, validLateEntry } from "./entry-window";
 import {
   autoCost,
   badStakes,
@@ -59,6 +60,87 @@ function automatic(step = 2, side: Direction = 1): OrderIntent {
     revision: step === 1 ? "" : "ed332c69-910a-4f82-963a-99b2f8938d01",
   };
 }
+describe("confirmed late entry on the selected side", () => {
+  const window = { min: 5000, until: 180 };
+  const principal = stakes[1];
+  const ceiling = 6000;
+  const settings = {
+    limit: ceiling,
+    late: window,
+    daily,
+    cost: autoCost(principal, market()),
+  };
+  const order: OrderIntent = {
+    ...automatic(2, -1),
+    ...settings,
+    ...planOrder(market(), now, -1, settings, principal),
+  };
+  function at(elapsed: number, ask: number) {
+    const m = market(t + elapsed);
+    m.down.asks = [{ price: ask, size: 100 }];
+    return m;
+  }
+  it("uses integer hundredths of a cent and refuses invalid floors or deadlines", () => {
+    expect(defaultMinimum(6000)).toBe(5000);
+    expect(defaultMinimum(6050)).toBe(5050);
+    expect(defaultMinimum(999)).toBe(1);
+    expect(validLateEntry({ min: 6000, until: 56 }, 6000)).toBe(true);
+    for (const late of [
+      null,
+      {},
+      [],
+      { min: 0, until: 180 },
+      { min: 6001, until: 180 },
+      { min: 5000.1, until: 180 },
+      { min: 5000, until: 55 },
+      { min: 5000, until: 181 },
+      { min: 5000, until: 110.1 },
+    ]) {
+      expect(validLateEntry(late, 6000)).toBe(false);
+      expect(() =>
+        checkIntent({ ...order, late } as OrderIntent, market(), now),
+      ).toThrow();
+    }
+  });
+  it.each([
+    [54.99, 0.49],
+    [55, 0.5],
+    [125, 0.6],
+    [179.999, 0.54],
+  ])("allows second %f and ask %f", (elapsed, ask) => {
+    expect(() =>
+      checkIntent(order, at(elapsed, ask), t + elapsed),
+    ).not.toThrow();
+  });
+  it("enforces the floor when either clock passes +55 and stops at either deadline", () => {
+    for (const [a, b] of [
+      [54.9, 55],
+      [55, 54.9],
+      [170, 170],
+    ]) {
+      expect(() => checkIntent(order, at(a, 0.4999), t + b)).toThrow(/下限/);
+      expect(() => checkIntent(order, at(a, 0.6001), t + b)).toThrow(/上限/);
+    }
+    for (const [a, b] of [
+      [179, 180],
+      [180, 179],
+      [180, 180],
+    ]) {
+      expect(() => checkIntent(order, at(a, 0.51), t + b)).toThrow(/时间/);
+    }
+    const shorter = { ...order, late: { min: 5300, until: 120 } };
+    expect(() => checkIntent(shorter, at(95, 0.52), t + 95)).toThrow(/下限/);
+    expect(() => checkIntent(shorter, at(119, 0.53), t + 119)).not.toThrow();
+    expect(() => checkIntent(shorter, at(120, 0.53), t + 120)).toThrow(/时间/);
+    expect(() =>
+      checkIntent({ ...order, late: undefined }, at(55, 0.55), t + 55),
+    ).toThrow();
+    expect(() =>
+      checkIntent({ ...order, automated: false }, at(55, 0.55), t + 55),
+    ).toThrow();
+  });
+});
+
 describe("eight principal amounts", () => {
   it("accepts independent, nonmonotone whole-cent amounts", () => {
     expect(badStakes(stakes, daily)).toBe("");

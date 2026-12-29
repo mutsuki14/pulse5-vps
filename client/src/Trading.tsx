@@ -55,6 +55,12 @@ import type { LocalPlan, LocalTicket } from "@shared/background";
 import { VpsPanel } from "./VpsPanel";
 import { useVpsStatus, onVps, recoveryText } from "./lib/vps";
 import { BackgroundPanel } from "./BackgroundPanel";
+import {
+  EntryWindow,
+  entryDraft,
+  entrySummary,
+  readEntry,
+} from "./EntryWindow";
 import "./trading.css";
 
 type Props = LiveProps & {
@@ -374,6 +380,7 @@ export default function Trading({
     [totalText, setTotalText] = useState(""),
     [cap, setCap] = useState("");
   const [automated, setAutomated] = useState(false);
+  const [entry, setEntry] = useState(entryDraft);
   const [fields, setFields] = useState(readDraft);
   const [draftError, setDraftError] = useState(false);
   const [accountId, setAccountId] = useState("");
@@ -421,6 +428,7 @@ export default function Trading({
     setFields(p.stakes.map(amount));
     setDay(amount(p.daily));
     setCap(amount(p.limit));
+    setEntry(entryDraft(p.late));
     setTotalText(p.total === undefined ? "" : amount(p.total));
     setAutomated(true);
     setMode(p.mode);
@@ -496,6 +504,10 @@ export default function Trading({
     client?.balance,
     local ? totalText : automated ? "" : undefined,
   );
+  const backendPlan = localActive ? background.data?.plan : undefined;
+  const { late, error: entryError } = readEntry(entry, limits.limit);
+  const plannedEntry = local && automated ? late : undefined;
+  const shownEntry = localActive ? backendPlan?.late : plannedEntry;
   const aiRequired = !automated && requireAI;
   // Sequence progress and market fees may change; the authorized settings cannot.
   const settings =
@@ -515,6 +527,7 @@ export default function Trading({
           total,
           limits.daily,
           limits.limit,
+          plannedEntry,
           mode,
           source,
           automated ? null : actual,
@@ -590,10 +603,12 @@ export default function Trading({
     }
   }, [client, geoCheck.data, geoCheck.isError]);
   const configIssue =
-    limitError || (!logs.data || logs.isError ? "等待核验今日额度" : "");
+    limitError ||
+    (local && automated && entryError) ||
+    (!logs.data || logs.isError ? "等待核验今日额度" : "");
   const signalIssue =
     (source !== "auto" && source !== actual ? "所选行情来源暂不可用" : "") ||
-    signalError(round, mode, now, aiRequired) ||
+    signalError(round, mode, now, aiRequired, plannedEntry?.until) ||
     (aiRequired && board?.review?.t === t && board.review.venue !== actual
       ? "AI 复核与当前来源不同，本场跳过"
       : "");
@@ -1257,6 +1272,7 @@ export default function Trading({
                 daily: limits.daily,
                 ...(total !== undefined ? { total } : {}),
                 limit: limits.limit,
+                ...(plannedEntry ? { late: plannedEntry } : {}),
               },
               validUntil,
               step: sheet.step,
@@ -1586,8 +1602,16 @@ export default function Trading({
               </div>
             </div>
             <p className="pm-note">
-              {signalIssue || "已取得本场实时方向"}。只在开局后第 2 秒至第 55
-              秒前提交，预参考与补录不参与交易。事件按 Chainlink BTC/USD 的 60
+              {localActive
+                ? "后台按已确认的开局信号执行，进度见开局诊断"
+                : signalIssue || "已取得本场实时方向"}
+              。
+              {shownEntry
+                ? "第 2 秒起按原限价尝试。" +
+                  entrySummary(shownEntry, backendPlan?.limit ?? limits.limit) +
+                  "。"
+                : "只在开局后第 2 秒至第 55 秒前提交。"}
+              预参考与补录不参与交易。事件按 Chainlink BTC/USD 的 60
               秒时间加权均价结算，可能与信号源不同。
             </p>
           </section>
@@ -1931,7 +1955,7 @@ export default function Trading({
                     与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用
                     AI。
                     {local
-                      ? "后台使用启动时确认的设置。更改方案须先停止，再重新授权。"
+                      ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
                       : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
                   </p>
                   <div className="pm-flex pm-stakes-head">
@@ -2080,6 +2104,12 @@ export default function Trading({
               </div>
               {automated && local && (
                 <>
+                  <EntryWindow
+                    draft={entry}
+                    limit={limits.limit}
+                    disabled={disabled}
+                    onChange={setEntry}
+                  />
                   <CashInput
                     label="本次运行累计上限（可选）"
                     unit="USD"
@@ -2419,6 +2449,9 @@ export default function Trading({
                     <Line name="每日上限（含费）">{money(limits.daily)}</Line>
                     {local && (
                       <>
+                        <Line name={plannedEntry ? "延长时段" : "下单时段"}>
+                          {entrySummary(plannedEntry, limits.limit)}
+                        </Line>
                         <Line name="本次累计上限（含费）">
                           {total !== undefined
                             ? money(total)

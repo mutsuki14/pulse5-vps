@@ -1,5 +1,11 @@
 import type { ReviewVenue } from "./api";
 import type { LiveMarket } from "./live-market";
+import {
+  openingEnd,
+  latestEntryEnd,
+  validLateEntry,
+  type LateEntry,
+} from "./entry-window";
 import { slot, type Mode, type Round, type Direction } from "./pulse";
 
 // Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
@@ -17,6 +23,7 @@ export type Sequence = {
   winner?: Direction;
 };
 export type OrderIntent = Limits & {
+  late?: LateEntry;
   account?: string;
   step?: number;
   revision?: string;
@@ -128,10 +135,18 @@ export function signalError(
   mode: Mode,
   now: number,
   requireAI: boolean,
+  until: number = openingEnd,
 ) {
   const elapsed = now - slot(now);
   if (elapsed < 2) return "等待新场次的正式开局";
-  if (elapsed >= 55) return "已过开局前 55 秒，等待下一场";
+  if (
+    requireAI ||
+    !Number.isInteger(until) ||
+    until < openingEnd ||
+    until > latestEntryEnd
+  )
+    until = openingEnd;
+  if (elapsed >= until) return "已过开局前 " + until + " 秒，等待下一场";
   if (!r || r.t !== slot(now) || r.source !== "live")
     return "缺少实时开局，补录和预参考不会触发交易";
   if (!r.picks[mode]?.side) return "策略观望，本场不下单";
@@ -168,7 +183,7 @@ export function planOrder(
   m: LiveMarket,
   now: number,
   side: Direction,
-  l: Limits,
+  l: Limits & { late?: LateEntry },
   principalCents?: number,
 ) {
   const error = badLimits(l) || validateBook(m, now);
@@ -183,6 +198,22 @@ export function planOrder(
   if (!limit || limit >= 10000) throw Error("最高买价低于本场最小报价单位");
   const price = limit / 10000;
   if (!b.asks.length) throw new OrderCondition("当前卖盘为空");
+  if (l.late !== undefined) {
+    if (principalCents === undefined || !validLateEntry(l.late, l.limit))
+      throw Error("延长时段设置无效");
+    // A fast price move or a check spanning second 55 must be evaluated on
+    // the selected side again, right through the final pre-dispatch guard.
+    const elapsed = Math.max(now, m.now) - m.t;
+    if (elapsed >= l.late.until) throw Error("已过延长下单时段");
+    if (elapsed >= openingEnd && !(b.asks[0].price >= l.late.min / 10000))
+      throw new OrderCondition(
+        "最低卖价 " +
+          Math.round(b.asks[0].price * 10000) / 100 +
+          "¢ 低于延长时段下限 " +
+          l.late.min / 100 +
+          "¢",
+      );
+  }
   if (b.asks[0].price > price)
     throw new OrderCondition(
       "最低卖价 " +
@@ -221,10 +252,16 @@ export function planOrder(
 }
 export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
   if (
+    i.late !== undefined &&
+    (i.automated !== true || !validLateEntry(i.late, i.limit))
+  )
+    throw Error("延长时段仅适用于已确认的自动任务");
+  const until = i.late?.until ?? openingEnd;
+  if (
     i.t !== m.t ||
     [now, m.now].some(
       (clock) =>
-        !Number.isFinite(clock) || clock - i.t < 2 || clock - i.t >= 55,
+        !Number.isFinite(clock) || clock - i.t < 2 || clock - i.t >= until,
     )
   )
     throw Error("场次或交易时间窗口已变化");

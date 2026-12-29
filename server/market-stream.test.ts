@@ -170,6 +170,16 @@ it("warms the next slot once and waits for post-open prices from both exact outc
   expect(wake).toHaveBeenCalledWith(T, 0.59, 0.41);
 });
 
+it("supports price wakeups during the extension but never past +180", async () => {
+  vi.setSystemTime((T + 179) * 1000);
+  await stream.warm(T);
+  const ws = sockets[0].open();
+  ws.receive(pair());
+  expect(wake).toHaveBeenCalledWith(T, 0.59, 0.48);
+  vi.setSystemTime((T + 180) * 1000);
+  ws.receive(change(ids[1]));
+  expect(wake).toHaveBeenCalledOnce();
+});
 it("tracks per-asset changes and removals, and rechecks real HTTP terms on every read even with a live feed", async () => {
   await stream.warm(T);
   const ws = sockets[0].open();

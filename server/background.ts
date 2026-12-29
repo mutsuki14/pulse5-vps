@@ -4,6 +4,7 @@ import { isAddress, zeroAddress, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { isVenue, type ReviewVenue } from "../shared/api";
 import { modes, slot } from "../shared/pulse";
+import { openingEnd, validLateEntry } from "../shared/entry-window";
 import type {
   LocalCommand,
   LocalState,
@@ -94,6 +95,7 @@ type Active = {
   stream?: ReturnType<typeof createMarketStream>;
   monitor?: () => void;
   priceWatch?: { t: number; side: 1 | -1; after: number };
+  opening?: { t: number; venue: ReviewVenue; side: 1 | -1 };
   warmed?: number;
   refreshAfter?: number;
   lastPause?: number;
@@ -110,6 +112,7 @@ function validPlan(p: LocalPlan) {
     (p.source === "auto" || p.source === "coinbase" || isVenue(p.source)) &&
     modes.includes(p.mode) &&
     !badStakes(p.stakes, p.daily) &&
+    (p.late === undefined || validLateEntry(p.late, p.limit)) &&
     (p.total === undefined || !badStakes(p.stakes, p.total)) &&
     !badLimits({ cost: p.stakes[0], daily: p.daily, limit: p.limit })
   );
@@ -183,6 +186,7 @@ function copyPlan(p: LocalPlan): LocalPlan {
     daily: p.daily,
     ...(p.total === undefined ? {} : { total: p.total }),
     limit: p.limit,
+    ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
   };
 }
 
@@ -229,12 +233,23 @@ function parseRun(value: unknown): RunRecord {
 }
 
 export function createBackground(
-  db: D1,
+  db: D1 & { configureLateEntry?(confirmed: boolean): boolean },
   overrides: Partial<typeof deps> = {},
   runtime?: BackgroundRuntime,
 ) {
   const io = { ...deps, ...overrides };
   const history = new OpeningHistory(runtime?.history);
+  function prepareWindow(plan: LocalPlan, confirmed: boolean) {
+    if (!plan.late) return;
+    try {
+      if (db.configureLateEntry?.(confirmed)) return;
+    } catch {
+      // Preserve the old plan and never send on a failed upgrade.
+    }
+    throw new LocalFailure(
+      "订单表未能启用延长时段，请检查存储或关闭延长下单。",
+    );
+  }
   let nextCheck: number | undefined;
   // Watch scheduled work, not the last signal, trade, or status message.
   // One hung request must not leave an otherwise responsive VPS looking healthy.
@@ -462,8 +477,11 @@ export function createBackground(
     );
     active.previousClock = Math.max(active.previousClock, seconds());
   }
-  async function ledger<T = Ledger>(body: unknown): Promise<T> {
-    const res = await liveLedger(db, OWNER, body, seconds());
+  async function ledger<T = Ledger>(
+    body: unknown,
+    approved?: LocalPlan,
+  ): Promise<T> {
+    const res = await liveLedger(db, OWNER, body, seconds(), approved);
     // Local validation and a conditional INSERT that changed zero rows are
     // definitive denials. A server error or lost reply is inconclusive.
     if (
@@ -663,6 +681,8 @@ export function createBackground(
         Number.isFinite(client.balance) && client.balance >= cost / 100,
         "可用余额不足",
       );
+      prepareWindow(plan, true);
+      check(s);
       const started = seconds(),
         first = slot(started) + 300;
       ensure(validUntil > first + 15, "授权有效期不足以覆盖下一场开局");
@@ -723,8 +743,11 @@ export function createBackground(
     // remains mandatory at every guard, including after a price wake-up.
     s.stream = io.stream((t, up, down) => {
       const watch = s.priceWatch;
+      const now = seconds(),
+        p = state.plan;
       if (
         session !== s ||
+        !p ||
         !watch ||
         busy ||
         state.paused ||
@@ -734,8 +757,8 @@ export function createBackground(
         s.completed === t ||
         watch.t !== t ||
         Date.now() < watch.after ||
-        seconds() < t + 2 ||
-        seconds() >= t + 55
+        now < t + 2 ||
+        now >= t + (p.late?.until ?? openingEnd)
       )
         return;
       const ask = watch.side === 1 ? up : down;
@@ -743,7 +766,8 @@ export function createBackground(
         !Number.isFinite(ask) ||
         !ask ||
         ask <= 0 ||
-        ask * 10000 > state.plan!.limit + 1e-8
+        ask > p.limit / 10000 ||
+        (p.late && now >= t + openingEnd && ask < p.late.min / 10000)
       )
         return;
       s.priceWatch = undefined;
@@ -834,6 +858,17 @@ export function createBackground(
         input.session === s.signer.address,
       "请刷新并重新确认本次暂停的任务，或等待当前核验完成",
     );
+    // Only this explicit, confirmed transition can change an existing
+    // task's window. Keep all other settings and budgets from the server.
+    const plan = copyPlan(state.plan!);
+    if (input.late === null) delete plan.late;
+    else if (input.late !== undefined) {
+      ensure(
+        validLateEntry(input.late, plan.limit),
+        "请核对延长下单的最低卖价与截止时间",
+      );
+      plan.late = { min: input.late.min, until: input.late.until };
+    }
     const attempt = ++resumeAttempt,
       w = s.client;
     const guard = () => {
@@ -859,9 +894,10 @@ export function createBackground(
       requirePermission(!issue, issue);
       const log = await list(s);
       guard();
-      const seq = log.sequence,
-        plan = state.plan!;
+      const seq = log.sequence;
       ensure(seq && seq.status !== "locked", "请先核对档位");
+      prepareWindow(plan, true);
+      guard();
       const now = seconds(),
         first = Math.max(slot(now) + 300, (state.lastOrder ?? 0) + 300);
       ensure(s.expires > first + 15, "授权有效期不足以覆盖下一场开局");
@@ -876,6 +912,7 @@ export function createBackground(
       );
       const next: LocalState = {
         ...state,
+        plan,
         paused: undefined,
         pausedAt: undefined,
         waiting: undefined,
@@ -993,14 +1030,15 @@ export function createBackground(
     if (session !== s) return;
     const ms = Date.now(),
       now = seconds(),
-      t = slot(now);
+      t = slot(now),
+      until = state.plan?.late?.until ?? openingEnd;
     const active =
       t >= state.first! &&
-      now - t < 55 &&
+      now - t < until &&
       s.completed !== t &&
       s.attempted !== t;
     // Never carry the previous opening's backoff into the next one. Keep
-    // separate deadlines for the first eligible read and the 55 s cutoff.
+    // separate deadlines for the first eligible read, floor and cutoff.
     let delay = Math.min(15000, (t + 302) * 1000 + 100 - ms);
     if (state.paused) delay = 30000;
     else if (state.resumeAt && state.resumeAt > now)
@@ -1009,7 +1047,12 @@ export function createBackground(
       delay =
         now - t < 2
           ? (t + 2) * 1000 + 100 - ms
-          : Math.min(s.failures >= 2 ? 5000 : 2500, (t + 55) * 1000 + 50 - ms);
+          : Math.min(
+              s.failures >= 2 ? 5000 : 2500,
+              (t + (now - t < openingEnd ? openingEnd : until)) * 1000 +
+                50 -
+                ms,
+            );
     }
     if (
       runtime?.prewarm &&
@@ -1114,7 +1157,10 @@ export function createBackground(
       quoteFailure: QuoteUnavailable | undefined;
     busy = true;
     const now = seconds(),
-      t = slot(now);
+      t = slot(now),
+      until = state.plan?.late?.until ?? openingEnd,
+      cutoff = t + until,
+      missedDeadline = "核验完成时已过 " + until + " 秒";
     try {
       check(s);
       const p = state.plan!,
@@ -1124,7 +1170,7 @@ export function createBackground(
         await pausedTick(s);
         return;
       }
-      if (now - t >= 55 || (missed !== undefined && missed !== t))
+      if (now >= cutoff || (missed !== undefined && missed !== t))
         finishOpening();
       if (state.resumeAt) {
         if (now < state.resumeAt) return;
@@ -1147,7 +1193,7 @@ export function createBackground(
         s.failureSlot = t;
         s.failures = 0;
       }
-      if (now - t >= 55 || s.completed === t || s.attempted === t) {
+      if (now >= cutoff || s.completed === t || s.attempted === t) {
         finishOpening();
         // Leave room for the 7.5 s official-result deadline (twice if a
         // budget day rolls over). Don't delay the next opening's first read.
@@ -1162,19 +1208,27 @@ export function createBackground(
           healthy(s, "ledger");
           updateProgress(log);
         }
-        if (now - t >= 55) await probe(s, now);
+        if (now - t >= openingEnd) await probe(s, now);
         return;
       }
       if (now - t < 2) return;
       entry = history.begin(t, now, p);
+      // The extended window follows the original opening, even if the
+      // automatic source would otherwise change before a later check.
+      const pinned = s.opening?.t === t ? s.opening : undefined;
       const report: {
         reason?: "pending" | "abstain" | "stale" | "unavailable";
         venue?: ReviewVenue;
       } = {};
       const [records, resultSignal] = await Promise.allSettled([
         list(s),
-        io.signal(db, p.source, p.mode, now, (reason, venue) =>
-          Object.assign(report, { reason, venue }),
+        io.signal(
+          db,
+          pinned?.venue ?? p.source,
+          p.mode,
+          now,
+          (reason, venue) => Object.assign(report, { reason, venue }),
+          until,
         ),
       ]);
       check(s);
@@ -1182,8 +1236,23 @@ export function createBackground(
       const signal =
         resultSignal.status === "fulfilled" ? resultSignal.value : null;
       if (signal && signal.round.t === t && signal.round.source === "live") {
-        entry.venue = signal.venue;
         const direction = signal.round.picks[p.mode]?.side;
+        if (
+          pinned &&
+          (signal.venue !== pinned.venue || direction !== pinned.side)
+        ) {
+          entry.reason = "原开局来源或方向已变化，不切换信号";
+          set({ message: entry.reason });
+          return;
+        }
+        if (
+          p.late &&
+          !pinned &&
+          (p.source === "auto" || p.source === signal.venue) &&
+          (direction === 1 || direction === -1)
+        )
+          s.opening = { t, venue: signal.venue, side: direction };
+        entry.venue = signal.venue;
         entry.side =
           direction === 1 || direction === -1 ? direction : undefined;
       } else if (report.venue && !entry.side) entry.venue = report.venue;
@@ -1206,8 +1275,8 @@ export function createBackground(
         return;
       }
       checkingLedger = false;
-      if (slot(seconds()) !== t || seconds() - t >= 55) {
-        entry.reason = "开局或上笔核验完成时已过 55 秒";
+      if (slot(seconds()) !== t || seconds() >= cutoff) {
+        entry.reason = "开局或上笔" + missedDeadline;
         if (entry.side) missed = t;
         set({ message: entry.reason + "，跳过本场。" });
         return;
@@ -1241,7 +1310,7 @@ export function createBackground(
         return;
       }
       const { round, venue } = signal;
-      const issue = signalError(round, p.mode, seconds(), false);
+      const issue = signalError(round, p.mode, seconds(), false, until);
       const side = round.picks[p.mode]?.side;
       if (issue || !side || round.t !== t) {
         entry.reason = issue || "信号或场次已变化，跳过本场";
@@ -1253,8 +1322,8 @@ export function createBackground(
       const book = await freshBook();
       check(s);
       if (state.paused) return;
-      if (slot(seconds()) !== t || seconds() - t >= 55) {
-        entry.reason = "取得盘口时已过 55 秒";
+      if (slot(seconds()) !== t || seconds() >= cutoff) {
+        entry.reason = "取得盘口时已过 " + until + " 秒";
         missed = t;
         set({ message: entry.reason + "，跳过本场。" });
         return;
@@ -1283,7 +1352,12 @@ export function createBackground(
         waitForBudget(now);
         return;
       }
-      const limits = { cost, daily: p.daily, limit: p.limit };
+      const limits = {
+        cost,
+        daily: p.daily,
+        limit: p.limit,
+        ...(p.late ? { late: p.late } : {}),
+      };
       let plan;
       try {
         plan = planOrder(book, seconds(), side, limits, principal);
@@ -1332,8 +1406,8 @@ export function createBackground(
             w.validUntil &&
             w.validUntil > seconds() + 5 &&
             seconds() - t >= 2 &&
-            seconds() - t < 55 &&
-            !signalError(round, p.mode, seconds(), false) &&
+            seconds() < cutoff &&
+            !signalError(round, p.mode, seconds(), false, until) &&
             round.picks[p.mode].side === side,
           "交易时段、授权或信号已变化",
         );
@@ -1342,6 +1416,7 @@ export function createBackground(
       checkIntent(order, book, seconds());
       set({ message: "正在复查并提交第 " + seq.step + " 笔" });
       entry.reason = "正在复查账户、地区和盘口";
+      let latestBook = book;
       const result = await execute(w, order, guard, s.country, {
         region: async () => {
           // Keep a concurrent denial visible even if the SDK normalizes
@@ -1357,7 +1432,8 @@ export function createBackground(
           // Record a public data failure so a verified pre-dispatch abort
           // can skip the slot without losing the configured budget.
           try {
-            return await freshBook();
+            latestBook = await freshBook();
+            return latestBook;
           } catch (e) {
             if (e instanceof QuoteUnavailable) quoteFailure = e;
             throw e;
@@ -1367,6 +1443,7 @@ export function createBackground(
           const op = (body as { op: string }).op;
           if (op === "reserve") {
             guard();
+            if (p.late) checkIntent(order, latestBook, seconds());
             ensure(
               p.total === undefined || state.spent + cost <= p.total,
               totalMessage,
@@ -1397,7 +1474,7 @@ export function createBackground(
             guard();
             claiming = true;
             try {
-              const result = await ledger<T>(body);
+              const result = await ledger<T>(body, p);
               reserved = true;
               return result;
             } catch (error) {
@@ -1483,7 +1560,7 @@ export function createBackground(
       const limited =
         e instanceof WalletRateLimit ||
         (countryFailure instanceof NetworkPause && countryFailure.rateLimited);
-      const closing = seconds() - t >= 55;
+      const closing = seconds() >= cutoff;
       if (
         entry?.side &&
         !permission &&
@@ -1501,7 +1578,7 @@ export function createBackground(
         !limited &&
         e instanceof LocalFailure
       ) {
-        entry.reason = "核验完成时已过 55 秒";
+        entry.reason = missedDeadline;
         set({ message: entry.reason + "，跳过本场。" });
         return;
       }
@@ -1552,8 +1629,7 @@ export function createBackground(
         ? "账户或地区接口请求受限（HTTP 429）"
         : message(
             countryFailure ?? e,
-            denial ||
-              (closing ? "核验完成时已过 55 秒" : "账户或提交前核验未通过"),
+            denial || (closing ? missedDeadline : "账户或提交前核验未通过"),
           );
       const reason =
         claiming && !reserved
@@ -1610,7 +1686,7 @@ export function createBackground(
           else if (
             s.completed === t ||
             s.attempted === t ||
-            seconds() >= t + 55
+            seconds() >= cutoff
           )
             finishOpening();
         }
@@ -1683,6 +1759,14 @@ export function createBackground(
     if (end <= seconds() + 10) return releaseGrant(expiryMessage);
     if (!runtime?.allowSigner || !key)
       return releaseGrant("服务已重新启动，等待原账户重新授权。", true);
+    try {
+      prepareWindow(plan, false);
+    } catch {
+      return releaseGrant(
+        "未找到支持延长时段的订单表，等待核对账本并重新授权。",
+        true,
+      );
+    }
     const deadline = end * 1000 - Date.now();
     const expiresMono = performance.now() + deadline;
     const id = ++generation;

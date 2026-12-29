@@ -28,6 +28,7 @@ import {
   isWalletDeployed,
 } from "@polymarket/client/actions";
 import { privateKey, signerFrom } from "@polymarket/client/viem";
+import { latestEntryEnd } from "../../../shared/entry-window";
 import {
   createWalletClient,
   custom,
@@ -399,7 +400,7 @@ async function readReceipt(
     t % 300 ||
     !Number.isSafeInteger(claimed) ||
     claimed < t + 2 ||
-    claimed >= t + 55 ||
+    claimed >= t + latestEntryEnd ||
     !Number.isSafeInteger(cost) ||
     cost <= 0 ||
     price <= 0 ||
@@ -421,7 +422,9 @@ async function readReceipt(
     order.outcome !== outcome ||
     order.side !== OrderSide.BUY ||
     order.orderType !== OrderType.FOK ||
-    !(at >= claimed - 5 && at < t + 65) ||
+    !(
+      at >= claimed - 5 && at < Math.min(claimed + 65, t + latestEntryEnd + 10)
+    ) ||
     fillUnits(order.price) <= 0n ||
     fillUnits(order.price) > cap ||
     fillUnits(order.originalSize) <= 0n

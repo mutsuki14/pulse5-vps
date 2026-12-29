@@ -115,6 +115,7 @@ export async function sync(
   ctx: Context,
   scheduled = false,
   stopAt?: number,
+  foregroundOpening = false,
 ) {
   const now = seconds();
   const meta = await cache(db);
@@ -157,7 +158,11 @@ export async function sync(
   ctx.waitUntil(history.catch(() => undefined));
   // Cron callers expect to read any new results when their run completes.
   // Their wait is outside the lease and cannot delay a live snapshot.
-  if (!scheduled && (now - slot(now) < 55 || refreshingPreview(now))) await job;
+  if (
+    !scheduled &&
+    (foregroundOpening || now - slot(now) < 55 || refreshingPreview(now))
+  )
+    await job;
   else await history;
   return cache(db);
 }
@@ -399,6 +404,7 @@ async function route(req: Request, env: Env, ctx: Context) {
         i.t !== slot(seconds()) ||
         ![1, -1].includes(i.side) ||
         typeof i.automated !== "boolean" ||
+        i.late !== undefined ||
         typeof i.requireAI !== "boolean" ||
         (i.automated && i.requireAI) ||
         seconds() - i.t < 2 ||

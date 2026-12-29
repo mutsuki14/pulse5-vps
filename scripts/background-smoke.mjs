@@ -96,7 +96,7 @@ async function fixture(input, init) {
     ) {
       if (url.pathname === "/api/v4/spot/candlesticks")
         return Response.json(
-          Array.from({ length: 120 }, (_, i) => {
+          Array.from({ length: 120 + Math.floor((now - t) / 60) }, (_, i) => {
             const o = 50000 + (i % 7);
             // Large wick on the final closed minute produces a base Up signal.
             return [
@@ -107,7 +107,7 @@ async function fixture(input, init) {
               o - (i === 118 ? 70 : 1),
               o,
               1,
-              i === 119 ? "false" : "true",
+              i === 119 + Math.floor((now - t) / 60) ? "false" : "true",
             ];
           }),
         );
@@ -174,7 +174,7 @@ async function fixture(input, init) {
         min_order_size: "5",
         neg_risk: false,
         bids: [],
-        asks: [{ price: "0.5", size: "100" }],
+        asks: [{ price: now < t + 55 ? "0.61" : "0.5", size: "100" }],
       });
     }
   }
@@ -327,7 +327,11 @@ try {
   const resume = { op: "resume", session: address, pausedAt: paused.pausedAt };
   await command(resume, 409);
   assert.equal((await command(status)).paused, true);
-  const runningAgain = await command({ ...resume, confirmed: true });
+  const late = { min: 4000, until: 180 };
+  assert.equal(db.configureLateEntry(false), false);
+  const runningAgain = await command({ ...resume, confirmed: true, late });
+  assert.equal(db.configureLateEntry(false), true);
+  assert.deepEqual(runningAgain.plan, { ...plan, late });
   assert.equal(runningAgain.first, initial);
   assert.equal(runningAgain.session, address);
   assert.ok(!runningAgain.paused);
@@ -340,9 +344,14 @@ try {
   // login, then let the real scheduler handle an eligible slot on day three.
   server.closeAllConnections();
   now = t + 3;
-  const deadline = performance.now() + 6500;
+  const deadline = performance.now() + 12000;
+  while (performance.now() < deadline && reads.books < 2) await delay(25);
+  assert.equal(orders.length, 0);
+  assert.equal(reads.books, 2);
+  // Now in minute three: the original frozen Gate opening has not changed.
+  now = t + 125;
   const row = db.prepare(
-    "SELECT t,side,venue,mode,cost,step,status,order_id FROM pulse_live_orders",
+    "SELECT t,claimed,side,venue,mode,cost,step,status,order_id FROM pulse_live_orders",
   );
   let fill;
   while (performance.now() < deadline) {
@@ -354,6 +363,7 @@ try {
     { ...fill },
     {
       t,
+      claimed: t + 125,
       side: 1,
       venue: "gate",
       mode: "base",
@@ -406,7 +416,7 @@ try {
   assert.equal(resumed.end, start.validUntil);
   assert.equal(resumed.today, 526);
   assert.equal(resumed.spent, 526);
-  assert.deepEqual(resumed.plan, plan);
+  assert.deepEqual(resumed.plan, { ...plan, late });
   assert.equal((await command(stop)).phase, "stopped");
   assert.equal(closed, 1);
   assert(!controller.active);

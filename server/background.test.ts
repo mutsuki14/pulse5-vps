@@ -2377,3 +2377,315 @@ it("can start shortly before the opening and proceeds over HTTP even if the stre
   expect(book).toHaveBeenCalled();
   f.engine.stop();
 });
+
+// All times below are seconds from the same frozen five-minute opening.
+// A valid quote on the opposite side must never make this direction eligible.
+const extended = () => ({ limit: 6000, late: { min: 5000, until: 180 } });
+function ask(now: number, price: number) {
+  const book = quote(now);
+  book.up.asks[0].price = price;
+  return book;
+}
+it.each([
+  [54, 0.49, true],
+  [55, 0.49, false],
+  [55, 0.5, true],
+  [120, 0.6, true],
+  [120, 0.61, false],
+  [179, 0.55, true],
+  [180, 0.55, false],
+] as const)(
+  "checks an in-flight book at +%i with ask %f, eligible = %s",
+  async (elapsed, price, accepted) => {
+    const f = fixture();
+    const pending = Promise.withResolvers<LiveMarket>();
+    f.io.book.mockImplementation(async (now) =>
+      now < first + elapsed - 5 ? ask(now, 0.61) : pending.promise,
+    );
+    await f.start(extended());
+    await advance(first - begin + elapsed);
+    expect((await f.status()).pending).toBe(true);
+    f.io.book.mockImplementation(async (now) => ask(now, price));
+    pending.resolve(ask(first + elapsed, price));
+    await advance(0.2);
+    expect(f.sent).toHaveBeenCalledTimes(Number(accepted));
+    expect(await orders()).toHaveLength(Number(accepted));
+    if (accepted) {
+      const receipt = await db
+        .prepare("SELECT claimed FROM pulse_live_orders WHERE t=?")
+        .bind(first)
+        .first<{ claimed: number }>();
+      expect(receipt?.claimed).toBe(first + elapsed);
+      expect(f.buy.mock.calls[0][0]).toMatchObject({
+        amount: 5,
+        maxPrice: 0.6,
+        assetId: "111",
+      });
+    }
+    f.engine.stop();
+  },
+);
+
+it("waits through two minute boundaries for the chosen side's ask and depth, then claims exactly once", async () => {
+  const f = fixture();
+  f.io.book.mockImplementation(async (now) => {
+    const age = now - first;
+    const book = quote(now);
+    book.down.asks[0].price = age < 55 ? 0.61 : age < 90 ? 0.49 : 0.56;
+    if (age >= 90 && age < 125) book.down.asks[0].size = 1;
+    return book;
+  });
+  await f.start({ ...extended(), mode: "base" });
+  await advance(first - begin + 124);
+  expect((await f.status()).openings).toMatchObject([
+    { t: first, side: -1, status: "checking" },
+  ]);
+  expect(await orders()).toHaveLength(0);
+  expect(f.sent).not.toHaveBeenCalled();
+  await advance(120);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.buy.mock.calls[0][0]).toMatchObject({
+    assetId: "222",
+    maxPrice: 0.6,
+    amount: 5,
+  });
+  expect(await orders()).toMatchObject([
+    { t: first, side: -1, status: "matched", cost: 526, step: 1 },
+  ]);
+  f.engine.stop();
+});
+
+it.each([
+  ["legacy", undefined],
+  ["shorter window", { min: 5000, until: 90 }],
+  ["narrower price band", { min: 5700, until: 180 }],
+] as const)(
+  "respects the %s setting even when the standard 50–60 cent extension would buy",
+  async (_name, late) => {
+    const f = fixture();
+    f.io.book.mockImplementation(async (now) =>
+      ask(now, now < first + 100 ? 0.61 : 0.56),
+    );
+    await f.start({ limit: 6000, late });
+    await advance(first - begin + 200);
+    expect(f.sent).not.toHaveBeenCalled();
+    expect(await orders()).toHaveLength(0);
+    const last = f.io.signal.mock.calls.at(-1)![3] - first;
+    expect(last).toBeLessThan(late?.until ?? 55);
+    expect(last).toBeGreaterThan((late?.until ?? 55) - 10);
+    f.engine.stop();
+  },
+);
+
+it("enforces the new floor if an eligible 49¢ read crosses +55 during account verification", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<LiveMarket>();
+  f.io.book.mockImplementation(async (now) =>
+    now < first + 50 ? ask(now, 0.61) : gate.promise,
+  );
+  await f.start(extended());
+  const account = Promise.withResolvers<void>();
+  f.client.refresh.mockReturnValueOnce(account.promise);
+  await advance(first - begin + 54);
+  f.io.book.mockImplementation(async (now) => ask(now, 0.49));
+  gate.resolve(ask(first + 54, 0.49));
+  await advance(1);
+  expect(f.client.refresh).toHaveBeenCalledTimes(2);
+  account.resolve();
+  await advance(30);
+  expect(await orders()).toHaveLength(0);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.io.book.mockImplementation(async (now) => ask(now, 0.5));
+  await advance(20);
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+
+it.each([0.49, 0.61])(
+  "aborts a reserved late order if the final guard sees %f and never retries it",
+  async (price) => {
+    const f = fixture();
+    f.io.book.mockImplementation(async (now) =>
+      ask(now, now < first + 65 ? 0.61 : 0.56),
+    );
+    f.buy.mockImplementationOnce(async (_order, guard) => {
+      await guard();
+      f.io.book.mockImplementationOnce(async (now) => ask(now, price));
+      await guard();
+      return f.sent();
+    });
+    await f.start(extended());
+    await advance(first - begin + 205);
+    expect(f.buy).toHaveBeenCalledOnce();
+    expect(f.sent).not.toHaveBeenCalled();
+    expect(await orders()).toMatchObject([
+      { t: first, status: "aborted", cost: 526 },
+    ]);
+    expect(await f.status()).toMatchObject({ phase: "running", spent: 526 });
+    f.engine.stop();
+  },
+);
+
+it("blocks final dispatch at +180 even if an in-band quote was already reserved", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  f.io.book.mockImplementation(async (now) =>
+    ask(now, now < first + 160 ? 0.61 : 0.53),
+  );
+  f.buy.mockImplementationOnce(async (_order, guard) => {
+    await gate.promise;
+    await guard();
+    return f.sent();
+  });
+  await f.start(extended());
+  await advance(first - begin + 180);
+  expect(await orders()).toMatchObject([{ t: first, status: "reserved" }]);
+  gate.resolve();
+  await advance(17);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ t: first, status: "aborted" }]);
+  f.engine.stop();
+});
+
+it("cannot substitute a different side when the original live signal reappears as its opposite after +55", async () => {
+  const f = fixture();
+  f.io.signal.mockImplementation(async (_db, _source, _mode, now) => {
+    const s = signal(slot(now));
+    if (now >= first + 55) s.round.picks.strict.side = -1;
+    return s;
+  });
+  f.io.book.mockImplementation(async (now) => ask(now, 0.61));
+  await f.start(extended());
+  await advance(first - begin + 210);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  f.engine.stop();
+});
+
+it("preserves the loss sequence and applies the daily cap to late entries across midnight", async () => {
+  const f = fixture();
+  official.mockImplementation(
+    async ([t]) => new Map([[t, { side: -1, start: null, end: null }]]),
+  );
+  f.io.book.mockImplementation(async (now) =>
+    ask(now, now - slot(now) < 80 ? 0.61 : 0.5),
+  );
+  await f.start({ ...extended(), daily: 825 });
+  await advance(first - begin + 800);
+  expect(await f.status()).toMatchObject({
+    phase: "running",
+    step: 3,
+    resumeAt: first + 300 + day,
+    spent: 947,
+    today: 421,
+  });
+  expect(f.sent).toHaveBeenCalledTimes(2);
+  expect(await orders()).toMatchObject([
+    { t: first, cost: 526 },
+    { t: first + 300, cost: 421 },
+  ]);
+  f.engine.stop();
+});
+
+it("rejects malformed extensions at start and on resume without consuming the ticket or changing the saved plan", async () => {
+  const f = fixture();
+  const cmd = await f.prepare({ limit: 6000 });
+  const invalid = [
+    { min: 6001, until: 180 },
+    { min: 4900.5, until: 180 },
+    { min: -1, until: 180 },
+    { min: 5000, until: 55 },
+    { min: 5000, until: 181 },
+    { min: 5000, until: 150.5 },
+  ];
+  for (const late of invalid) {
+    expect(
+      (await f.handle({ ...cmd, plan: { ...cmd.plan, late } })).status,
+    ).toBe(409);
+  }
+  expect(f.signer.connect).not.toHaveBeenCalled();
+  expect((await f.handle(cmd)).status).toBe(200);
+  await f.handle(hold);
+  const resume = go(await f.status());
+  for (const late of invalid) {
+    expect((await f.handle({ ...resume, late })).status).toBe(409);
+  }
+  expect((await f.status()).plan?.late).toBeUndefined();
+  expect((await f.status()).paused).toBe(true);
+  f.engine.stop();
+});
+
+it("lets a paused legacy run opt in, retaining the confirmed settings across reboot and an unchanged resume", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start({ limit: 6000 });
+  await f.handle(hold);
+  const resume = go(await f.status());
+  const late = extended().late;
+  expect((await f.handle({ ...resume, pausedAt: 1, late })).status).toBe(409);
+  expect((await f.status()).plan?.late).toBeUndefined();
+  expect((await f.handle({ ...resume, late })).status).toBe(200);
+  late.min = 100;
+  expect((await f.status()).plan).toEqual({ ...plan(), ...extended() });
+  expect(store.load()).toMatchObject({ plan: extended() });
+  await f.handle(hold);
+  f.engine.shutdown();
+  const g = fixture("CA", store);
+  await advance(1);
+  await flushRecovery();
+  expect(await g.status()).toMatchObject({ paused: true, plan: extended() });
+  expect((await g.handle(go(await g.status()))).status).toBe(200);
+  expect((await g.status()).plan).toEqual({ ...plan(), ...extended() });
+  await g.handle(hold);
+  expect((await g.handle({ ...go(await g.status()), late: null })).status).toBe(
+    200,
+  );
+  expect((await g.status()).plan?.late).toBeUndefined();
+  expect(store.load()?.plan).toEqual({ ...plan(), limit: 6000 });
+  expect(g.signer.connect).toHaveBeenCalledOnce();
+  g.engine.stop();
+});
+
+it("uses late in-band stream wakes only to recheck the selected side over HTTP", async () => {
+  let wake: (t: number, up?: number, down?: number) => void = () => {};
+  let available = false;
+  const book = vi.fn(async (now: number) =>
+    ask(now, now < first + 55 ? 0.61 : available ? 0.55 : 0.49),
+  );
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    {
+      prime: async () => {},
+      stream: (callback) => {
+        wake = callback!;
+        return {
+          warm: async () => {},
+          book,
+          status: () => ({ connected: true, fresh: true, t: first }),
+          close() {},
+        };
+      },
+    },
+  );
+  await f.start(extended());
+  await advance(first - begin + 75);
+  // Align with the polling tick, then let the 1s price-wake cooldown elapse.
+  await vi.advanceTimersToNextTimerAsync();
+  await advance(1.1);
+  const reads = book.mock.calls.length;
+  wake(first, 0.49, 0.55);
+  wake(first, 0.61, 0.55);
+  await advance(0.1);
+  expect(book).toHaveBeenCalledTimes(reads);
+  wake(first, 0.5, 0.49);
+  await advance(0.1);
+  expect(book).toHaveBeenCalledTimes(reads + 1);
+  expect(f.sent).not.toHaveBeenCalled();
+  available = true;
+  await advance(1.1);
+  wake(first, 0.6, 0.4);
+  await advance(0.1);
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});

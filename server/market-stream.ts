@@ -5,6 +5,7 @@ import {
   MarketError,
 } from "./live-market";
 import { slot } from "../shared/pulse";
+import { latestEntryEnd } from "../shared/entry-window";
 
 const url = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 type Ids = Awaited<ReturnType<typeof subscriptionIds>>;
@@ -235,7 +236,7 @@ function subscribe(t: number, ids: Ids, onChange?: Change) {
         failures = 0;
         seen = Date.now();
         lastPair = Math.floor(now());
-        if (changed && now() >= t + 2 && now() < t + 55) {
+        if (changed && now() >= t + 2 && now() < t + latestEntryEnd) {
           try {
             onChange?.(
               t,

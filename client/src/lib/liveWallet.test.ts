@@ -1098,7 +1098,8 @@ async function receiptFixture() {
       return get(request);
     },
   );
-  const run = () => client.verifyReceipt!(receipt);
+  const run = (claimed = receipt.claimed) =>
+    client.verifyReceipt!({ ...receipt, claimed });
   const end = () => {
     expect(data.posted).toHaveLength(0);
     expect(
@@ -1134,6 +1135,15 @@ test("Node verifies a complete FOK fill with only authenticated order and trade 
   end();
 });
 
+test("reconciles a late claim using its real timestamp and rejects claims at +180", async () => {
+  const { run, end, order, requests } = await receiptFixture();
+  order.created_at = receipt.t + 179;
+  expect(await run(receipt.t + 180)).toBe("review");
+  expect(requests).toHaveLength(0);
+  expect(await run(receipt.t + 179)).toBe("matched");
+  expect(await run(receipt.t + 3)).toBe("review");
+  end();
+});
 test("only terminal zero-fill cancellation or entirely failed linked trades count as non-fills", async () => {
   const { run, end, order, data } = await receiptFixture();
   data.fillPages = [[{ ...fill, status: "TRADE_STATUS_FAILED" }]];

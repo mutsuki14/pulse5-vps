@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BackgroundPanel } from "./BackgroundPanel";
+import { EntryWindow, entryDraft, readEntry } from "./EntryWindow";
 import { localCommand } from "./lib/localBackground";
 import { pairKey } from "./lib/walletMemory";
 import type { LocalState } from "@shared/background";
@@ -271,4 +272,61 @@ it("requires an explicit second step before resuming a paused live session and k
   }
   expect(html(paused, true)).toContain("已过时");
   expect(html(paused, true)).not.toContain("WebSocket 实时");
+});
+
+it("only offers the extended window by opt-in, with both the active plan and the renewed plan reflecting confirmed values", () => {
+  const off = entryDraft();
+  expect(readEntry(off, 6000)).toMatchObject({ late: undefined, error: "" });
+  expect(html(running)).toContain("第 2 秒起，第 55 秒截止");
+  const draft = { ...off, enabled: true };
+  const late = readEntry(draft, 6000).late;
+  expect(late).toEqual({ min: 5000, until: 180 });
+  expect(readEntry(draft, 6200).late).toEqual({ min: 5200, until: 180 });
+  const fixed = entryDraft({ min: 5135, until: 120 });
+  expect(readEntry(fixed, 6200).late).toEqual({ min: 5135, until: 120 });
+  const plan = { ...running.plan!, late };
+  const view = html({ ...running, plan });
+  expect(view).toContain("第 55 秒起，最低卖价 50–60¢，第 180 秒截止");
+  expect(view).not.toContain("第 2 秒起，第 55 秒截止");
+  const editor = renderToStaticMarkup(
+    <EntryWindow
+      draft={draft}
+      limit={6000}
+      disabled={false}
+      onChange={() => {}}
+    />,
+  );
+  for (const phrase of [
+    "延长下单时段",
+    'value="50"',
+    'value="180"',
+    "50–60¢（含两端）",
+    "不重复下单",
+    "不改用 60 秒复核",
+  ]) {
+    expect(editor).toContain(phrase);
+  }
+});
+
+it("validates late entry prices and exclusive seconds before a real launch or resumption", () => {
+  const fields = { enabled: true, minimum: "60", until: "56" };
+  expect(readEntry(fields, 6000).late).toEqual({ min: 6000, until: 56 });
+  for (const patch of [
+    { minimum: "60.01" },
+    { minimum: "0" },
+    { minimum: "" },
+    { minimum: "50.001" },
+    { until: "55" },
+    { until: "181" },
+    { until: "2e2" },
+    { until: "120.5" },
+    { until: "" },
+  ]) {
+    const parsed = readEntry({ ...fields, ...patch }, 6000);
+    expect(parsed.error).not.toBe("");
+    expect(parsed.late).toBeUndefined();
+  }
+  expect(
+    readEntry({ ...fields, enabled: false, until: "55" }, 6000).error,
+  ).toBe("");
 });

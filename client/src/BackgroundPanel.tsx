@@ -6,6 +6,12 @@ import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, Side } from "./ui";
 import { isRunning, localCommand } from "./lib/localBackground";
+import {
+  EntryWindow,
+  entryDraft,
+  entrySummary,
+  readEntry,
+} from "./EntryWindow";
 
 const money = (x: number) => "$" + num(x / 100);
 const captions = {
@@ -100,6 +106,7 @@ export function BackgroundPanel({
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
   const [confirmation, setConfirmation] = useState("");
+  const [entry, setEntry] = useState(entryDraft);
   const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
   const hot = isRunning(state) || !!state?.waiting,
@@ -121,12 +128,16 @@ export function BackgroundPanel({
     canChange && paused ? state.session + "/" + state.pausedAt : "";
   const confirming = !!pauseKey && confirmation === pauseKey;
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
+  const { late, error: entryError } = readEntry(entry, p?.limit ?? 0);
+  const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
   async function change() {
     if (!state?.session || !canChange || changingDisabled) return;
     if (paused && !confirming) {
+      setEntry(entryDraft(p?.late));
       setConfirmation(pauseKey);
       return;
     }
+    if (paused && entryError) return;
     setConfirmation("");
     setSwitchError("");
     setSwitching(paused ? "resume" : "pause");
@@ -138,13 +149,18 @@ export function BackgroundPanel({
               confirmed: true,
               session: state.session,
               pausedAt: state.pausedAt!,
+              ...(edited ? { late: late ?? null } : {}),
             }
           : { op: "pause", session: state.session },
       );
       if (
         reply.phase !== "running" ||
         !!reply.paused !== !paused ||
-        reply.session !== state.session
+        reply.session !== state.session ||
+        (paused &&
+          (!reply.plan ||
+            reply.plan.late?.min !== late?.min ||
+            reply.plan.late?.until !== late?.until))
       )
         throw Error("unconfirmed");
     } catch (cause) {
@@ -224,13 +240,24 @@ export function BackgroundPanel({
           role="group"
           aria-label="确认继续实盘"
         >
-          <strong>确认继续使用 {state.walletLabel} 的原实盘任务？</strong>
+          <strong>确认继续使用 {state.walletLabel} 的实盘任务？</strong>
           <p>
             {p.source === "auto" ? "自动选择" : reviewLabel[p.source]} ·{" "}
             {labels[p.mode]} · 最高买价 {p.limit / 100}¢ · 每日上限{" "}
             {money(p.daily)}。
-            将沿用已确认的八档本金和已用额度，复核通过后从后续开局执行，不补发暂停期间的订单。
+            将沿用已确认的八档本金和已用额度，核验通过后从下一场开始，不补发暂停期间的订单。
           </p>
+          <EntryWindow
+            draft={entry}
+            onChange={setEntry}
+            limit={p.limit}
+            disabled={busy || !!switching}
+          />
+          {edited && !entryError && (
+            <p role="status">
+              确认后更改下单时段。{entrySummary(late, p.limit)}。
+            </p>
+          )}
           <div className="pm-run-actions">
             <button
               type="button"
@@ -242,7 +269,7 @@ export function BackgroundPanel({
             <button
               type="button"
               className="pm-button"
-              disabled={changingDisabled}
+              disabled={changingDisabled || !!entryError}
               onClick={change}
             >
               确认继续实盘
@@ -357,6 +384,10 @@ export function BackgroundPanel({
                 : "等待核对"}
             </b>
           </div>
+          <div>
+            <small>{p.late ? "延长时段 · 沿用原开局" : "下单时段"}</small>
+            <b>{entrySummary(p.late, p.limit)}</b>
+          </div>
           {hot && state.resumeAt && (
             <div>
               <small>{paused ? "额度重置时间" : "恢复时间"} · UTC+8</small>
@@ -423,9 +454,9 @@ export function BackgroundPanel({
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
             : paused
-              ? "暂停期间保留当前会话，已提交的订单仍可能成交。回到此处确认继续，无需重新填写有效会话的密钥。"
+              ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
               : hot
-                ? "可关闭浏览器。暂停新单会保留会话，已经提交的订单仍可能成交。工作台的改动不会更改本次任务。"
+                ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
                 : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>

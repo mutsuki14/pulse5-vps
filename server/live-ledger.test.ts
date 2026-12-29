@@ -116,6 +116,48 @@ it("checks the server slot, not the client clock, and rejects stale and preview 
   expect((await send(valid, t + 54)).ok).toBe(true);
 });
 
+it("cannot widen the slot by posting a forged late field to an upgraded ledger", async () => {
+  db.configureLateEntry(true);
+  const late = { min: 4000, until: 125 };
+  const payload = {
+    ...valid,
+    limit: 4300,
+    late,
+    automated: true,
+    requireAI: false,
+    step: 1,
+    account: "a".repeat(64),
+    revision: "",
+  };
+  const grant = { limit: 4300, late };
+  for (const time of [t + 3, t + 55, t + 124]) {
+    expect((await send(payload, time)).status).toBe(409);
+  }
+  for (const patch of [
+    { automated: false },
+    { requireAI: true },
+    { limit: 5000 },
+    { late: undefined },
+    { late: { ...late, min: 3000 } },
+    { late: { ...late, until: 180 } },
+    { price: 0.39 },
+  ]) {
+    expect(
+      (await liveLedger(db, "alice", { ...payload, ...patch }, t + 55, grant))
+        .status,
+    ).toBe(409);
+  }
+  expect((await liveLedger(db, "alice", payload, t + 125, grant)).status).toBe(
+    409,
+  );
+  expect((await liveLedger(db, "alice", payload, t + 124, grant)).status).toBe(
+    200,
+  );
+  expect((await liveLedger(db, "alice", payload, t + 124, grant)).status).toBe(
+    409,
+  );
+  expect((await list(t + 126)).today).toBe(215);
+});
 it("rejects invalid owners, markets, unsupported operations, non-integer cents and understated notional", async () => {
   expect((await send(valid, t + 12, "")).status).toBe(403);
   for (const payload of [

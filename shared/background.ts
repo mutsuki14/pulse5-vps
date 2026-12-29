@@ -1,5 +1,6 @@
 import type { ReviewVenue, Source } from "./api";
 import type { Mode } from "./pulse";
+import type { LateEntry } from "./entry-window";
 
 export type LocalPlan = {
   source: Source;
@@ -8,6 +9,7 @@ export type LocalPlan = {
   daily: number;
   total?: number; // optional cumulative limit in cents for this continuous run
   limit: number;
+  late?: LateEntry;
 };
 export type LocalTicket = { address: string; token: string };
 export type LocalStart = LocalTicket & {
@@ -30,7 +32,13 @@ export type LocalCommand =
     }
   | LocalStart
   | { op: "pause"; session: string }
-  | { op: "resume"; session: string; pausedAt: number; confirmed: true }
+  | {
+      op: "resume";
+      session: string;
+      pausedAt: number;
+      confirmed: true;
+      late?: LateEntry | null;
+    }
   | { op: "status" | "stop" };
 export type OpeningCheck = {
   t: number;

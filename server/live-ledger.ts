@@ -1,5 +1,10 @@
 import { assumesFill, type OrderRow } from "../shared/live-order";
 import { isVenue } from "../shared/api";
+import {
+  openingEnd,
+  validLateEntry,
+  type LateEntry,
+} from "../shared/entry-window";
 import { modes, slot } from "../shared/pulse";
 import type { D1 } from "./db";
 import {
@@ -47,6 +52,7 @@ export async function liveLedger(
   owner: string,
   input: unknown,
   now: number,
+  approved?: { limit: number; late?: LateEntry },
 ): Promise<Response> {
   if (typeof owner !== "string" || !owner.trim())
     return fail("仅站点所有者可操作", 403);
@@ -152,7 +158,34 @@ export async function liveLedger(
     if (request.op !== "reserve") return fail("无效的操作");
     const { t, side, cost, daily, venue, mode, price, shares, conditionId } =
       request;
-    if (!positive(t) || t !== slot(now) || now - t < 2 || now - t >= 55)
+    // Only the background controller supplies the trusted plan separately.
+    // A posted order cannot widen its own entry window.
+    const approvedLate = approved?.late;
+    if (approvedLate !== undefined || request.late !== undefined) {
+      const limit = request.limit;
+      if (
+        request.automated !== true ||
+        request.requireAI !== false ||
+        typeof limit !== "number" ||
+        limit !== approved?.limit ||
+        !validLateEntry(approvedLate, limit) ||
+        !validLateEntry(request.late, limit) ||
+        request.late.until !== approvedLate.until ||
+        request.late.min !== approvedLate.min ||
+        typeof price !== "number" ||
+        price > limit / 10000 ||
+        (positive(t) &&
+          now - t >= openingEnd &&
+          price < approvedLate.min / 10000)
+      )
+        return fail("延长下单设置与已确认任务不符", 409);
+    }
+    if (
+      !positive(t) ||
+      t !== slot(now) ||
+      now - t < 2 ||
+      now - t >= (approvedLate?.until ?? openingEnd)
+    )
       return fail("当前不在本场允许的提交时段", 409);
     if (
       (side !== 1 && side !== -1) ||
