@@ -4062,6 +4062,34 @@ it("a negative cancellation response or a 404 never implies zero fills", async (
   f.engine.shutdown();
 });
 
+it("notifies the observer of an official result before a parallel signal read completes", async () => {
+  const verified = vi.fn();
+  const f = fixture("CA", {
+    ...runtimeFixture(),
+    boundary: { verified, snapshot: vi.fn() },
+  });
+  await f.start();
+  await advance(20);
+  expect(f.sent).toHaveBeenCalledOnce();
+  const pending = Promise.withResolvers<ReturnType<typeof signal>>();
+  f.io.signal.mockReturnValueOnce(pending.promise);
+  official.mockResolvedValue(
+    new Map([[first, { side: -1, start: null, end: null }]]),
+  );
+  await advance(293);
+  expect((await f.status()).pending).toBe(true);
+  expect(await orders()).toMatchObject([{ t: first, winner: -1 }]);
+  expect(verified).toHaveBeenCalledExactlyOnceWith(first, -1);
+  expect(f.sent).toHaveBeenCalledOnce();
+  pending.resolve(signal(first + 300));
+  await advance(1);
+  expect(await orders()).toMatchObject([
+    { t: first, winner: -1 },
+    { t: first + 300, step: 2 },
+  ]);
+  f.engine.stop();
+});
+
 it("never releases a stake or dispatches on an early simulated win, even when diagnostics fail", async () => {
   const verified = vi.fn(() => {
     throw Error("diagnostics failed");

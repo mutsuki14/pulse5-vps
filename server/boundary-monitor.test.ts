@@ -101,6 +101,54 @@ it("never counts a concurrent official result or later price as a forecast", asy
   });
   expect(g.row().predicted).toBeUndefined();
 });
+it.each([1, -1] as const)(
+  "keeps a simultaneous prediction for review but never scores or alerts on it (winner %i)",
+  async (winner) => {
+    const f = fixture();
+    await advance();
+    f.monitor.verified(t, winner);
+    const simultaneous = {
+      predicted: -1,
+      source: "gamma",
+      start: pair.start,
+      end: pair.end,
+      predictedMs: 0,
+      official: winner,
+      officialMs: 0,
+      missed: true,
+      officialFirst: true,
+    };
+    expect(f.row()).toMatchObject(simultaneous);
+    expect(f.summary()).toMatchObject({
+      compared: 0,
+      agreed: 0,
+      missed: 1,
+      conflicts: 0,
+    });
+    expect(f.alert).not.toHaveBeenCalled();
+    f.monitor.close();
+    const g = fixture({ store: f.store });
+    expect(g.row()).toMatchObject(simultaneous);
+    expect(g.summary()).toMatchObject({ compared: 0, missed: 1 });
+    expect(g.summary().storageError).toBeUndefined();
+  },
+);
+it("flags a backwards clock without reporting a lead or mismatch alert", async () => {
+  vi.setSystemTime((t + 300) * 1000 + 20);
+  const f = fixture();
+  await advance();
+  vi.setSystemTime((t + 300) * 1000 + 10);
+  f.monitor.verified(t, 1);
+  expect(f.row()).toMatchObject({
+    predictedMs: 20,
+    officialMs: 10,
+    officialFirst: true,
+    missed: true,
+    conflict: true,
+  });
+  expect(f.summary()).toMatchObject({ compared: 0, missed: 1, conflicts: 1 });
+  expect(f.alert).not.toHaveBeenCalled();
+});
 it("records a disagreement once across retry and restart, leaving the early forecast intact", async () => {
   const f = fixture();
   await advance();
@@ -230,6 +278,46 @@ it("continues to recheck older unresolved observations, and displays only 12 of 
   expect(f.summary()).toMatchObject({ total: 288, missed: 288 });
   expect(f.summary().rows.length).toBe(12);
   expect(f.summary().rows[1].official).toBe(-1);
+});
+it.each(["unreadable", "invalid"])(
+  "never overwrites %s existing history with partial results",
+  async (kind) => {
+    const save = vi.fn();
+    const f = fixture({
+      store: {
+        load() {
+          if (kind === "unreadable") throw Error("EIO");
+          return [{ t, unexpected: true }];
+        },
+        save,
+      },
+    });
+    await advance(1000);
+    f.monitor.verified(t, -1);
+    await advance(6000);
+    expect(f.summary()).toMatchObject({
+      storageError: true,
+      compared: 1,
+      agreed: 1,
+    });
+    f.monitor.close();
+    expect(save).not.toHaveBeenCalled();
+  },
+);
+it("retries a transient write failure and preserves both prior and current observations", async () => {
+  const prior = { t: t - 300, missed: true };
+  const save = vi.fn().mockImplementationOnce(() => {
+    throw Error("EIO");
+  });
+  const store = { load: () => [prior], save };
+  const f = fixture({ store });
+  await advance(250);
+  expect(save).toHaveBeenCalledOnce();
+  expect(f.summary().storageError).toBe(true);
+  await advance(5000);
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1][0]).toMatchObject([{ t, predicted: -1 }, prior]);
+  expect(f.summary().storageError).toBeUndefined();
 });
 it("isolates vault and network errors, ignores unrecognized fields, and stops in-flight reads", async () => {
   const pending = Promise.withResolvers<BoundaryPair>();

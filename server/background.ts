@@ -645,15 +645,23 @@ export function createBackground(
     approved?: LocalPlan,
   ): Promise<T> {
     const res = await liveLedger(db, OWNER, body, seconds(), approved);
+    const op = (body as { op: string }).op;
     // Local validation and a conditional INSERT that changed zero rows are
     // definitive denials. A server error or lost reply is inconclusive.
-    if (
-      (body as { op: string }).op === "reserve" &&
-      [400, 403, 409].includes(res.status)
-    )
+    if (op === "reserve" && [400, 403, 409].includes(res.status))
       throw new ReservationDeclined("本场未获预留，请核对进度及额度");
     const value = await res.json();
     ensure(res.ok, "订单记录或预算有变化，请核对");
+    // Veto later forecasts as soon as each list reply is verified, including
+    // both reads across midnight. Parallel signal checks may finish much later.
+    if (op === "list" && runtime?.boundary) {
+      try {
+        const seq = (value as Ledger).sequence;
+        if (seq?.t && seq.winner) runtime.boundary.verified(seq.t, seq.winner);
+      } catch {
+        // Observer failures never affect the ledger or order loop.
+      }
+    }
     return value as T;
   }
   function list(s: Active) {
@@ -2491,14 +2499,6 @@ export function createBackground(
   function updateProgress(log: Ledger) {
     const seq = log.sequence;
     ensure(seq, "无法读取自动交易进度");
-    if (seq.t && seq.winner) {
-      // One-way notification only. No observation is read by the trading path.
-      try {
-        runtime?.boundary?.verified(seq.t, seq.winner);
-      } catch {
-        /* optional */
-      }
-    }
     set({
       today: log.today,
       step: seq.status === "ready" ? seq.step : undefined,

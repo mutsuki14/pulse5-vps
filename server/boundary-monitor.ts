@@ -46,6 +46,12 @@ const direction = (start: string, end: string): Side =>
   exact(end) >= exact(start) ? 1 : -1;
 const mismatch = (r: Observation) =>
   !!r.official && !!r.predicted && r.official !== r.predicted;
+// Keep a locked prediction intact for review, including across restarts.
+// Separate callbacks can share a millisecond or straddle a clock correction.
+const noLead = (r: Observation) =>
+  r.officialMs !== undefined &&
+  r.predictedMs !== undefined &&
+  r.officialMs <= r.predictedMs;
 
 const fields = new Set([
   "t",
@@ -122,11 +128,15 @@ function recover(input: unknown): Observation[] {
 // a final price, from the winning outcome, or after the 55-second cutoff.
 export function createBoundaryMonitor(options: Options) {
   const read = options.read ?? readBoundaries;
-  let storageError = !options.store;
+  let store = options.store;
+  let storageError = !store;
   let rows: Observation[] = [];
   try {
-    rows = recover(options.store?.load());
+    rows = recover(store?.load());
   } catch {
+    // An unreadable history may still be recoverable. Never overwrite it
+    // with this process's partial in-memory observations, even on shutdown.
+    store = undefined;
     storageError = true;
   }
   const points = new Map<number, string | null>();
@@ -143,16 +153,16 @@ export function createBoundaryMonitor(options: Options) {
   function save() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
-    if (!dirty || !options.store) return;
+    if (!dirty || !store) return;
     try {
-      options.store.save(rows);
+      store.save(rows);
       storageError = dirty = false;
     } catch {
       storageError = true;
     }
   }
   function changed() {
-    if (!options.store) return;
+    if (!store) return;
     dirty = true;
     // Coalesce, and keep disk writes out of the live ledger callback.
     if (!saveTimer) {
@@ -189,7 +199,7 @@ export function createBoundaryMonitor(options: Options) {
     }
     changed();
     if (r.predictedMs !== undefined && ms < r.predictedMs) r.conflict = true;
-    if (mismatch(r)) {
+    if (!noLead(r) && mismatch(r)) {
       try {
         options.alert();
       } catch {
@@ -331,7 +341,7 @@ export function createBoundaryMonitor(options: Options) {
       wake = Math.min(wake, Math.max(now + 1000, retryAt));
     } else if (older.length && elapsed(last()) < 60000)
       wake = Math.min(wake, next - 240000);
-    if (dirty && !saveTimer && options.store) changed();
+    if (dirty && !saveTimer) changed();
     timer = setTimeout(tick, Math.max(1, Math.min(30000, wake - Date.now())));
     timer.unref?.();
   }
@@ -382,14 +392,13 @@ export function createBoundaryMonitor(options: Options) {
     },
     snapshot(): BoundarySummary {
       const compared = rows.filter(
-        (row) =>
-          row.predicted && row.official && row.officialMs! > row.predictedMs!,
+        (row) => row.predicted && row.official && !noLead(row),
       );
       return {
         total: rows.length,
         compared: compared.length,
         agreed: compared.filter((row) => !mismatch(row)).length,
-        missed: rows.filter((row) => row.missed).length,
+        missed: rows.filter((row) => row.missed || noLead(row)).length,
         conflicts: rows.filter((row) => row.conflict).length,
         stream,
         ...(storageError ? { storageError: true as const } : {}),
@@ -405,6 +414,9 @@ export function createBoundaryMonitor(options: Options) {
               ...row
             }) => ({
               ...row,
+              ...(noLead(row)
+                ? { missed: true as const, officialFirst: true as const }
+                : {}),
               start: row.start ?? gammaStart,
               end: row.end ?? gammaEnd,
             }),

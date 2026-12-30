@@ -158,6 +158,35 @@ it("distinguishes simultaneous official data, missing prices, and storage or net
   expect(view).not.toMatch(/预判命中|预判未命中|NaN/);
 });
 
+it.each([1, -1] as const)(
+  "shows simultaneous results without claiming an early hit or disagreement (official %i)",
+  (official) => {
+    vps();
+    const view = render({
+      ...empty,
+      total: 1,
+      missed: 1,
+      rows: [
+        {
+          t,
+          predicted: 1,
+          predictedMs: 22000,
+          official,
+          officialMs: 22000,
+          missed: true,
+          officialFirst: true,
+          side: 1,
+        },
+      ],
+    });
+    expect(view).toContain("官方先到或同时到达");
+    expect(view).toContain("未能提前判定 1 场");
+    expect(view).toContain("预判 涨 +22 秒");
+    expect(view).toContain("提交方向 看涨");
+    expect(view).not.toMatch(/预判提前|预判命中|预判未命中|不一致|>一致</);
+  },
+);
+
 it("preserves emergency controls if an invalid timestamp arrives with a status snapshot", () => {
   vps();
   const view = render({ ...empty, total: 1, rows: [{ t: NaN }] });

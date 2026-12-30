@@ -18,16 +18,17 @@ function result(side?: 1 | -1, ms?: number) {
 }
 
 function status(row: BoundaryRow) {
+  if (row.officialFirst) return "官方先到或同时到达";
   if (row.predicted && row.official)
     return row.predicted === row.official ? "一致" : "不一致";
-  if (row.officialFirst) return "官方先到或同时到达";
   if (row.missed) return "55 秒内未预判";
   return row.predicted || row.conflict ? "待官方核对" : "等待数据";
 }
 
 function Observation({ row }: { row: BoundaryRow }) {
   const { predicted, official, side } = row;
-  const mismatch = predicted && official && predicted !== official;
+  const mismatch =
+    !row.officialFirst && predicted && official && predicted !== official;
   return (
     <li>
       <div className="pm-opening-meta">
@@ -61,6 +62,7 @@ function Observation({ row }: { row: BoundaryRow }) {
           <span className="pm-meta">
             提交方向 {title(side)}
             {predicted &&
+              !row.officialFirst &&
               !row.conflict &&
               (predicted === side ? " · 预判命中" : " · 预判未命中")}
           </span>
