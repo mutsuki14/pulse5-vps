@@ -64,12 +64,21 @@ export function calculateStats(
   };
 }
 
+// The downloaded replay is immutable for the lifetime of its promise. Check
+// it once, keeping only a flag alongside the original rows (no copy or cache).
+export function prepareArchive(rows: Round[]) {
+  return { rows, hasAi: rows.some((r) => !!r.ai) } as const;
+}
+
 export function calculateBoard(
-  archive: Round[],
+  replay: Round[] | ReturnType<typeof prepareArchive>,
   live: Round[],
   mode: Mode,
   state: BoardState,
 ) {
+  // Plain arrays may change between calls, so always inspect those as before.
+  const archive = Array.isArray(replay) ? replay : replay.rows;
+  const skipAiArchive = !Array.isArray(replay) && !replay.hasAi;
   const recent = since(archive, live, state.now - 7 * 86400);
   const end = live.at(-1) ?? archive.at(-1)!;
   const tail =
@@ -98,7 +107,8 @@ export function calculateBoard(
   function streak(track: Track) {
     const start = latest[0]?.t ?? Infinity;
     const settled: Round[] = [];
-    for (let i = length - 1; i >= 0; i--) {
+    const lower = track === "ai" && skipAiArchive ? archive.length : 0;
+    for (let i = length - 1; i >= lower; i--) {
       const r = row(i);
       const result = verdict(r, mode, track);
       if (result !== "hit" && result !== "miss") continue;

@@ -288,6 +288,12 @@ pnpm test:vps
 
 在支持 Docker 的 Linux 测试机上，从仓库根目录执行 `bash scripts/alpine-smoke.sh`，可在临时的 Alpine 3.24 容器中验证安装、开机服务配置、进程故障恢复、凭据隔离、HTTPS、Unix 套接字、网页升级及故障回退，检查模拟订单和账号配置在切换前后一致。测试不映射宿主机端口，使用临时自签证书，不申请真实证书。
 
+### 离线性能测试
+
+`pnpm bench` 用项目自带的分钟线构建并运行行情刷新基准。它先保存上一场开局，然后用 720 根分钟线模拟换场后第 2 到 54 秒的 420 次独立刷新，输出两场计算结果的汇总校验值。测试只读本地样本，不访问交易账户。
+
+比较版本时，先在两份代码中用相同脚本构建，再分别运行 `node scripts/bench-reference.mjs` 或 `node scripts/bench-reference.mjs 240`。相同输入的校验值应一致。可用 [Fast Anything](https://github.com/EL4CTEO/fast-anything) 对两份构建交错计时。计时包括 Node 启动和输出校验，不包括打包、网络请求、订单提交或撮合。
+
 ## 参考
 
 - [Alpine 3.24 Node.js 软件包](https://pkgs.alpinelinux.org/packages?name=nodejs&branch=v3.24)

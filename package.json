@@ -35,6 +35,7 @@
     "dev": "node scripts/preview.mjs",
     "build": "node scripts/build.mjs",
     "build:vps": "node scripts/build.mjs --vps",
+    "bench": "esbuild server/reference.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/bench/reference.mjs && node scripts/bench-reference.mjs",
     "package:vps": "pnpm build:vps && bash scripts/package-vps.sh",
     "test:vps": "node --test selfhost/*.test.mjs scripts/update-*.test.mjs && node scripts/vps-smoke.mjs && node scripts/web-smoke.mjs",
     "check": "tsc --noEmit",

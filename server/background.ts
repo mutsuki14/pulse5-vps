@@ -455,7 +455,11 @@ export function createBackground(
       pendingWrite.unref?.();
     }
   }
-  function status(compact = false): LocalState {
+  function status(): LocalState {
+    return structuredClone(statusView());
+  }
+  // Return live references only to the synchronous JSON serializer.
+  function statusView(compact = false): LocalState {
     const stream = session?.stream?.status();
     const executionCountry = runtime && (session?.country ?? renewal?.country);
     const openings = history.list();
@@ -472,7 +476,7 @@ export function createBackground(
       // The stop button and account status must remain available.
       boundary = undefined;
     }
-    return structuredClone({
+    return {
       ...state,
       pending: busy,
       ...(boundary ? { boundary } : {}),
@@ -515,7 +519,7 @@ export function createBackground(
       }),
       nextCheck,
       ...(executionCountry ? { executionCountry } : {}),
-    });
+    };
   }
   function dispose(cancel = false) {
     ++generation;
@@ -2829,7 +2833,7 @@ export function createBackground(
             });
           }
           case "status":
-            return Response.json(status(input.compact === true));
+            return Response.json(statusView(input.compact === true));
           case "stop":
             stop();
             ensure(

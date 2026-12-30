@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
+import { derive } from "./derive";
 import { openDatabase } from "../scripts/sqlite.mjs";
 import { preferredReference, usableReference } from "../shared/selection";
 import type { Bar, Decision } from "../shared/pulse";
@@ -188,6 +190,50 @@ it("concurrent refreshes only accept the first opening", async () => {
   expect(results[0].current?.open).toBe(45002);
   expect(results[0].current).toEqual(results[1].current);
 });
+it.each([240, 720])(
+  "matches a full %i-candle replay across rollover, revised bars and missing slots",
+  (size) => {
+    const fixture: Bar[] = JSON.parse(
+      readFileSync("server/lastBars.json", "utf8"),
+    );
+    const slot = Math.floor(fixture.at(-1)!.t / 300) * 300;
+    const past = fixture.filter((b) => b.t < slot).slice(-size);
+    const saved = referenceWindow(past, [], slot - 1).rounds;
+    expect(saved.at(-1)?.t).toBe(slot - 300);
+    expect(saved.at(-1)?.proxy).toBeNull();
+    const before = structuredClone(saved);
+    for (const offset of [0, 2, 55, 62, 240]) {
+      const now = slot + offset;
+      const input = fixture.filter((b) => b.t <= now).slice(-size);
+      const revised = input.map((b) =>
+        b.t === slot - 300 ? { ...b, o: b.h } : b,
+      );
+      const gap = input.filter((b) => b.t !== slot - 60);
+      const zero = input.map((b) =>
+        b.t === slot - 61 * 60 ? { ...b, v: 0 } : b,
+      );
+      for (const bars of [input, revised, gap, zero]) {
+        for (const prior of [saved, saved.slice(0, -1), []]) {
+          const from = Math.ceil((bars[0].t + 61 * 60) / 300) * 300;
+          const delta = derive(
+            bars.filter((b) => b.v > 0),
+            prior,
+            now,
+            from,
+          );
+          const all = new Map(
+            [...prior, ...delta.added, ...delta.changed].map((r) => [r.t, r]),
+          );
+          const expected = [...all.values()].filter((r) => r.t >= slot - 300);
+          const next = referenceWindow(bars, prior, now);
+          expect(next.rounds).toStrictEqual(expected);
+          expect(next.bars).toBe(bars);
+        }
+      }
+    }
+    expect(saved).toEqual(before);
+  },
+);
 it("a failed refresh cannot turn cached candles into a current signal", async () => {
   expect((await reference(db, "kraken")).ready).toBe(true);
   now += 60;

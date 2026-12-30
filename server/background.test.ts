@@ -3107,6 +3107,38 @@ it("pings the failed feed without creating a late signal, reservation or order",
   f.engine.stop();
 });
 
+it.each([true, false])(
+  "serializes an isolated status snapshot immediately without an extra deep copy (compact=%s)",
+  async (compact) => {
+    const f = fixture();
+    const pending = Promise.withResolvers<LiveMarket>();
+    f.io.book.mockReturnValueOnce(pending.promise);
+    await f.start();
+    await advance(first - begin + 3);
+    const clone = vi.fn(structuredClone);
+    vi.stubGlobal("structuredClone", clone);
+    const response = await f.handle({ op: "status", compact });
+    expect(clone).not.toHaveBeenCalled();
+
+    // Let the live opening finish before the original body is consumed.
+    pending.resolve(quote(first + 3));
+    await advance(4);
+    const initial: LocalState = await response.json();
+    expect(initial.pending).toBe(true);
+    expect(initial.openings![0].status).toBe("checking");
+    expect(initial.openings![0].timeline?.at(-1)?.text).not.toBe("已撮合");
+    initial.plan!.stakes[0] = 999;
+    initial.openings![0].reason = "mutated";
+    const latest = await f.status();
+    expect(latest.plan!.stakes[0]).toBe(500);
+    expect(latest.openings![0]).toMatchObject({
+      status: "attempted",
+      reason: "已撮合",
+    });
+    f.engine.stop();
+  },
+);
+
 it("persists observation times, original price band and dispatch but no secrets; compact poll reads details on demand", async () => {
   let rows: unknown;
   const runtime = {

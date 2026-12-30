@@ -32,9 +32,15 @@ export function referenceWindow(
   // Require the next minute to have appeared before treating a candle as
   // closed. Never extend a stale or gapped series with data from the cache.
   if (bars.at(-1)?.t !== minute(now)) throw Error("Stale reference candles");
-  const from = Math.ceil((bars[0].t + 61 * 60) / 300) * 300;
+  const earliest = Math.ceil((bars[0].t + 61 * 60) / 300) * 300;
+  // A frozen previous opening already contains its incoming streak. Revisit
+  // that slot for its review and proxy, then derive the current one. On cold
+  // starts or gaps the entire chain is still needed to reconstruct the streak.
+  const from = saved.some((r) => r.t === t - 300)
+    ? Math.max(earliest, t - 300)
+    : earliest;
   // A zero-volume placeholder has no actual opening trade yet.
-  const usable = bars.filter((b) => b.v > 0);
+  const usable = bars.filter((b) => b.v > 0 && b.t >= from - 61 * 60);
   const delta = derive(usable, saved, now, from);
   const byTime = new Map(
     [...saved, ...delta.added, ...delta.changed].map((r) => [r.t, r]),

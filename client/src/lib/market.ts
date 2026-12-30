@@ -10,6 +10,7 @@ import type { Bar, Quote, Round, Decision, Mode } from "@shared/pulse";
 import {
   calculateBoard,
   calculateStats,
+  prepareArchive,
   type Scope,
   type BoardState,
 } from "@shared/calculations";
@@ -35,7 +36,7 @@ async function request<T>(url: string, payload?: unknown): Promise<T> {
   if (!result.ok) throw Error("请求失败 " + result.status);
   return result.json();
 }
-let replay: Promise<Round[]> | undefined;
+let replay: Promise<ReturnType<typeof prepareArchive>> | undefined;
 function archive() {
   if (!replay)
     replay = (async () => {
@@ -54,7 +55,7 @@ function archive() {
       ).json();
       if (rows.length !== 38843 || rows.at(-1)?.source !== "archive")
         throw Error("归档不完整");
-      return rows;
+      return prepareArchive(rows);
     })().catch((err) => {
       replay = undefined;
       throw err;
@@ -155,13 +156,13 @@ export const market = {
     request<{ bars: Bar[] }>("/api/chart"),
   ),
   board: query("board", async (mode: Mode) => {
-    const [rows, state] = await Promise.all([archive(), snapshot()]);
-    return calculateBoard(rows, latest, mode, state);
+    const [data, state] = await Promise.all([archive(), snapshot()]);
+    return calculateBoard(data, latest, mode, state);
   }),
   history: query("history", async (p: History) => {
-    const [rows] = await Promise.all([archive(), snapshot()]);
+    const [{ rows, hasAi }] = await Promise.all([archive(), snapshot()]);
     return listRows(
-      rows.concat(latest),
+      p.track === "ai" && !hasAi ? latest : rows.concat(latest),
       p.mode,
       p.track,
       p.filter,
@@ -173,7 +174,7 @@ export const market = {
   stats: query(
     "stats",
     async (p: { mode: Mode; scope: Scope; basis: Basis }) => {
-      const [rows, state] = await Promise.all([archive(), snapshot()]);
+      const [{ rows }, state] = await Promise.all([archive(), snapshot()]);
       return calculateStats(rows, latest, state.now, p.mode, p.scope, p.basis);
     },
   ),
