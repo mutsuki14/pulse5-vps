@@ -308,6 +308,7 @@ export function createBackground(
   const history = new OpeningHistory(runtime?.history);
   const clock = runtime?.clock ? createTimeMonitor(notify) : undefined;
   const supportsGtd = !!runtime?.prewarm && !!db.configureGtd;
+  const supportsReconfigure = !!runtime?.prewarm;
   function prepareWindow(plan: LocalPlan, confirmed: boolean) {
     if (plan.gtd) {
       ensure(
@@ -486,6 +487,7 @@ export function createBackground(
       ...(supportsGtd
         ? ({ supportsGtd: true, supportsFixedShares: true } as const)
         : {}),
+      ...(supportsReconfigure ? { supportsReconfigure: true as const } : {}),
       stream,
       userStream: session?.userStream,
       pricePollMs: session && pollInterval(session, seconds()),
@@ -1232,22 +1234,22 @@ export function createBackground(
     notify("service", "已暂停新单，保留交易会话");
     return status();
   }
-  async function resume(input: Extract<LocalCommand, { op: "resume" }>) {
-    const s = session;
-    ensure(
-      s?.client &&
-        state.phase === "running" &&
-        !renewal &&
-        !busy &&
-        state.paused &&
-        state.pausedAt &&
-        input.pausedAt === state.pausedAt &&
-        input.confirmed === true &&
-        input.session === s.signer.address,
-      "请刷新并重新确认本次暂停的任务，或等待当前核验完成",
-    );
-    // Only this explicit, confirmed transition can change an existing
-    // task's window. Keep all other settings and budgets from the server.
+  type ContinueCommand = Extract<
+    LocalCommand,
+    { op: "resume" | "reconfigure" }
+  >;
+  function confirmedPlan(input: ContinueCommand) {
+    if (input.op === "reconfigure") {
+      ensure(supportsReconfigure, "仅 VPS 后台支持暂停后更改方案");
+      ensure(validPlan(input.plan), "请核对来源、模式、八档本金或份额和上限");
+      ensure(
+        input.plan.daily === state.plan!.daily &&
+          input.plan.total === state.plan!.total,
+        "更改方案须沿用原每日和累计上限",
+      );
+      return copyPlan(input.plan);
+    }
+    // Ordinary resume only edits the entry window and comparison settings.
     const plan = copyPlan(state.plan!);
     ensure(
       confirmsShareSteps(plan.shareSteps, input.shareSteps),
@@ -1282,10 +1284,27 @@ export function createBackground(
       );
       plan.late = { min: input.late.min, until: input.late.until };
     }
+    ensure(validPlan(plan), "限价挂单与延长下单不能同时启用，请核对设置");
+    return plan;
+  }
+  async function resume(input: ContinueCommand) {
+    const s = session;
     ensure(
-      validPlan(plan) &&
-        (!plan.gtd || (s.client.cancelGtd && s.client.readGtd)),
-      "限价挂单与延长下单不能同时启用，请核对会话和设置",
+      s?.client &&
+        state.phase === "running" &&
+        !renewal &&
+        !busy &&
+        state.paused &&
+        state.pausedAt &&
+        input.pausedAt === state.pausedAt &&
+        input.confirmed === true &&
+        input.session === s.signer.address,
+      "请刷新并重新确认本次暂停的任务，或等待当前核验完成",
+    );
+    const plan = confirmedPlan(input);
+    ensure(
+      !plan.gtd || (s.client.cancelGtd && s.client.readGtd),
+      "当前交易会话不支持限价挂单",
     );
     const attempt = ++resumeAttempt,
       w = s.client;
@@ -1314,6 +1333,23 @@ export function createBackground(
       guard();
       const seq = log.sequence;
       ensure(seq && seq.status !== "locked", "请先核对档位");
+      if (input.op === "reconfigure") {
+        // A pending checkpoint must remain bound to the ladder that reserved
+        // it. An assumed fill alone cannot authorize a new sizing plan.
+        ensure(
+          !pendingReservation &&
+            state.reservationWarning !== reservationAlert &&
+            (!state.lastOrder || seq.t === state.lastOrder),
+          "请先核对原任务的预留记录与累计额度",
+        );
+        ensure(
+          !s.monitor &&
+            (!s.gtd || s.gtd.done) &&
+            seq.status === "ready" &&
+            !seq.assumed,
+          "原订单仍待核对或结算，请确认成交和档位后再更改方案",
+        );
+      }
       prepareWindow(plan, true);
       guard();
       const now = seconds(),
@@ -1329,7 +1365,7 @@ export function createBackground(
       );
       ensure(
         plan.total === undefined || state.spent + cost <= plan.total,
-        totalMessage,
+        "累计上限不足以覆盖下一笔，仍暂停新单",
       );
       const next: LocalState = {
         ...state,
@@ -1342,13 +1378,25 @@ export function createBackground(
         step: seq.status === "ready" ? seq.step : undefined,
         today: log.today,
         resumeAt: undefined,
-        message: "已确认继续，从下一场重新核验，不补发暂停期间的订单。",
+        message:
+          input.op === "reconfigure"
+            ? "已确认新方案，从下一场重新核验，不补发暂停期间的订单。"
+            : "已确认继续，从下一场重新核验，不补发暂停期间的订单。",
       };
       checkpoint(s, s.sessionKey, next);
+      if (plan.source !== state.plan!.source) {
+        s.warmed = undefined;
+        next.warmAt = undefined;
+      }
       s.faults?.clear();
       s.failures = 0;
       set(next);
-      notify("service", "已确认继续，从下一场执行");
+      notify(
+        "service",
+        input.op === "reconfigure"
+          ? "已确认新方案，从下一场执行"
+          : "已确认继续，从下一场执行",
+      );
       if (log.today + cost > plan.daily) waitForBudget(now);
     } catch (e) {
       if (
@@ -2859,7 +2907,17 @@ export function createBackground(
           case "pause":
             return Response.json(pause(input));
           case "resume":
+          case "reconfigure":
             return Response.json(await resume(input));
+          case "cancelPreparation":
+            ensure(
+              state.phase === "prepared" &&
+                session &&
+                input.session === session.signer.address,
+              "待授权会话已变化，请刷新后核对",
+            );
+            releaseGrant("已取消会话准备，请核对旧授权后重试。");
+            return Response.json(status());
           case "prepare":
             return Response.json(await prepare(input));
           case "start":

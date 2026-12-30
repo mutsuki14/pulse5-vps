@@ -772,6 +772,207 @@ test("the granting page can revoke a local session directly", async () => {
   expect(ownerWallet.validUntil).toBeNull();
 });
 
+const nextSession = "0x" + "45".repeat(20);
+const unrelatedSession = "0x" + "67".repeat(20);
+test("after a reload one key replaces only the receipt the owner confirmed", async () => {
+  const { data, ownerWallet, grant } = await externalGrant();
+  ownerWallet.close();
+  grant.close();
+  data.keys.push({ ...data.keys[0], address: unrelatedSession });
+  const client = await connectOKX(wallet, vi.fn());
+  const replace = { previous: grant.address, retired: vi.fn(), check: vi.fn() };
+  const record = vi.fn();
+  const renewal = client.authorize(
+    "offline-relay",
+    record,
+    nextSession,
+    replace,
+  );
+  replace.previous = unrelatedSession;
+  await expect(
+    client.authorize("offline-relay", record, nextSession, replace),
+  ).rejects.toThrow("等待");
+  await renewal;
+  expect(replace.retired).toHaveBeenCalledTimes(1);
+  expect(record).toHaveBeenCalledWith(nextSession);
+  expect(data.keys.map((k) => k.address)).toEqual([
+    unrelatedSession,
+    nextSession,
+  ]);
+});
+test("replace exactly the stopped external grant with the in-memory Relayer client", async () => {
+  const { data, ownerWallet, grant } = await externalGrant();
+  grant.close();
+  const other = { ...data.keys[0], address: unrelatedSession };
+  data.keys.push(other);
+  expect(ownerWallet.canReuseRelayer).toBe(true);
+  let receipt = grant.address;
+  let retired = false;
+  const replace = {
+    previous: receipt,
+    check: () => expect(receipt).toBe(retired ? "" : grant.address),
+    retired: () => {
+      expect(data.keys).toEqual([other]);
+      expect(receipt).toBe(grant.address);
+      retired = true;
+      receipt = "";
+    },
+  };
+  await ownerWallet.authorize(
+    "",
+    (address) => {
+      expect(receipt).toBe("");
+      expect(data.keys).toEqual([other]);
+      receipt = address;
+    },
+    nextSession,
+    replace,
+  );
+  expect(receipt).toBe(nextSession);
+  expect(ownerWallet.sessionAddress).toBe(nextSession);
+  expect(ownerWallet.validUntil).toBeGreaterThan(Date.now() / 1000);
+  expect(data.keys).toEqual([
+    other,
+    {
+      address: nextSession,
+      scopes: ["CLOB"],
+      valid_until: ownerWallet.validUntil,
+    },
+  ]);
+  expect(data.signatures).toEqual(["ClobAuth", "Batch", "Batch", "Batch"]);
+  expect(data.posted).toEqual([]);
+  expect(ownerWallet.canReuseRelayer).toBe(true);
+  ownerWallet.close();
+  expect(ownerWallet.canReuseRelayer).toBe(false);
+});
+test.each([false, true])(
+  "already absent grant needs no revocation (reconnected %s)",
+  async (reconnect) => {
+    const { data, ownerWallet, grant } = await externalGrant();
+    grant.close();
+    data.keys = [];
+    if (reconnect) ownerWallet.close();
+    const client = reconnect ? await connectOKX(wallet, vi.fn()) : ownerWallet;
+    const retired = vi.fn();
+    const record = vi.fn();
+    const replace = { previous: grant.address, retired, check: vi.fn() };
+    if (reconnect) {
+      expect(client.canReuseRelayer).toBe(false);
+      await expect(
+        client.authorize("", record, nextSession, replace),
+      ).rejects.toThrow("Relayer");
+      expect(retired).not.toHaveBeenCalled();
+    }
+    await client.authorize(
+      reconnect ? "offline-relay" : "",
+      record,
+      nextSession,
+      replace,
+    );
+    expect(retired).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledWith(nextSession);
+    expect(data.paths).not.toContain("/v1/session-signers/revocations");
+    expect(data.keys.map((k) => k.address)).toEqual([nextSession]);
+  },
+);
+test.each([
+  "wrong scope",
+  "duplicate",
+  "collision",
+  "wrong old address",
+  "same address",
+  "browser",
+])(
+  "a replacement fails before signing if the previous or next address is unsafe: %s",
+  async (reason) => {
+    const { data, ownerWallet, grant } = await externalGrant();
+    grant.close();
+    if (reason === "wrong scope") data.keys[0].scopes = ["ALL"];
+    if (reason === "duplicate") data.keys.push({ ...data.keys[0] });
+    if (reason === "collision")
+      data.keys.push({ ...data.keys[0], address: nextSession });
+    const next =
+      reason === "browser"
+        ? undefined
+        : reason === "same address"
+          ? grant.address
+          : nextSession;
+    const retired = vi.fn();
+    const record = vi.fn();
+    await expect(
+      ownerWallet.authorize("", record, next, {
+        previous:
+          reason === "wrong old address" ? unrelatedSession : grant.address,
+        retired,
+        check: vi.fn(),
+      }),
+    ).rejects.toThrow();
+    expect(data.signatures).toEqual(["ClobAuth", "Batch"]);
+    expect(data.paths).not.toContain("/v1/session-signers/revocations");
+    expect(ownerWallet.sessionAddress).toBe(grant.address);
+    expect(retired).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  },
+);
+test.each(["revoke", "authorize"])(
+  "stale receipt after %s signature prevents its POST",
+  async (phase) => {
+    const { data, ownerWallet, grant } = await externalGrant();
+    grant.close();
+    const retired = vi.fn();
+    const record = vi.fn();
+    await expect(
+      ownerWallet.authorize("", record, nextSession, {
+        previous: grant.address,
+        retired,
+        check: () => {
+          if (data.signatures.length === (phase === "revoke" ? 3 : 4))
+            throw Error("another tab changed the receipt");
+        },
+      }),
+    ).rejects.toThrow();
+    expect(retired).toHaveBeenCalledTimes(phase === "revoke" ? 0 : 1);
+    expect(record).not.toHaveBeenCalled();
+    expect(data.keys.map((k) => k.address)).toEqual(
+      phase === "revoke" ? [grant.address.toLowerCase()] : [],
+    );
+    expect(ownerWallet.validUntil).toBeNull();
+  },
+);
+test("a failed owner recheck after revocation retains the receipt and prevents a new grant", async () => {
+  const { data, ownerWallet, grant } = await externalGrant();
+  grant.close();
+  const upstream = fetch;
+  let confirmations = 0;
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (
+        data.keys.length === 0 &&
+        new URL(request.url).pathname === "/v1/user/session-signers" &&
+        ++confirmations > 1
+      )
+        return new Response(null, { status: 403 });
+      return upstream(request);
+    },
+  );
+  const retired = vi.fn();
+  const record = vi.fn();
+  await expect(
+    ownerWallet.authorize("", record, nextSession, {
+      previous: grant.address,
+      retired,
+      check: vi.fn(),
+    }),
+  ).rejects.toThrow();
+  expect(confirmations).toBe(2);
+  expect(ownerWallet.sessionAddress).toBe(grant.address);
+  expect(retired).not.toHaveBeenCalled();
+  expect(record).not.toHaveBeenCalled();
+  expect(data.keys).toEqual([]);
+});
+
 test("Node validates both supported Deposit Wallet deployments, refuses unrelated wallets and addresses before login", async () => {
   const { data } = fixture();
   const beaconWallet = "0xC9F11F70c330c76864b6cb8F730d9DCA4c4e6531";

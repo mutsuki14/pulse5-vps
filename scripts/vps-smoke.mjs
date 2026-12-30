@@ -191,6 +191,7 @@ try {
   assert.equal(compact.health.length, 9);
   assert.equal(compact.supportsGtd, true);
   assert.equal(compact.supportsFixedShares, true);
+  assert.equal(compact.supportsReconfigure, true);
   assert.equal(compact.resting, undefined);
   assert.deepEqual(compact.openings, []);
   assert.equal(compact.boundary.stream, "off");

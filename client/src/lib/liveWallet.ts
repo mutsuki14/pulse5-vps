@@ -79,6 +79,11 @@ export type ReceiptCheck = {
 };
 export type ReceiptResult =
   "matched" | "unfilled" | "pending" | "unavailable" | "review";
+type GrantReplacement = {
+  previous: string;
+  check(): void;
+  retired(): void;
+};
 export type LiveWallet = {
   readonly owner: string;
   readonly wallet: string;
@@ -86,6 +91,7 @@ export type LiveWallet = {
   readonly closeOnly?: boolean;
   readonly sessionAddress: string | null;
   readonly validUntil: number | null;
+  readonly canReuseRelayer?: boolean;
   refresh(): Promise<void>;
   verifyReceipt?(request: ReceiptCheck): Promise<ReceiptResult>;
   readGtd?(expected: GtdCheck): Promise<GtdReport>;
@@ -95,6 +101,7 @@ export type LiveWallet = {
     relayerKey: string,
     beforeGrant?: (address: string) => void,
     externalAddress?: string,
+    replace?: GrantReplacement,
   ): Promise<void>;
   revoke(): Promise<void>;
   revokeStored(address: string, relayerKey: string): Promise<void>;
@@ -629,6 +636,7 @@ type Permit = {
   kind: "authorizations" | "revocations";
   address: string;
   sent: boolean;
+  guard?: () => void;
   beforeGrant?: (address: string) => void;
 };
 
@@ -914,6 +922,7 @@ async function openWallet(
       await connected();
       check(approval === permit && !approval.sent);
       if (approval.kind === "authorizations") allowOpening();
+      approval.guard?.();
       approval.beforeGrant?.(approval.address);
       approval.sent = true;
     } else {
@@ -1027,6 +1036,7 @@ async function openWallet(
             const expiry = Number(BigInt("0x" + calls[0].data.slice(-64)));
             check(expiry > now() && expiry <= now() + 180 * 86400);
           }
+          p.guard?.();
         } else
           check(
             data.primaryType === "ClobAuth" &&
@@ -1189,21 +1199,56 @@ async function openWallet(
     }
     const controller = key !== undefined ? await sessionAdmin(key) : admin;
     check(controller, "请提供原账户的 Relayer API Key 以撤销授权");
-    const list = await controller.fetchSessionKeys(options);
-    const item = list.find((k) => same(k.address, address));
-    check(
-      item && onlyClob(item),
-      "未找到该地址的仅限订单簿授权，请在 Polymarket 核对",
-    );
-    permit = { kind: "revocations", address, sent: false };
-    try {
-      await controller.revokeSessionKey({ address });
-      if (sessionAddress && same(address, sessionAddress)) {
-        sessionAddress = null;
-        admin = undefined;
+    await retire(controller, address);
+  }
+  async function retire(
+    controller: SecureClient,
+    address: string,
+    replacement?: { next: string; guard: () => void },
+  ) {
+    // Only an authenticated owner list can prove an old receipt is stale.
+    // Neither local expiry nor a failed read is evidence of revocation.
+    const list = await primary().fetchSessionKeys(options);
+    const matches = list.filter((k) => same(k.address, address));
+    if (replacement)
+      check(
+        !list.some((k) => same(k.address, replacement.next)),
+        "新会话地址已有授权，请重新准备",
+      );
+    if (!replacement || matches.length > 0) {
+      check(
+        matches.length === 1 && onlyClob(matches[0]),
+        "未找到该地址的唯一仅限订单簿授权，请在 Polymarket 核对",
+      );
+      permit = {
+        kind: "revocations",
+        address,
+        sent: false,
+        guard: replacement?.guard,
+      };
+      try {
+        await controller.revokeSessionKey({ address });
+      } finally {
+        permit = undefined;
       }
-    } finally {
-      permit = undefined;
+      if (replacement) {
+        const updated = await primary().fetchSessionKeys(options);
+        check(
+          !updated.some(
+            (k) =>
+              same(k.address, address) || same(k.address, replacement.next),
+          ),
+          "会话授权状态有变，请重新核对",
+        );
+      }
+    }
+    if (replacement) {
+      await connected();
+      replacement.guard();
+    }
+    if (sessionAddress && same(address, sessionAddress)) {
+      sessionAddress = null;
+      admin = undefined;
     }
   }
 
@@ -1221,6 +1266,9 @@ async function openWallet(
     },
     get validUntil() {
       return validUntil;
+    },
+    get canReuseRelayer() {
+      return !closed && !!ownerSigner && !!admin && !session;
     },
     close,
     async verifyReceipt(request) {
@@ -1251,16 +1299,15 @@ async function openWallet(
         safe(e, "账户核验失败，请检查余额、授权和网络");
       }
     },
-    async authorize(key, beforeGrant, externalAddress) {
+    async authorize(key, beforeGrant, externalAddress, replacement) {
       return exclusive(async () => {
-        check(!sessionAddress, "已有会话，请先核对并撤销原授权");
-        allowOpening();
-        await inspect();
-        const controller = await sessionAdmin(key);
-        const signer =
-          externalAddress === undefined
-            ? restricted(privateKey(generatePrivateKey()), true)
-            : undefined;
+        // Keep the address and callbacks bound to the same confirmation
+        // across account reads, wallet prompts and relayer polling.
+        const replace = replacement && {
+          previous: replacement.previous,
+          check: replacement.check,
+          retired: replacement.retired,
+        };
         if (externalAddress !== undefined) {
           check(
             typeof externalAddress === "string" &&
@@ -1270,13 +1317,58 @@ async function openWallet(
             "本机会话地址无效",
           );
         }
+        if (replace) {
+          check(
+            !local &&
+              !session &&
+              externalAddress &&
+              typeof beforeGrant === "function" &&
+              typeof replace.retired === "function" &&
+              typeof replace.check === "function" &&
+              validAddress(replace.previous) &&
+              !same(replace.previous, owner) &&
+              !same(replace.previous, wallet) &&
+              !same(replace.previous, externalAddress) &&
+              (!sessionAddress || same(sessionAddress, replace.previous)),
+            "原会话与当前账户或新会话不符，请重新核对",
+          );
+          replace.check();
+          // A stopped external signer cannot be used again. Its grant may
+          // already be absent, so retire() checks it separately from inspect().
+          validUntil = null;
+        } else check(!sessionAddress, "已有会话，请先核对并撤销原授权");
+        allowOpening();
+        await inspect();
+        const controller =
+          replace && key === "" ? admin : await sessionAdmin(key);
+        check(controller, "请提供原账户的 Relayer API Key 以更新授权");
+        const signer =
+          externalAddress === undefined
+            ? restricted(privateKey(generatePrivateKey()), true)
+            : undefined;
         const address = signer
           ? await signer.getAddress()
           : getAddress(externalAddress!);
+        if (replace) {
+          await retire(controller, replace.previous, {
+            next: address,
+            guard: replace.check,
+          });
+          alive();
+          replace.check();
+          replace.retired();
+          replace.check();
+        }
         alive();
         admin = controller;
         sessionAddress = address;
-        permit = { kind: "authorizations", address, sent: false, beforeGrant };
+        permit = {
+          kind: "authorizations",
+          address,
+          sent: false,
+          beforeGrant,
+          guard: replace?.check,
+        };
         try {
           const { sessionKey } = await controller.authorizeSessionKey({
             address,

@@ -12,7 +12,7 @@ import {
   Fingerprint,
   Radio,
 } from "lucide-react";
-import { slot, modes, labels, type Direction } from "@shared/pulse";
+import { slot, labels, type Direction } from "@shared/pulse";
 import { reviewLabel, marketPair, type Source } from "@shared/api";
 import type { LiveBook } from "@shared/live-market";
 import {
@@ -64,6 +64,7 @@ import { VpsPanel } from "./VpsPanel";
 import { useVpsStatus, onVps, recoveryText } from "./lib/vps";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { RestingOrder } from "./RestingOrder";
+import { CashInput, LadderFields, SignalFields } from "./TradingFields";
 import {
   EarlyOption,
   EntryWindow,
@@ -89,7 +90,8 @@ type Props = LiveProps & {
 type Sheet =
   | { type: "manual"; order: OrderIntent }
   | { type: "arm"; key: string; step: number; revision: string }
-  | { type: "authorize" | "revoke" | "recover" | "forget" };
+  | { type: "authorize"; previous?: string; reuse?: boolean }
+  | { type: "revoke" | "recover" | "forget" };
 type Armed = {
   plan: WebPlan;
   key: string;
@@ -150,37 +152,6 @@ function Line({ name, children }: { name: string; children: ReactNode }) {
       <span>{name}</span>
       <strong>{children}</strong>
     </div>
-  );
-}
-function CashInput({
-  label,
-  unit,
-  value,
-  onChange,
-  disabled,
-}: {
-  label: string;
-  unit: string;
-  value: string;
-  onChange: (v: string) => void;
-  disabled: boolean;
-}) {
-  return (
-    <label className="pm-input">
-      {label}
-      <span>
-        <input
-          inputMode="decimal"
-          autoComplete="off"
-          placeholder="未设置"
-          maxLength={10}
-          disabled={disabled}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-        />
-        <small>{unit}</small>
-      </span>
-    </label>
   );
 }
 function ActivityLog({
@@ -599,6 +570,19 @@ export default function Trading({
     !!client?.sessionAddress &&
     !!client.validUntil &&
     client.validUntil > now + 5;
+  const previousGrant = client?.sessionAddress || recovery;
+  const preparing =
+    local &&
+    (background.data?.phase === "prepared" ||
+      background.data?.phase === "preparing");
+  const replaceGrant =
+    vps &&
+    local &&
+    !localActive &&
+    !preparing &&
+    !background.isError &&
+    !!background.data &&
+    !!previousGrant;
   const renewingWeb =
     !!armed &&
     (!authReady ||
@@ -709,16 +693,20 @@ export default function Trading({
     (armed && armed.key !== settings ? "请恢复启动时的设置及原账户" : "") ||
     sequenceIssue ||
     configIssue ||
-    (!authReady
-      ? "需要单独授权 CLOB 会话"
-      : local &&
-          (!ticket.current ||
-            background.data?.phase !== "prepared" ||
-            background.data.session !== ticket.current.address ||
-            client?.sessionAddress?.toLowerCase() !==
-              ticket.current.address.toLowerCase())
-        ? "后台准备已结束。请先核对并撤销原授权，再重新授权。"
-        : quoteIssue);
+    (preparing && background.data?.phase === "prepared" && !ticket.current
+      ? "请回到原授权页，或在上方取消准备后重试。"
+      : replaceGrant
+        ? "请点「核对旧会话并重新授权」，无需清除浏览器记录。"
+        : !authReady
+          ? "需要单独授权 CLOB 会话"
+          : local &&
+              (!ticket.current ||
+                background.data?.phase !== "prepared" ||
+                background.data.session !== ticket.current.address ||
+                client?.sessionAddress?.toLowerCase() !==
+                  ticket.current.address.toLowerCase())
+            ? "后台准备已结束。请先核对并撤销原授权，再重新授权。"
+            : quoteIssue);
   const intent: OrderIntent | null =
     plan && side && !gtd && !fixedShares
       ? {
@@ -797,13 +785,26 @@ export default function Trading({
     setFeedback(msg);
   }
   async function stopLocal() {
-    const result = await localCommand({ op: "stop" });
+    // Invalidate an outstanding signing prompt before awaiting the controller.
     ticket.current = null;
+    const prepared =
+      vps &&
+      !background.isError &&
+      background.data?.phase === "prepared" &&
+      background.data.supportsReconfigure &&
+      background.data.session;
+    const result = await localCommand(
+      prepared
+        ? { op: "cancelPreparation", session: prepared }
+        : { op: "stop" },
+    );
     setSheet(null);
     setFeedback(
-      result.resting && result.resting.state !== "closed"
-        ? "已停止新单。请立即到 Polymarket 核对成交，必要时撤销余单。平台授权需单独撤销。"
-        : "已停止后台。已提交的订单请到 Polymarket 核对。平台授权需单独撤销。",
+      prepared
+        ? "已取消准备。可重新授权，平台已有授权需另行核对。"
+        : result.resting && result.resting.state !== "closed"
+          ? "已停止新单。请立即到 Polymarket 核对成交，必要时撤销余单。平台授权需单独撤销。"
+          : "已停止后台。已提交的订单请到 Polymarket 核对。平台授权需单独撤销。",
     );
     await background.refetch();
     void logs.refetch();
@@ -1423,11 +1424,31 @@ export default function Trading({
     }
     await work(action === "authorize" ? "等待授权" : "正在撤销", async () => {
       if (action === "authorize") {
-        if (authIssue || !secret || recovery)
-          throw Error("请检查地区、账户及 Relayer 密钥，或先撤销旧会话。");
+        const old = sheet.previous;
+        if (
+          authIssue ||
+          preparing ||
+          (old ? !replaceGrant || old !== previousGrant : !!previousGrant) ||
+          (!secret && !(old && sheet.reuse && w.canReuseRelayer))
+        )
+          throw Error(authIssue || "请检查旧会话、账户及 Relayer 密钥。");
         if ((await region()) !== geo.current || wallet.current !== w)
           throw Error("连接状态发生变化，请重试");
         if (local) {
+          let expected = recovery || null;
+          const check = () => {
+            if (
+              !live.current ||
+              wallet.current !== w ||
+              latest.current.authIssue
+            )
+              throw Error("连接或交易资格发生变化，请重新核对。");
+            if (localStorage.getItem(recoveryKey(w)) !== expected)
+              throw Error("浏览器中的会话记录已变化，请重新连接原账户核对。");
+          };
+          check();
+          if (old && expected && old.toLowerCase() !== expected.toLowerCase())
+            throw Error("本页与已保存的授权地址不一致，请重新连接后核对。");
           const grant = await localCommand({
             op: "prepare",
             ...(renewingLocal ? { renew: true as const } : {}),
@@ -1437,13 +1458,46 @@ export default function Trading({
           });
           ticket.current = grant;
           try {
-            if (!live.current || wallet.current !== w)
-              throw Error("连接已断开，请重新核对。");
+            check();
             await w.authorize(
               secret,
-              (address) => preserve(w, address),
+              (address) => {
+                check();
+                if (
+                  ticket.current !== grant ||
+                  address.toLowerCase() !== grant.address.toLowerCase()
+                )
+                  throw Error("后台会话已变化，请重新核对。");
+                preserve(w, address);
+                expected = address;
+              },
               grant.address,
+              old
+                ? {
+                    previous: old,
+                    check: () => {
+                      check();
+                      if (ticket.current !== grant)
+                        throw Error("本次授权准备已取消。");
+                    },
+                    retired: () => {
+                      check();
+                      if (expected) forget(w, expected);
+                      expected = null;
+                    },
+                  }
+                : undefined,
             );
+          } catch (error) {
+            if (vps) {
+              if (ticket.current === grant) ticket.current = null;
+              // Never send an unconditional stop for a failed or expired ticket.
+              await localCommand({
+                op: "cancelPreparation",
+                session: grant.address,
+              }).catch(() => {});
+            }
+            throw error;
           } finally {
             await background.refetch();
           }
@@ -1899,9 +1953,14 @@ export default function Trading({
                 {(client.sessionAddress || recovery) && (
                   <>
                     <Line name="CLOB 会话">
-                      {authReady ? "已授权" : "待核对"}
+                      {authReady && !replaceGrant ? "已授权" : "待核对"}
                     </Line>
                     <code>{client.sessionAddress || recovery}</code>
+                    {replaceGrant && (
+                      <p className="pm-meta">
+                        重开实盘请在「自动执行」中核对旧会话并重新授权，无需清除浏览器记录。
+                      </p>
+                    )}
                     <button
                       className="pm-text pm-revoke"
                       disabled={walletDisabled}
@@ -2023,118 +2082,34 @@ export default function Trading({
               </div>
               {automated && (
                 <>
-                  <div className="pm-fields pm-signal-options">
-                    <label className="pm-input">
-                      信号来源
-                      <select
-                        disabled={disabled}
-                        value={source}
-                        onChange={(e) => setSource(e.target.value as Source)}
-                      >
-                        <option value="auto">自动选择</option>
-                        {Object.entries(reviewLabel).map(([v, name]) => (
-                          <option key={v} value={v}>
-                            {name} · {v === "gate" ? "USDT" : "USD"}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="pm-input">
-                      开局信号
-                      <select
-                        disabled={disabled}
-                        value={mode}
-                        onChange={(e) => setMode(e.target.value as typeof mode)}
-                      >
-                        {modes.map((m) => (
-                          <option key={m} value={m}>
-                            {labels[m]}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
+                  <SignalFields
+                    source={source}
+                    mode={mode}
+                    setSource={setSource}
+                    setMode={setMode}
+                    disabled={disabled}
+                  />
                   <p className="pm-meta">
                     与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用
                     AI。
-                    {supportsGtd
-                      ? "更改信号、档位设置或最高买价须先停止，再重新授权。"
-                      : local
-                        ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
-                        : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
+                    {vps && background.data?.supportsReconfigure
+                      ? "暂停新单后可调整信号、八档或最高买价，原会话有效时无需重新授权。"
+                      : supportsGtd
+                        ? "更改信号、档位设置或最高买价须先停止，再重新授权。"
+                        : local
+                          ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
+                          : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
                   </p>
-                  {(supportsFixedShares || fixedShares) && (
-                    <div className="pm-tabs" role="group" aria-label="下单单位">
-                      {["固定本金", "固定份额"].map((label, i) => (
-                        <button
-                          key={label}
-                          type="button"
-                          aria-pressed={fixedShares === !!i}
-                          disabled={disabled || (!!i && !supportsFixedShares)}
-                          onClick={() => setShareSelected(!!i)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {fixedShares && (
-                    <p className="pm-meta">
-                      固定份额使用 GTD
-                      限价挂单。按每档指定份数提交，可部分成交。FOK
-                      买入仅支持按金额下单。
-                    </p>
-                  )}
-                  <div className="pm-flex pm-stakes-head">
-                    <b>{fixedShares ? "每档份数" : "连错下注金额"}</b>
-                    {fixedShares && (
-                      <button
-                        type="button"
-                        className="pm-text"
-                        disabled={disabled || !steps[0]}
-                        onClick={() =>
-                          updateFields(Array<string>(8).fill(fields[0]))
-                        }
-                      >
-                        首笔填入八档
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="pm-text"
-                      disabled={disabled}
-                      onClick={() => updateFields(Array<string>(8).fill(""))}
-                    >
-                      {fixedShares ? "清空份数" : "清空金额"}
-                    </button>
-                  </div>
-                  <div className="pm-ladder">
-                    {fields.map((v, i) => (
-                      <div key={i} className={next === i + 1 ? "current" : ""}>
-                        <CashInput
-                          label={
-                            "第 " +
-                            (i + 1) +
-                            " 笔" +
-                            (i ? " · 连错 " + i : " · 首笔")
-                          }
-                          value={v}
-                          unit={fixedShares ? "份" : "USD"}
-                          disabled={disabled}
-                          onChange={(text) =>
-                            updateFields(
-                              fields.map((x, j) => (j === i ? text : x)),
-                            )
-                          }
-                        />
-                        {shareCaps && (
-                          <small className="pm-share-cap">
-                            本金 ≤ {money(shareCaps[i])}
-                          </small>
-                        )}
-                      </div>
-                    ))}
-                  </div>
+                  <LadderFields
+                    fixedShares={fixedShares}
+                    setShareSelected={setShareSelected}
+                    supportsFixedShares={supportsFixedShares}
+                    fields={fields}
+                    updateFields={updateFields}
+                    disabled={disabled}
+                    next={next}
+                    shareCaps={shareCaps}
+                  />
                   <Line name={stepsLabel}>{stepsTotal}</Line>
                   <p className="pm-meta">
                     {draftError
@@ -2382,26 +2357,29 @@ export default function Trading({
                 </>
               ) : (
                 <>
-                  {automated &&
-                    client &&
-                    !client.sessionAddress &&
-                    !recovery && (
-                      <button
-                        className="pm-button alt"
-                        disabled={
-                          !!authIssue ||
-                          pending ||
-                          (local &&
-                            (background.data?.phase === "prepared" ||
-                              background.data?.phase === "preparing"))
-                        }
-                        onClick={() => open({ type: "authorize" })}
-                      >
-                        {local
+                  {automated && client && (!previousGrant || replaceGrant) && (
+                    <button
+                      className="pm-button alt"
+                      disabled={!!authIssue || pending || preparing}
+                      onClick={() =>
+                        open(
+                          replaceGrant
+                            ? {
+                                type: "authorize",
+                                previous: previousGrant,
+                                reuse: !!client.canReuseRelayer,
+                              }
+                            : { type: "authorize" },
+                        )
+                      }
+                    >
+                      {replaceGrant
+                        ? "核对旧会话并重新授权"
+                        : local
                           ? "授权" + runtimeName + "交易会话"
                           : "授权本页交易会话"}
-                      </button>
-                    )}
+                    </button>
+                  )}
                   <button
                     className="pm-button"
                     disabled={
@@ -2524,6 +2502,21 @@ export default function Trading({
           close={() => setSheet(null)}
         >
           <div className="details pm-confirm">
+            {sheet.type === "authorize" && sheet.previous && (
+              <>
+                <p>
+                  核对以下旧会话。若仍有效，请在 OKX
+                  签名撤销。确认失效后再授权新会话，其他地址不变。授权完成后还需单独确认启动。
+                </p>
+                <code>{sheet.previous}</code>
+                {sheet.reuse && (
+                  <p>
+                    可留空以沿用本页的 Relayer
+                    密钥。刷新或断开账户后需重新填写一次。
+                  </p>
+                )}
+              </>
+            )}
             {needsKey && (
               <>
                 <label className="pm-input">
@@ -2534,7 +2527,11 @@ export default function Trading({
                       name="polymarket-relayer-api-key"
                       autoComplete="off"
                       type="password"
-                      placeholder="仅用于本次会话"
+                      placeholder={
+                        sheet.type === "authorize" && sheet.reuse
+                          ? "留空沿用本页密钥"
+                          : "仅用于本次会话"
+                      }
                       maxLength={512}
                     />
                   </span>
@@ -2728,9 +2725,11 @@ export default function Trading({
                 : revoking
                   ? "确认撤销以上会话"
                   : sheet.type === "authorize"
-                    ? vps
-                      ? "我已了解会话权限、密钥保存方式和重启后的执行规则"
-                      : "我已了解权限、有效期和撤销方式"
+                    ? sheet.previous
+                      ? "我同意核对并按需撤销上述旧授权，了解新会话权限、密钥保存方式和重启规则"
+                      : vps
+                        ? "我已了解会话权限、密钥保存方式和重启后的执行规则"
+                        : "我已了解权限、有效期和撤销方式"
                     : needsRecoveryConsent && recoveryMode
                       ? "我同意 VPS 加密保存会话密钥，并在重启核验通过后继续使用真实资金"
                       : "我确认以上条件，并同意使用真实资金"}
@@ -2754,7 +2753,9 @@ export default function Trading({
                   : manual
                     ? "前往 OKX 签名买入"
                     : sheet.type === "authorize"
-                      ? "前往 OKX 签名授权"
+                      ? sheet.previous
+                        ? "核对旧授权并前往 OKX 签名"
+                        : "前往 OKX 签名授权"
                       : renewing
                         ? gtd
                           ? "确认恢复限价挂单实盘"

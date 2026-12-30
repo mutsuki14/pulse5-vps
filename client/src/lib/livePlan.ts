@@ -14,6 +14,17 @@ import type { LocalPlan } from "../../../shared/background";
 
 export const draftKey = "pulse5.auto.stakes.v1";
 export const shareDraftKey = "pulse5.auto.shares.v1";
+
+// Multiply hundredths, then check that even tier 8 round-trips through the
+// same parser as a hand-entered value. Never truncate or cap the last tier.
+export function tripleShares(first: string): string[] | undefined {
+  const start = cents(first);
+  if (!start) return;
+  const last = start * 3 ** 7;
+  if (cents(String(last / 100)) !== last) return;
+  return Array.from({ length: 8 }, (_, i) => String((start * 3 ** i) / 100));
+}
+
 export function readDraft(key = draftKey) {
   try {
     const fields = JSON.parse(localStorage.getItem(key) ?? "null");

@@ -394,7 +394,11 @@ class Test {
       setSource: (v) => (this.source = v),
       ...this.extra,
     });
-    this.nodes = nodes(this.tree);
+    const expand = (node) =>
+      ["LadderFields", "SignalFields", "SharePresets"].includes(node.type?.name)
+        ? [node, ...nodes(node.type(node.props)).flatMap(expand)]
+        : [node];
+    this.nodes = nodes(this.tree).flatMap(expand);
     for (const fn of this.effects) fn();
   }
   async flush() {
@@ -1045,8 +1049,32 @@ scenario(
     await s.click(/^固定份额$/);
     assert.match(text(s.tree), /买入 · GTD/);
     assert.deepEqual(tiers("份"), Array(8).fill(""));
+    await s.click(/^按 3 倍填入八档$/);
+    assert.deepEqual(tiers("份"), [
+      "10",
+      "30",
+      "90",
+      "270",
+      "810",
+      "2430",
+      "7290",
+      "21870",
+    ]);
+    await s.cash("第 1 笔 · 首笔", "10.01");
+    await s.click(/^按 3 倍填入八档$/);
+    assert.deepEqual(tiers("份"), [
+      "10.01",
+      "30.03",
+      "90.09",
+      "270.27",
+      "810.81",
+      "2432.43",
+      "7297.29",
+      "21891.87",
+    ]);
+    await s.click(/^保存当前八档$/);
     await s.cash("第 1 笔 · 首笔", "10.25");
-    await s.click(/^首笔填入八档$/);
+    await s.click(/^按首笔填同份数$/);
     const shares = Array(8).fill("10.25");
     assert.deepEqual(tiers("份"), shares);
     await s.cash("第 2 笔 · 连错 1", "11.5");
@@ -1058,10 +1086,126 @@ scenario(
     assert.deepEqual(tiers("USD"), dollars);
     await s.click(/^固定份额$/);
     assert.deepEqual(tiers("份"), shares);
+    await s.click(/^填入八档$/);
+    assert.deepEqual(tiers("份"), [
+      "10.01",
+      "30.03",
+      "90.09",
+      "270.27",
+      "810.81",
+      "2432.43",
+      "7297.29",
+      "21891.87",
+    ]);
     assert.deepEqual(s.mutations, []);
     assert.deepEqual(s.orders, []);
   },
 );
+
+for (const path of ["same tab", "reloaded", "changed record", "failed check"]) {
+  scenario("VPS grant replacement after stop: " + path, async (s) => {
+    document.querySelector = (name) =>
+      ["meta[name=pulse-private]", "meta[name=pulse-vps]"].includes(name)
+        ? { getAttribute: () => "1" }
+        : null;
+    const key = "pulse5.sessionPublic.0x" + "2".repeat(40);
+    const old = s.session,
+      next = "0x" + "b".repeat(40);
+    const requests = [];
+    const fallback = s.fetch.bind(s);
+    let phase = "stopped";
+    s.fetch = async (url, opts) => {
+      if (url === "/api/live/vps")
+        return Response.json({
+          since: base,
+          recoverSigner: false,
+          push: {
+            configured: false,
+            enabled: false,
+            service: false,
+            alert: false,
+            trade: false,
+          },
+        });
+      if (url !== "/api/live/background") return fallback(url, opts);
+      const cmd = JSON.parse(opts.body);
+      assert(!opts.body.includes("fake"));
+      if (cmd.op !== "status") requests.push(cmd);
+      if (cmd.op === "prepare") {
+        phase = "prepared";
+        return Response.json({ address: next, token: "once" });
+      }
+      if (cmd.op === "cancelPreparation") phase = "stopped";
+      return Response.json({
+        phase,
+        session: phase === "prepared" ? next : old,
+        supportsReconfigure: true,
+      });
+    };
+    localStorage.setItem(key, old);
+    await s.flush();
+    await s.reconnect();
+    const samePage = path === "same tab";
+    if (samePage)
+      Object.assign(s.wallet, {
+        sessionAddress: old,
+        validUntil: s.expiry,
+        canReuseRelayer: true,
+      });
+    let checked = false;
+    s.wallet.authorize = async (secret, save, address, replace) => {
+      assert.equal(secret, samePage ? "" : "fake");
+      assert.equal(address, next);
+      assert.equal(replace.previous, old);
+      replace.check();
+      checked = true;
+      if (path === "failed check") throw Error("无法核对旧授权");
+      replace.retired();
+      assert.equal(localStorage.getItem(key), null);
+      replace.check();
+      save(address);
+      replace.check();
+      Object.assign(s.wallet, {
+        sessionAddress: address,
+        validUntil: s.expiry,
+      });
+    };
+    await s.change(
+      s.find("input", (p) => p.type === "checkbox"),
+      true,
+    );
+    await s.click(/^自动执行$/);
+    await s.click(/^核对旧会话并重新授权$/);
+    assert.match(text(s.tree), new RegExp(old));
+    assert.equal(text(s.tree).includes("留空以沿用"), samePage);
+    assert(
+      s.find("button", (p) => /核对旧授权并前往/.test(text(p.children)))
+        .disabled,
+    );
+    const input = s.find("input", (p) => p.type === "password");
+    input.ref.current = { value: samePage ? "" : "fake" };
+    await s.ack();
+    if (path === "changed record") localStorage.setItem(key, next);
+    await s.click(/^核对旧授权并前往 OKX 签名$/);
+    assert.equal(input.ref.current.value, "");
+    assert.equal(checked, path !== "changed record", s.detail());
+    assert.equal(
+      localStorage.getItem(key),
+      path === "failed check" ? old : next,
+    );
+    assert.deepEqual(
+      requests.map((x) => x.op),
+      path === "changed record"
+        ? []
+        : path === "failed check"
+          ? ["prepare", "cancelPreparation"]
+          : ["prepare"],
+    );
+    if (path === "failed check") assert.equal(requests[1].session, next);
+    assert.deepEqual(s.orders, []);
+    assert.deepEqual(s.mutations, []);
+  });
+}
 
 let fails = 0;
 for (const [name, fn] of tests) {

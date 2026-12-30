@@ -52,7 +52,11 @@ export async function localCommand<T extends LocalCommand>(
     headers: { "Content-Type": "application/json", "X-Pulse5": "1" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(
-      body.op === "start" ? 95000 : body.op === "resume" ? 45000 : 15000,
+      body.op === "start"
+        ? 95000
+        : body.op === "resume" || body.op === "reconfigure"
+          ? 45000
+          : 15000,
     ),
   }).catch(() => null);
   checkManagementSession(res?.status);

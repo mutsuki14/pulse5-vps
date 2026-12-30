@@ -1,7 +1,8 @@
 import { onVps, vpsStop, publicVps } from "./lib/vps";
 import { memo, useState } from "react";
 import { CircleStop, Monitor, Radio } from "lucide-react";
-import type { LocalState, OpeningCheck } from "@shared/background";
+import type { LocalPlan, LocalState, OpeningCheck } from "@shared/background";
+import { PausedPlan } from "./PausedPlan";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, pct, Side } from "./ui";
@@ -146,6 +147,7 @@ export function BackgroundPanel({
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
   const [confirmation, setConfirmation] = useState("");
+  const [adjusting, setAdjusting] = useState("");
   const [entry, setEntry] = useState(entryDraft);
   const [gtd, setGtd] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
@@ -171,6 +173,14 @@ export function BackgroundPanel({
   const confirming = !!pauseKey && confirmation === pauseKey;
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
   const supportsGtd = vps && state?.supportsGtd === true;
+  const canAdjust = supportsGtd && state?.supportsReconfigure === true;
+  const cancelOnly =
+    !failed &&
+    vps &&
+    state?.supportsReconfigure &&
+    state.phase === "prepared" &&
+    !!state.session;
+  const editing = canAdjust && !!pauseKey && adjusting === pauseKey;
   const fixedShares = p?.shareSteps !== undefined;
   const steps = p?.shareSteps ?? p?.stakes;
   const formatStep = (n: number) =>
@@ -181,49 +191,65 @@ export function BackgroundPanel({
     fixedShares && (!gtd || state?.supportsFixedShares !== true);
   const blocked = !!entryError || (gtd && !supportsGtd) || shareIssue;
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
-  async function change() {
+  async function change(revised?: LocalPlan) {
     if (!state?.session || !canChange || changingDisabled) return;
-    if (paused && !confirming) {
+    if (!!revised !== editing) return;
+    if (paused && !confirming && !revised) {
       setEntry(entryDraft(p?.late));
       setGtd(vps && p?.gtd === true);
       setEarlyCompare(vps && p?.earlyCompare === true);
       setConfirmation(pauseKey);
       return;
     }
-    if (paused && blocked) return;
+    if (paused && !revised && blocked) return;
     setConfirmation("");
     setSwitchError("");
     setSwitching(paused ? "resume" : "pause");
     try {
       const reply = await localCommand(
-        paused
+        revised
           ? {
-              op: "resume",
-              confirmed: true,
+              op: "reconfigure",
               session: state.session,
               pausedAt: state.pausedAt!,
-              ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
-              ...(edited ? { late: late ?? null } : {}),
-              ...(modeChanged ? { gtd } : {}),
-              ...(vps && earlyCompare !== !!p?.earlyCompare
-                ? { earlyCompare }
-                : {}),
+              confirmed: true,
+              plan: revised,
             }
-          : { op: "pause", session: state.session },
+          : paused
+            ? {
+                op: "resume",
+                confirmed: true,
+                session: state.session,
+                pausedAt: state.pausedAt!,
+                ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
+                ...(edited ? { late: late ?? null } : {}),
+                ...(modeChanged ? { gtd } : {}),
+                ...(vps && earlyCompare !== !!p?.earlyCompare
+                  ? { earlyCompare }
+                  : {}),
+              }
+            : { op: "pause", session: state.session },
       );
+      const expected = revised ?? { ...p, gtd, earlyCompare, late };
       if (
         reply.phase !== "running" ||
         !!reply.paused !== !paused ||
         reply.session !== state.session ||
         (paused &&
           (!reply.plan ||
-            !sameSizing(reply.plan, p) ||
-            (vps && !!reply.plan.earlyCompare !== earlyCompare) ||
-            (vps && !!reply.plan.gtd !== gtd) ||
-            reply.plan.late?.min !== late?.min ||
-            reply.plan.late?.until !== late?.until))
+            !sameSizing(reply.plan, expected) ||
+            reply.plan.mode !== expected.mode ||
+            reply.plan.source !== expected.source ||
+            reply.plan.daily !== expected.daily ||
+            reply.plan.total !== expected.total ||
+            reply.plan.limit !== expected.limit ||
+            (vps && !!reply.plan.earlyCompare !== !!expected.earlyCompare) ||
+            (vps && !!reply.plan.gtd !== !!expected.gtd) ||
+            reply.plan.late?.min !== expected.late?.min ||
+            reply.plan.late?.until !== expected.late?.until))
       )
         throw Error("unconfirmed");
+      setAdjusting("");
     } catch (cause) {
       const detail =
         cause instanceof Error && /[\u4e00-\u9fff]/.test(cause.message)
@@ -242,6 +268,7 @@ export function BackgroundPanel({
   async function halt() {
     if (busy) return;
     setBusy(true);
+    setAdjusting("");
     setConfirmation("");
     setSwitchError("");
     setError("");
@@ -269,11 +296,11 @@ export function BackgroundPanel({
           {vps ? "VPS 自动执行" : "本机后台 · 持续运行"}
         </h2>
         <div className="pm-run-actions">
-          {canChange && !confirming && (
+          {canChange && !confirming && !editing && (
             <button
               type="button"
               className="pm-button alt"
-              onClick={change}
+              onClick={() => change()}
               disabled={changingDisabled}
             >
               {switching === "pause"
@@ -284,17 +311,64 @@ export function BackgroundPanel({
                     ? "等待核验"
                     : paused
                       ? "继续执行"
-                      : "暂停新单"}
+                      : canAdjust
+                        ? "暂停新单 · 保留授权"
+                        : "暂停新单"}
+            </button>
+          )}
+          {canAdjust && pauseKey && !editing && !confirming && (
+            <button
+              type="button"
+              className="pm-button alt"
+              disabled={changingDisabled}
+              onClick={() => {
+                setSwitchError("");
+                setAdjusting(pauseKey);
+              }}
+            >
+              调整方案
             </button>
           )}
           {canStop && (
             <button className="pm-stop" onClick={halt} disabled={busy}>
               <CircleStop />
-              {busy ? "正在停止" : hot || failed ? "停止后台" : "取消准备"}
+              {busy
+                ? "正在停止"
+                : cancelOnly
+                  ? "取消准备"
+                  : hot || failed
+                    ? "停止后台"
+                    : "取消准备"}
             </button>
           )}
         </div>
       </div>
+      {cancelOnly && (
+        <p className="pm-meta">
+          请在发起授权的原页面确认启动。若页面已关闭或刷新，请点「取消准备」后重新授权。
+          {state?.waiting === "authorization" &&
+            "取消准备会保留原任务与已用额度。"}
+        </p>
+      )}
+      {editing && state && p && (
+        <PausedPlan
+          key={pauseKey}
+          state={state}
+          original={p}
+          disabled={changingDisabled}
+          cancel={() => {
+            if (!switching) setAdjusting("");
+          }}
+          submit={change}
+        />
+      )}
+      {canAdjust && canChange && !editing && !confirming && (
+        <p className="pm-meta">
+          {paused
+            ? "当前已暂停。可直接继续，或调整信号、八档和最高买价。授权有效时无需重新填写 API 密钥。"
+            : "临时关闭请选「暂停新单」，可保留授权再继续或调整方案。「停止后台」会结束会话，重开需要重新授权。"}
+        </p>
+      )}
       {confirming && state && p && (
         <div
           className="pm-step-state waiting pm-continue"
@@ -358,7 +432,7 @@ export function BackgroundPanel({
               type="button"
               className="pm-button"
               disabled={changingDisabled || blocked}
-              onClick={change}
+              onClick={() => change()}
             >
               {gtd ? "确认限价挂单并继续实盘" : "确认继续实盘"}
             </button>
@@ -602,20 +676,24 @@ export function BackgroundPanel({
           ? "任务与已用额度已保留。请在下方连接原账户，核对旧会话并重新授权，再确认恢复。"
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
-            : fixedShares && hot
-              ? "固定份额使用限价挂单。更改份数或切换至固定本金须先停止，再重新授权。暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
-              : supportsGtd && hot
-                ? (paused
-                    ? "暂停期间保留当前会话。点击「继续执行」可调整下单模式。"
-                    : "点「暂停新单 → 继续执行」可调整下单模式。工作台的改动不会更改本次任务。") +
-                  (p?.gtd
-                    ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
-                    : "已提交的订单仍可能成交。")
-                : paused
-                  ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
-                  : hot
-                    ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
-                    : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
+            : canAdjust && hot
+              ? p?.gtd
+                ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+                : "已提交的订单仍可能成交。"
+              : fixedShares && hot
+                ? "固定份额使用限价挂单。更改份数或切换至固定本金须先停止，再重新授权。暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+                : supportsGtd && hot
+                  ? (paused
+                      ? "暂停期间保留当前会话。点击「继续执行」可调整下单模式。"
+                      : "点「暂停新单 → 继续执行」可调整下单模式。工作台的改动不会更改本次任务。") +
+                    (p?.gtd
+                      ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+                      : "已提交的订单仍可能成交。")
+                  : paused
+                    ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
+                    : hot
+                      ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
+                      : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>
             {hot &&

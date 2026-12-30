@@ -191,6 +191,24 @@ function fixture(
     io,
   };
 }
+it("cancels only the matching prepared signer, never a started task", async () => {
+  const f = fixture();
+  const ticket = await f.prepare();
+  const cancel = { op: "cancelPreparation", session: address } as const;
+  expect((await f.handle({ ...cancel, session: wallet })).status).toBe(409);
+  expect((await f.status()).phase).toBe("prepared");
+  expect(f.signer.close).not.toHaveBeenCalled();
+  expect(await (await f.handle(cancel)).json()).toMatchObject({
+    phase: "stopped",
+  });
+  expect(f.signer.close).toHaveBeenCalledOnce();
+  expect((await f.handle(ticket)).status).toBe(409);
+  await f.start();
+  expect((await f.handle(cancel)).status).toBe(409);
+  expect((await f.status()).phase).toBe("running");
+  expect(f.signer.close).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
 it("only a confirmed, fresh, single-use ticket from the preparing tab can start the controller", async () => {
   const f = fixture();
   const command = await f.prepare();
@@ -2065,6 +2083,44 @@ const go = (state: LocalState) =>
     pausedAt: state.pausedAt!,
     confirmed: true,
   }) as const;
+const reconfigure = (state: LocalState, plan: LocalPlan) =>
+  ({ ...go(state), op: "reconfigure", plan }) as const;
+it("keeps a paused plan awaiting the original account after canceling renewal", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  await f.start({ total: 1500 });
+  const paused = await (await f.handle(hold)).json();
+  f.client.refresh.mockRejectedValueOnce(new InvalidSession());
+  expect((await f.handle(go(paused))).status).toBe(409);
+  const renew = { ...preparation, renew: true } as const;
+  expect((await f.handle(renew)).status).toBe(200);
+  const cancel = await f.handle({ op: "cancelPreparation", session: address });
+  expect(await cancel.json()).toMatchObject({
+    phase: "running",
+    waiting: "authorization",
+    paused: true,
+    pausedAt: paused.pausedAt,
+    plan: paused.plan,
+    started: begin,
+  });
+  expect(store.load()).toMatchObject({
+    plan: paused.plan,
+    pausedAt: paused.pausedAt,
+  });
+  expect(store.load()?.pausedKey).toBeUndefined();
+  expect((await f.handle({ ...renew, wallet: address })).status).toBe(409);
+  expect((await f.handle(renew)).status).toBe(200);
+  f.engine.stop();
+});
+it("rejects reconfiguration on a desktop controller", async () => {
+  const f = fixture();
+  await f.start();
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.supportsReconfigure).toBeUndefined();
+  expect((await f.handle(reconfigure(paused, plan()))).status).toBe(409);
+  expect((await f.status()).paused).toBe(true);
+  f.engine.stop();
+});
 it("retains a paused grant across reboot, preserves the step and never catches up", async () => {
   const store = runtimeFixture();
   const f = fixture("CA", store);
@@ -3794,6 +3850,156 @@ function fixedGtd() {
     shareSteps: [702, 800, 600, 600, 600, 600, 600, 600],
   };
 }
+it("changes a paused VPS task to fixed shares without a new grant and restores the confirmed sizes", async () => {
+  const f = gtdFixture();
+  await f.start();
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.supportsReconfigure).toBe(true);
+  const key = f.store.load()!.pausedKey;
+  const command = reconfigure(paused, fixedGtd());
+  expect((await f.handle(command)).status).toBe(200);
+  command.plan.shareSteps![0] = 999;
+  expect(await f.status()).toMatchObject({
+    phase: "running",
+    session: address,
+    plan: fixedGtd(),
+    first,
+    started: begin,
+    end: validUntil,
+  });
+  expect(f.store.load()).toMatchObject({ gtdKey: key, plan: fixedGtd() });
+  expect(f.store.load()?.pausedKey).toBeUndefined();
+  expect(f.signer.connect).toHaveBeenCalledOnce();
+  expect(f.io.makeSigner).toHaveBeenCalledOnce();
+  expect((await f.handle(command)).status).toBe(409);
+  expect(f.buy).not.toHaveBeenCalled();
+  f.engine.shutdown();
+  const g = gtdFixture(f.store);
+  await advance(1);
+  await flushRecovery();
+  await advance(first - begin + 3);
+  await flushRecovery();
+  expect(g.buy.mock.calls[0]?.[0].gtd?.shares).toBe(7.02);
+  g.engine.stop();
+});
+it("leaves the grant paused on stale, invalid, unfunded or unpersisted plan changes", async () => {
+  const f = gtdFixture();
+  const original = { ...plan(), total: 2000 };
+  await f.start(original);
+  const paused = await (await f.handle(hold)).json();
+  const saved = f.store.load();
+  const next = { ...fixedGtd(), total: original.total };
+  const change = reconfigure(paused, next);
+  for (const invalid of [
+    { ...change, pausedAt: 1 },
+    { ...change, session: wallet },
+    { ...change, confirmed: false as unknown as true },
+    reconfigure(paused, { ...next, daily: 5100 }),
+    reconfigure(paused, { ...next, total: 1000 }),
+    reconfigure(paused, fixedGtd()),
+    reconfigure(paused, { ...next, gtd: undefined }),
+    reconfigure(paused, { ...next, shareSteps: [702] }),
+    reconfigure(paused, { ...next, stakes: plan().stakes }),
+  ])
+    expect((await f.handle(invalid)).status).toBe(409);
+  f.io.country.mockResolvedValueOnce("JP");
+  expect((await f.handle(change)).status).toBe(409);
+  f.client.balance = 4.28;
+  expect((await f.handle(change)).status).toBe(409);
+  f.client.balance = 500;
+  f.store.save.mockImplementationOnce(() => {
+    throw Error("disk");
+  });
+  expect((await f.handle(change)).status).toBe(409);
+  expect(f.store.load()).toEqual(saved);
+  expect(await f.status()).toMatchObject({ paused: true, plan: original });
+  const check = Promise.withResolvers<string>();
+  f.io.country.mockReturnValueOnce(check.promise);
+  const pending = f.handle(change);
+  f.engine.stop();
+  check.resolve("CA");
+  expect((await pending).status).toBe(409);
+  expect(f.store.load()).toBeNull();
+  expect(f.buy).not.toHaveBeenCalled();
+});
+it("keeps a canceled zero-fill charge against the daily cap after reconfiguring", async () => {
+  const f = gtdFixture();
+  f.read.mockResolvedValue(closedGtd);
+  await firstGtd(f, { daily: 600 });
+  const paused = await (await f.handle(hold)).json();
+  const next = { ...fixedGtd(), daily: 600 };
+  const reply = await f.handle(reconfigure(paused, next));
+  expect(await reply.json()).toMatchObject({
+    plan: next,
+    today: 526,
+    spent: 526,
+    step: 1,
+    lastOrder: first,
+    first: first + 300,
+    resumeAt: first + 300,
+  });
+  f.engine.stop();
+});
+it("rejects reconfiguration when a settled step still relies on an assumed fill", async () => {
+  const f = gtdFixture();
+  f.read.mockRejectedValue(new Error("unavailable"));
+  f.sent.mockRejectedValue(new UnknownExecution());
+  await firstGtd(f);
+  const paused = await (await f.handle(hold)).json();
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  await advance(340); // include at least one paused ledger poll after settlement
+  expect(await f.status()).toMatchObject({
+    paused: true,
+    step: 2,
+    resting: { state: "review" },
+  });
+  expect((await f.handle(reconfigure(paused, fixedGtd()))).status).toBe(409);
+  expect(f.store.load()).toMatchObject({
+    plan: paused.plan,
+    pausedAt: paused.pausedAt,
+  });
+  f.engine.stop();
+});
+it("requires cancellation and official settlement before resizing, retaining the slot, step and spent budget", async () => {
+  const f = gtdFixture();
+  const total = 1000;
+  await firstGtd(f, { total });
+  const paused = await (await f.handle(hold)).json();
+  const next = { ...plan(), total, mode: "base" as const };
+  const change = reconfigure(paused, next);
+  expect((await f.handle(change)).status).toBe(409);
+  f.read.mockResolvedValue({ state: "closed", filled: 2, paid: 1.2 });
+  await advance(4);
+  expect((await f.status()).resting?.state).toBe("closed");
+  expect((await f.handle(change)).status).toBe(409);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  await advance(300);
+  // The new step-2 principal alone would exceed the remaining 474 cents.
+  expect(
+    (
+      await f.handle(
+        reconfigure(paused, { ...next, stakes: Array(8).fill(500) }),
+      )
+    ).status,
+  ).toBe(409);
+  expect((await f.status()).paused).toBe(true);
+  const reply = await f.handle(change);
+  expect(await reply.json()).toMatchObject({
+    plan: next,
+    started: begin,
+    end: validUntil,
+    spent: 526,
+    today: 0,
+    lastOrder: first,
+    step: 2,
+    first: first + 600,
+  });
+  expect(f.store.load()?.gtdKey).toBeUndefined();
+  expect(f.store.load()?.sessionKey).toBeTruthy();
+  expect(f.signer.connect).toHaveBeenCalledOnce();
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
 it("keeps the fixed GTD shares at a lower tick, counts depth in shares and reserves the configured USD ceiling", async () => {
   const f = gtdFixture();
   f.io.book.mockImplementation(async (now) => {

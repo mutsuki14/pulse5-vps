@@ -35,9 +35,19 @@ export type LocalCommand =
       country: string;
       renew?: true;
     }
+  | { op: "cancelPreparation"; session: string }
   | LocalStart
   | { op: "statistics"; days: 1 | 7 | 30 }
   | { op: "pause"; session: string }
+  // Keep separate from resume so an older controller rejects the entire
+  // change instead of silently continuing with the old sizes.
+  | {
+      op: "reconfigure";
+      session: string;
+      pausedAt: number;
+      confirmed: true;
+      plan: LocalPlan;
+    }
   | {
       op: "resume";
       session: string;
@@ -134,6 +144,7 @@ export type LocalState = {
   boundary?: BoundarySummary;
   supportsGtd?: true;
   supportsFixedShares?: true;
+  supportsReconfigure?: true;
   resting?: import("./gtd").Resting;
   health?: HealthItem[];
   reservationWarning?: string;
