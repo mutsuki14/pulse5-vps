@@ -6,6 +6,7 @@ import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, pct, Side } from "./ui";
 import { EarlyComparison } from "./OpeningSpeed";
+import { BoundaryPanel } from "./BoundaryPanel";
 import { RestingOrder } from "./RestingOrder";
 import {
   ExecutionStatistics,
@@ -537,6 +538,9 @@ export function BackgroundPanel({
         </p>
       )}
       {state?.health && <SystemHealth items={state.health} stale={failed} />}
+      {vps && state?.boundary && (
+        <BoundaryPanel data={state.boundary} stale={failed} />
+      )}
       {vps && state?.openings && (
         <EarlyComparison
           rows={state.openings}

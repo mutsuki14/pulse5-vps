@@ -806,6 +806,15 @@
   max-height: min(390px, 52vh);
   scrollbar-width: thin;
 }
+.pm-boundary .pm-boundary-prices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  font-size: 13px;
+}
+.pm-boundary .pm-scroll {
+  font-variant-numeric: tabular-nums;
+}
 .pm-openings > ol > li {
   border-top: 1px solid var(--edge);
   padding: 10px 4px;

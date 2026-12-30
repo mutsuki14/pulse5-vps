@@ -54,12 +54,40 @@ function remove(path) {
     if (e.code !== "ENOENT") throw e;
   }
 }
+// Explicit, server-only opt-in. Never inspect or reuse a trading session.
+export function streamCredentials(root) {
+  let bytes;
+  try {
+    bytes = privateFile(join(root, "twap.json"), 8192);
+    const data = JSON.parse(bytes.toString("utf8"));
+    const fields = ["chainlink", "apiKey", "secret", "passphrase"];
+    if (
+      !data ||
+      Object.keys(data).length !== fields.length ||
+      !fields.every(
+        (k) => typeof data[k] === "string" && /^[!-~]{1,1024}$/.test(data[k]),
+      )
+    )
+      return null;
+    return data;
+  } catch (e) {
+    return e?.code === "ENOENT" ? undefined : null;
+  } finally {
+    bytes?.fill(0);
+  }
+}
+
 export function openVault(dir, credential) {
   const key = privateFile(credential, 32);
   if (key.length !== 32) throw Error("Invalid service credential");
   return function file(name) {
-    const maxBytes = name === "openings" ? 1536 * 1024 : 65536;
-    if (!["execution", "pushplus", "openings"].includes(name))
+    const maxBytes =
+      name === "openings"
+        ? 1536 * 1024
+        : name === "boundary"
+          ? 384 * 1024
+          : 65536;
+    if (!["execution", "pushplus", "openings", "boundary"].includes(name))
       throw Error("Unknown purpose");
     const path = join(dir, name + ".enc");
     const aad = Buffer.from("pulse5/linux/v1/" + name);

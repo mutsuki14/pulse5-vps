@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { openVault } from "./vault.mjs";
+import { openVault, streamCredentials } from "./vault.mjs";
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "pulse5-vault-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
@@ -80,4 +80,39 @@ test("keeps all 72 bounded timelines encrypted without raising the signing or no
   for (const kind of ["execution", "pushplus"])
     assert.throws(() => vault(kind).save(rows));
   assert.throws(() => vault("openings").save([...rows, ...rows]));
+});
+
+test("the optional stream only accepts a separate private credential file", (t) => {
+  const { dir, key, vault } = fixture(t);
+  const file = join(dir, "twap.json");
+  assert.equal(streamCredentials(dir), undefined);
+  const mock = {
+    apiKey: "fake",
+    secret: "test",
+    passphrase: "mock",
+    chainlink: "demo",
+  };
+  writeFileSync(file, JSON.stringify(mock), { mode: 0o600 });
+  assert.deepEqual(streamCredentials(dir), mock);
+  chmodSync(file, 0o644);
+  assert.equal(streamCredentials(dir), null);
+  chmodSync(file, 0o600);
+  writeFileSync(file, JSON.stringify({ ...mock, sessionKey: "not-allowed" }));
+  assert.equal(streamCredentials(dir), null);
+  rmSync(file);
+  symlinkSync(key, file);
+  assert.equal(streamCredentials(dir), null);
+  const store = vault("boundary");
+  const rows = Array.from({ length: 288 }, (_, t) => ({
+    t,
+    start: "48000.00000000001",
+    end: "48000.00000000002",
+    condition: "0x" + "a".repeat(64),
+  }));
+  store.save(rows);
+  assert.deepEqual(openVault(dir, key)("boundary").load(), rows);
+  assert.equal(
+    readFileSync(join(dir, "boundary.enc")).includes(rows[0].start),
+    false,
+  );
 });

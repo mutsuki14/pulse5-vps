@@ -312,6 +312,28 @@ describe("public feed (offline)", () => {
     expect((await settle(feed.fetchOfficial([T], new Map()))).size).toBe(0);
   });
 
+  it("refreshes the settlement query across CDN cache buckets without accepting a stale or different winner", async () => {
+    vi.setSystemTime((T + 302) * 1000);
+    const e = event(T);
+    const id = "0x" + "af".repeat(32);
+    market(e).conditionId = id;
+    const required = new Map([[T, id]]);
+    mock.mockResolvedValueOnce(reply([{ ...e, closed: false }]));
+    expect((await settle(feed.fetchOfficial([T], required))).size).toBe(0);
+    vi.advanceTimersByTime(5000);
+    mock.mockResolvedValueOnce(reply([e]));
+    expect((await settle(feed.fetchOfficial([T], required))).get(T)?.side).toBe(
+      1,
+    );
+    const urls = mock.mock.calls.map(([u]) => new URL(u));
+    expect(
+      urls.map((u) => Date.parse(u.searchParams.get("end_date_max")!)),
+    ).toEqual([(T + 305) * 1000, (T + 310) * 1000]);
+    expect(
+      urls.every((u) => u.searchParams.get("slug") === "btc-updown-5m-" + T),
+    ).toBe(true);
+  });
+
   it("requires closed, explicitly resolved markets and exact binary winners", async () => {
     const changes: Array<(e: Record<string, unknown>) => void> = [
       (e) => {

@@ -192,6 +192,9 @@ try {
   assert.equal(compact.supportsGtd, true);
   assert.equal(compact.resting, undefined);
   assert.deepEqual(compact.openings, []);
+  assert.equal(compact.boundary.stream, "off");
+  assert.equal(compact.boundary.compared, 0);
+  assert.equal(compact.boundary.storageError, undefined);
   for (const days of [1, 7, 30]) {
     const stats = await (
       await post({ op: "statistics", days }, "background")

@@ -6,10 +6,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { createLocalServer, localKey, lockDirectory } from "./local.mjs";
-import { openVault } from "./vault.mjs";
+import { openVault, streamCredentials } from "./vault.mjs";
 import { createPushPlus } from "./pushplus.mjs";
 import { openDatabase } from "./sqlite.mjs";
-import { createBackground, runStats } from "./background.mjs";
+import {
+  createBackground,
+  createBoundaryMonitor,
+  runStats,
+} from "./background.mjs";
 import worker from "./worker.mjs";
 import { updateCommand } from "./update-client.mjs";
 
@@ -106,12 +110,29 @@ async function start() {
     unlinkSync(stopFile);
   };
   if (existsSync(stopFile)) clearStop();
+  let boundary, store;
+  try {
+    store = vault("boundary");
+  } catch {
+    /* use memory */
+  }
+  try {
+    boundary = createBoundaryMonitor({
+      store,
+      credentials: streamCredentials(root),
+      alert: () =>
+        push.notify("alert", "结算预判与官方结果不一致，实盘仍按官方结果定档"),
+    });
+  } catch {
+    console.error("结算预判模拟暂不可用。");
+  }
   controller = createBackground(
     db,
     {},
     {
       load: execution.load,
       history,
+      boundary,
       prewarm: true,
       clock: true,
       save(data) {
@@ -152,6 +173,7 @@ async function start() {
     clearInterval(poll);
     clearInterval(dailyTimer);
     clearInterval(watchdog);
+    boundary?.close();
     push.close();
     bridge?.close();
     // Restart is distinct from the operator's Stop action.

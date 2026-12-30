@@ -378,7 +378,7 @@ function isTime(value: unknown, t: number) {
   return typeof value === "string" && Date.parse(value) === t * 1000;
 }
 
-function official(
+export function official(
   event: Record<string, unknown>,
   t: number,
   expected?: string,
@@ -471,6 +471,16 @@ export async function fetchOfficial(
     const url = new URL(GAMMA);
     for (const t of part) url.searchParams.append("slug", `btc-updown-5m-${t}`);
     url.searchParams.set("limit", String(part.length));
+    // A cached "active" response can outlive the entire next opening. For
+    // settlement checks only, scope the query to the latest 5 s boundary.
+    // The exact event, condition and resolution checks below still apply.
+    if (
+      expectedConditions &&
+      part.every((t) => (t + 300) * 1000 <= Date.now())
+    ) {
+      const cutoff = Math.floor(Date.now() / 5000) * 5000 + 5000;
+      url.searchParams.set("end_date_max", new Date(cutoff).toISOString());
+    }
     try {
       const data = await json(url, "gamma", deadline);
       if (!Array.isArray(data)) return;

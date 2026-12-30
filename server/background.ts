@@ -196,7 +196,12 @@ function validCountry(value: unknown): value is string {
 }
 
 type EventKind = "service" | "trade" | "alert";
+export { createBoundaryMonitor } from "./boundary-monitor";
 export interface BackgroundRuntime {
+  boundary?: Pick<
+    ReturnType<typeof import("./boundary-monitor").createBoundaryMonitor>,
+    "snapshot" | "verified"
+  >;
   allowSigner: boolean;
   prewarm?: boolean;
   clock?: boolean;
@@ -453,9 +458,24 @@ export function createBackground(
   function status(compact = false): LocalState {
     const stream = session?.stream?.status();
     const executionCountry = runtime && (session?.country ?? renewal?.country);
+    const openings = history.list();
+    let boundary: LocalState["boundary"];
+    try {
+      boundary = runtime?.boundary?.snapshot();
+      for (const row of boundary?.rows ?? []) {
+        const dispatched = openings.find(
+          (o) => o.t === row.t && o.status === "attempted" && o.sentAt,
+        );
+        if (dispatched?.side) row.side = dispatched.side;
+      }
+    } catch {
+      // The stop button and account status must remain available.
+      boundary = undefined;
+    }
     return structuredClone({
       ...state,
       pending: busy,
+      ...(boundary ? { boundary } : {}),
       ...(supportsGtd ? { supportsGtd: true as const } : {}),
       stream,
       userStream: session?.userStream,
@@ -468,7 +488,7 @@ export function createBackground(
         session?.faults,
         clock?.snapshot(),
       ),
-      openings: history.list().map((row) => {
+      openings: openings.map((row) => {
         if (!runtime?.prewarm && row.speed) {
           const { speed: _, ...withoutSpeed } = row;
           row = withoutSpeed;
@@ -2471,6 +2491,14 @@ export function createBackground(
   function updateProgress(log: Ledger) {
     const seq = log.sequence;
     ensure(seq, "无法读取自动交易进度");
+    if (seq.t && seq.winner) {
+      // One-way notification only. No observation is read by the trading path.
+      try {
+        runtime?.boundary?.verified(seq.t, seq.winner);
+      } catch {
+        /* optional */
+      }
+    }
     set({
       today: log.today,
       step: seq.status === "ready" ? seq.step : undefined,

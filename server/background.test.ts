@@ -4061,3 +4061,42 @@ it("a negative cancellation response or a 404 never implies zero fills", async (
   expect(f.sent).toHaveBeenCalledOnce();
   f.engine.shutdown();
 });
+
+it("never releases a stake or dispatches on an early simulated win, even when diagnostics fail", async () => {
+  const verified = vi.fn(() => {
+    throw Error("diagnostics failed");
+  });
+  const snapshot = vi.fn(() => ({
+    total: 1,
+    compared: 0,
+    agreed: 0,
+    conflicts: 0,
+    missed: 0,
+    stream: "off" as const,
+    rows: [{ t: first, predicted: 1 as const }],
+  }));
+  const f = fixture("CA", {
+    ...runtimeFixture(),
+    boundary: { verified, snapshot },
+  });
+  await f.start();
+  await advance(322);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([{ t: first, winner: null, step: 1 }]);
+  expect((await f.status()).boundary?.rows[0].predicted).toBe(1);
+  expect(verified).not.toHaveBeenCalled();
+  official.mockResolvedValue(
+    new Map([[first, { side: -1, start: null, end: null }]]),
+  );
+  await advance(12);
+  expect(verified).toHaveBeenCalledWith(first, -1);
+  expect(await orders()).toMatchObject([
+    { t: first, winner: -1 },
+    { t: first + 300, step: 2 },
+  ]);
+  snapshot.mockImplementation(() => {
+    throw Error("bad diagnostic");
+  });
+  expect((await f.status()).phase).toBe("running");
+  f.engine.stop();
+});

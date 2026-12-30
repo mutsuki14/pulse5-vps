@@ -56,6 +56,7 @@ test("approved pause, resumption, reconciliation and missed opening events reach
     ["alert", "本场有信号，技术核验未通过，请查看开局诊断"],
     ["alert", "订单仍需人工核对，请检查成交与档位"],
     ["alert", "对账确认未成交，请核对下一档"],
+    ["alert", "结算预判与官方结果不一致，实盘仍按官方结果定档"],
     ["alert", "预留进度与账本不一致，请核对累计额度"],
     ["alert", "VPS 时钟持续偏移，请检查系统自动校时"],
     ["alert", "VPS 对时连续失败，请检查时间接口"],
@@ -67,7 +68,7 @@ test("approved pause, resumption, reconciliation and missed opening events reach
     await tick(11000);
     assert.ok(JSON.parse(calls.at(-1).body).content.includes(text));
   }
-  assert.equal(calls.length, 13);
+  assert.equal(calls.length, 14);
 });
 
 test("setup, unchanged token, categories, disabled test and clear never disclose credentials", async (t) => {

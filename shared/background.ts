@@ -126,6 +126,7 @@ export type HealthItem = {
   note?: string;
 };
 export type LocalState = {
+  boundary?: BoundarySummary;
   supportsGtd?: true;
   resting?: import("./gtd").Resting;
   health?: HealthItem[];
@@ -161,4 +162,31 @@ export type LocalState = {
   step?: number;
   today?: number;
   lastOrder?: number;
+};
+
+export type BoundaryRow = {
+  t: number; // prior round's UTC start in seconds
+  side?: 1 | -1; // submitted trade direction, not evidence of a fill
+  start?: string;
+  end?: string;
+  source?: "gamma" | "chainlink";
+  predicted?: 1 | -1;
+  predictedMs?: number; // receipt offset relative to end of prior round
+  official?: 1 | -1;
+  officialMs?: number;
+  gammaMs?: number; // first observed adjacent opening price
+  conflict?: true;
+  missed?: true; // no usable early pair before cutoff
+  officialFirst?: true;
+  unavailable?: true; // transient read failure
+};
+export type BoundarySummary = {
+  rows: BoundaryRow[]; // recent, newest first
+  total: number;
+  compared: number; // predicted early AND official
+  agreed: number;
+  conflicts: number;
+  missed: number;
+  stream: "off" | "waiting" | "active" | "error";
+  storageError?: true;
 };
