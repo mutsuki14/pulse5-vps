@@ -42,6 +42,7 @@ it("restores only plan fields and never grant material, then forgets on stop", (
   expect(readPlan()).toBeNull();
 });
 it.each([
+  { shareSteps: Array(8).fill(1000), gtd: true },
   { stakes: [200] },
   { stakes: Array(8).fill(-1) },
   { daily: 50 },
@@ -60,5 +61,13 @@ it("treats disabled or corrupted tab storage as unavailable", () => {
   expect(readPlan()).toBeNull();
   vi.stubGlobal("sessionStorage", undefined);
   expect(rememberPlan(plan)).toBe(false);
+  expect(readPlan()).toBeNull();
+});
+
+it("cannot store a VPS share ladder as an amount-based browser plan", () => {
+  expect(rememberPlan(plan)).toBe(true);
+  expect(
+    rememberPlan({ ...plan, gtd: true, shareSteps: Array(8).fill(1000) }),
+  ).toBe(false);
   expect(readPlan()).toBeNull();
 });

@@ -62,7 +62,7 @@ export function entrySummary(
     : "第 2 秒起，第 55 秒截止";
 }
 
-export function GtdTerms() {
+export function GtdTerms({ fixedShares = false }: { fixedShares?: boolean }) {
   return (
     <>
       <p className="pm-meta">
@@ -71,8 +71,10 @@ export function GtdTerms() {
         180 秒到期。没有最低触发价。
       </p>
       <p className="pm-meta">
-        按本档本金折算份数，向下取整至 0.01
-        份。部分成交按实际成交额记一笔，确认零成交不升档。即使未全部成交，仍占用全额预留。暂停或停止会请求撤销余单，撤单确认前仍可能成交。
+        {fixedShares
+          ? "按本档指定份数挂单，实际支出以成交记录为准。"
+          : "按本档本金折算份数，向下取整至 0.01 份。"}
+        部分成交按实际成交额记一笔，确认零成交不升档。即使未全部成交，仍占用全额预留。暂停或停止会请求撤销余单，撤单确认前仍可能成交。
       </p>
     </>
   );
@@ -113,6 +115,7 @@ export function EntryWindow({
   onChange,
   disabled,
   gtd = false,
+  fixedShares = false,
   onGtdChange,
   supportsGtd = false,
 }: {
@@ -121,6 +124,7 @@ export function EntryWindow({
   onChange: (next: Draft) => void;
   disabled: boolean;
   gtd?: boolean;
+  fixedShares?: boolean;
   supportsGtd?: boolean;
   onGtdChange?: (gtd: boolean) => void;
 }) {
@@ -131,7 +135,7 @@ export function EntryWindow({
         <label className="pm-input pm-signal-options">
           下单模式
           <select
-            disabled={disabled}
+            disabled={disabled || fixedShares}
             value={gtd ? "gtd" : "fok"}
             onChange={(e) => onGtdChange(e.target.value === "gtd")}
           >
@@ -144,7 +148,7 @@ export function EntryWindow({
       )}
       {gtd ? (
         supportsGtd ? (
-          <GtdTerms />
+          <GtdTerms fixedShares={fixedShares} />
         ) : (
           <p className="pm-field-error" role="alert">
             当前后台未确认支持限价挂单，请先检查 VPS 版本。

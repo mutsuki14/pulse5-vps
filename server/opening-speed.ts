@@ -179,7 +179,8 @@ export class OpeningTrace {
     if (side) this.data.wsInRangeAt = this.touches[side];
   }
 
-  book(book: LiveMarket, side: 1 | -1, principal: number, at: number) {
+  // Depth is observed in shares for a fixed-size order and in USD otherwise.
+  book(book: LiveMarket, side: 1 | -1, targetHundredths: number, at: number) {
     if (
       this.stopped ||
       book.t !== this.t ||
@@ -203,8 +204,8 @@ export class OpeningTrace {
     let depth = 0;
     for (const l of (side === 1 ? book.up : book.down).asks) {
       if (l.price > cap) break;
-      depth += l.price * l.size;
-      if (depth + 1e-8 >= principal / 100) {
+      depth += this.plan.shareSteps ? l.size : l.price * l.size;
+      if (depth + 1e-8 >= targetHundredths / 100) {
         this.data.enoughAt ??= at;
         break;
       }

@@ -274,3 +274,65 @@ it("requires an explicitly approved GTD plan and atomically binds the metadata t
   expect((await list()).rows).toHaveLength(1);
   expect((await list()).rows[0].resting.shares).toBe(8.33);
 });
+
+it("only claims a fixed share order against the matching authorized GTD ladder and USD budget", async () => {
+  db.configureGtd(true);
+  const plan = {
+    gtd: true as const,
+    stakes: [],
+    shareSteps: [1001, ...Array(7).fill(800)],
+    limit: 5301,
+    daily: 1000,
+  };
+  const order = {
+    ...valid,
+    ...plan,
+    account: "a".repeat(64),
+    step: 1,
+    revision: "",
+    assetId: "111",
+    price: 0.53,
+    shares: 10.01,
+    amount: 5.3053,
+    automated: true,
+    requireAI: false,
+    cost: 559,
+  };
+  const post = (change: object = {}) =>
+    liveLedger(db, "alice", { ...order, ...change }, t + 2, plan);
+  expect((await send(order)).ok).toBe(false);
+  expect((await send({ ...order, gtd: undefined })).ok).toBe(false);
+  expect(
+    (
+      await liveLedger(db, "alice", order, t + 2, {
+        ...plan,
+        shareSteps: undefined,
+        stakes: Array(8).fill(531),
+      })
+    ).ok,
+  ).toBe(false);
+  for (const change of [
+    { gtd: undefined },
+    { shareSteps: undefined },
+    { stakes: Array(8).fill(531) },
+    { shareSteps: Array(8).fill(1001) },
+    { shareSteps: [1001] },
+    { shareSteps: null },
+    { shares: 10, amount: 5.3 },
+    { amount: 5.31 },
+    { step: 2 },
+    { daily: 1100 },
+    { cost: 531 },
+    { price: 0.1 },
+    { automated: false },
+    { late: { min: 5000, until: 180 } },
+  ])
+    expect((await post(change)).ok).toBe(false);
+  expect(await list()).toEqual({ rows: [], today: 0 });
+  expect((await post()).ok).toBe(true);
+  expect((await post()).ok).toBe(false);
+  expect(await list()).toMatchObject({
+    today: 559,
+    rows: [{ shares: 10.01, resting: { state: "sending", shares: 10.01 } }],
+  });
+});

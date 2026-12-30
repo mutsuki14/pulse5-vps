@@ -14,6 +14,7 @@ import {
   SystemHealth,
 } from "./ExecutionDashboard";
 import { isRunning, localCommand } from "./lib/localBackground";
+import { sameSizing } from "./lib/livePlan";
 import {
   EarlyOption,
   EntryWindow,
@@ -170,9 +171,15 @@ export function BackgroundPanel({
   const confirming = !!pauseKey && confirmation === pauseKey;
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
   const supportsGtd = vps && state?.supportsGtd === true;
+  const fixedShares = p?.shareSteps !== undefined;
+  const steps = p?.shareSteps ?? p?.stakes;
+  const formatStep = (n: number) =>
+    fixedShares ? num(n / 100) + " 份" : money(n);
   const modeChanged = vps && gtd !== !!p?.gtd;
   const { late, error: entryError } = readEntry(entry, p?.limit ?? 0, gtd);
-  const blocked = !!entryError || (gtd && !supportsGtd);
+  const shareIssue =
+    fixedShares && (!gtd || state?.supportsFixedShares !== true);
+  const blocked = !!entryError || (gtd && !supportsGtd) || shareIssue;
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
   async function change() {
     if (!state?.session || !canChange || changingDisabled) return;
@@ -195,6 +202,7 @@ export function BackgroundPanel({
               confirmed: true,
               session: state.session,
               pausedAt: state.pausedAt!,
+              ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
               ...(edited ? { late: late ?? null } : {}),
               ...(modeChanged ? { gtd } : {}),
               ...(vps && earlyCompare !== !!p?.earlyCompare
@@ -209,6 +217,7 @@ export function BackgroundPanel({
         reply.session !== state.session ||
         (paused &&
           (!reply.plan ||
+            !sameSizing(reply.plan, p) ||
             (vps && !!reply.plan.earlyCompare !== earlyCompare) ||
             (vps && !!reply.plan.gtd !== gtd) ||
             reply.plan.late?.min !== late?.min ||
@@ -296,15 +305,27 @@ export function BackgroundPanel({
           <p>
             {p.source === "auto" ? "自动选择" : reviewLabel[p.source]} ·{" "}
             {labels[p.mode]} · 最高买价 {p.limit / 100}¢ · 每日上限{" "}
-            {money(p.daily)}。
-            将沿用已确认的八档本金和已用额度，核验通过后从下一场开始，不补发暂停期间的订单。
+            {money(p.daily)}。将沿用已确认的
+            {fixedShares ? "八档固定份额" : "八档本金"}
+            和已用额度，核验通过后从下一场开始，不补发暂停期间的订单。
           </p>
+          {p.shareSteps && (
+            <p>
+              第 1 至 8 笔（份） {p.shareSteps.map((n) => n / 100).join(" / ")}
+            </p>
+          )}
+          {shareIssue && (
+            <p role="alert" className="pm-field-error">
+              请确认 VPS 后台支持固定份额限价挂单。
+            </p>
+          )}
           <EntryWindow
             draft={entry}
             onChange={setEntry}
             limit={p.limit}
             disabled={busy || !!switching}
             gtd={gtd}
+            fixedShares={fixedShares}
             supportsGtd={supportsGtd}
             onGtdChange={vps ? setGtd : undefined}
           />
@@ -449,13 +470,14 @@ export function BackgroundPanel({
               {hot ? "当前档位" : "停止前档位"} · 最高买价 {p.limit / 100}¢
             </small>
             <b>
-              {state.step
+              {state.step && steps
                 ? "第 " +
                   state.step +
                   " 笔 · " +
-                  money(p.stakes[state.step - 1])
+                  formatStep(steps[state.step - 1])
                 : "等待核对"}
             </b>
+            {fixedShares && <small>固定份额</small>}
           </div>
           <div>
             <small>
@@ -552,13 +574,15 @@ export function BackgroundPanel({
         <OpeningHistory rows={state.openings} stale={failed} vps={vps} />
       )}
       {state && <ExecutionStatistics stale={failed} />}
-      {p && (
+      {steps && (
         <details>
-          <summary>查看已确认的八笔本金</summary>
+          <summary>
+            查看已确认的{fixedShares ? "八档固定份额" : "八笔本金"}
+          </summary>
           <div className="pm-ladder pm-confirm-stakes">
-            {p.stakes.map((n, i) => (
+            {steps.map((n, i) => (
               <span key={i}>
-                第 {i + 1} 笔 <b>{money(n)}</b>
+                第 {i + 1} 笔 <b>{formatStep(n)}</b>
               </span>
             ))}
           </div>
@@ -578,18 +602,20 @@ export function BackgroundPanel({
           ? "任务与已用额度已保留。请在下方连接原账户，核对旧会话并重新授权，再确认恢复。"
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
-            : supportsGtd && hot
-              ? (paused
-                  ? "暂停期间保留当前会话。点击「继续执行」可调整下单模式。"
-                  : "点「暂停新单 → 继续执行」可调整下单模式。工作台的改动不会更改本次任务。") +
-                (p?.gtd
-                  ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
-                  : "已提交的订单仍可能成交。")
-              : paused
-                ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
-                : hot
-                  ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
-                  : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
+            : fixedShares && hot
+              ? "固定份额使用限价挂单。更改份数或切换至固定本金须先停止，再重新授权。暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+              : supportsGtd && hot
+                ? (paused
+                    ? "暂停期间保留当前会话。点击「继续执行」可调整下单模式。"
+                    : "点「暂停新单 → 继续执行」可调整下单模式。工作台的改动不会更改本次任务。") +
+                  (p?.gtd
+                    ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
+                    : "已提交的订单仍可能成交。")
+                : paused
+                  ? "暂停期间保留当前会话，已提交的订单仍可能成交。点「继续执行」可调整延长时段，会话有效时无需重新授权。"
+                  : hot
+                    ? "可关闭浏览器。点「暂停新单 → 继续执行」可调整延长时段。暂停会保留会话，已提交的订单仍可能成交。工作台的改动不会更改本次任务。"
+                    : "在「执行设置 → 自动执行」核对并启动，关闭浏览器后仍可运行。"}
         {vps ? (
           <>
             {hot &&

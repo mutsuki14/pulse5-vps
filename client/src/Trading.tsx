@@ -36,7 +36,14 @@ import { NetworkPause, Reconnect, checkedReads } from "./lib/liveNetwork";
 import type { LiveWallet } from "./lib/liveWallet";
 import type { LiveProps } from "./Forecast";
 import { clock, dateTime, range, num, Side, timer, Panel, aiLabel } from "./ui";
-import { readDraft, draftKey, budgetFor, walletTag } from "./lib/livePlan";
+import {
+  readDraft,
+  draftKey,
+  shareDraftKey,
+  budgetFor,
+  sameSizing,
+  walletTag,
+} from "./lib/livePlan";
 import {
   changedOwner,
   forgetPair,
@@ -400,7 +407,13 @@ export default function Trading({
   const [entry, setEntry] = useState(entryDraft);
   const [gtdSelected, setGtdSelected] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
-  const [fields, setFields] = useState(readDraft);
+  const [shareSelected, setShareSelected] = useState(false);
+  const [principalFields, setPrincipalFields] = useState(readDraft);
+  const [shareFields, setShareFields] = useState(() =>
+    readDraft(shareDraftKey),
+  );
+  const fixedShares = automated && shareSelected;
+  const fields = fixedShares ? shareFields : principalFields;
   const [draftError, setDraftError] = useState(false);
   const [accountId, setAccountId] = useState("");
   const [repair, setRepair] = useState<{
@@ -408,9 +421,13 @@ export default function Trading({
     action: "reset" | "filled" | "empty";
   } | null>(null);
   function updateFields(next: string[]) {
-    setFields(next);
+    if (fixedShares) setShareFields(next);
+    else setPrincipalFields(next);
     try {
-      localStorage.setItem(draftKey, JSON.stringify(next));
+      localStorage.setItem(
+        fixedShares ? shareDraftKey : draftKey,
+        JSON.stringify(next),
+      );
       setDraftError(false);
     } catch {
       setDraftError(true);
@@ -444,11 +461,15 @@ export default function Trading({
   const shown = useRef(true);
   function loadPlan(p: LocalPlan) {
     const amount = (n: number) => (n / 100).toFixed(2);
-    setFields(p.stakes.map(amount));
+    setShareSelected(p.shareSteps !== undefined);
+    if (p.shareSteps) setShareFields(p.shareSteps.map(amount));
+    else {
+      setPrincipalFields(p.stakes.map(amount));
+      setGtdSelected(vps && p.gtd === true);
+    }
     setDay(amount(p.daily));
     setCap(amount(p.limit));
     setEntry(entryDraft(p.late));
-    setGtdSelected(vps && p.gtd === true);
     setEarlyCompare(vps && p.earlyCompare === true);
     setTotalText(p.total === undefined ? "" : amount(p.total));
     setAutomated(true);
@@ -506,6 +527,8 @@ export default function Trading({
   const {
     limits,
     stakes,
+    shareSteps,
+    shareCaps,
     total,
     dailyWait,
     next,
@@ -524,10 +547,20 @@ export default function Trading({
     now,
     client?.balance,
     local ? totalText : automated ? "" : undefined,
+    fixedShares,
   );
+  const steps = shareSteps ?? stakes;
+  const formatStep = (n: number) =>
+    fixedShares ? num(n / 100) + " 份" : money(n);
+  const stepsTotal = steps.every((n) => n > 0 && (fixedShares || n >= 100))
+    ? formatStep(steps.reduce((sum, n) => sum + n, 0))
+    : "—";
+  const stepsLabel = fixedShares ? "八笔份数合计" : "八笔本金合计";
   const backendPlan = localActive ? background.data?.plan : undefined;
   const supportsGtd = vps && background.data?.supportsGtd === true;
-  const gtd = vps && local && automated && gtdSelected;
+  const supportsFixedShares =
+    supportsGtd && background.data?.supportsFixedShares === true;
+  const gtd = vps && local && automated && (gtdSelected || fixedShares);
   const shownGtd = localActive ? !!backendPlan?.gtd : gtd;
   const { late, error: entryError } = readEntry(entry, limits.limit, gtd);
   const plannedEntry = local && automated ? late : undefined;
@@ -553,7 +586,7 @@ export default function Trading({
           limits.daily,
           limits.limit,
           plannedEntry,
-          ...(vps && local && automated ? [compare, gtd] : []),
+          ...(vps && local && automated ? [compare, gtd, shareSteps] : []),
           mode,
           source,
           automated ? null : actual,
@@ -630,6 +663,9 @@ export default function Trading({
   }, [client, geoCheck.data, geoCheck.isError]);
   const configIssue =
     limitError ||
+    (fixedShares && (!supportsFixedShares || !gtd)
+      ? "请确认 VPS 后台支持固定份额限价挂单。"
+      : "") ||
     (gtd && !supportsGtd
       ? "后台未确认支持限价挂单，请先检查 VPS 版本。"
       : "") ||
@@ -649,7 +685,13 @@ export default function Trading({
       // A GTD size preview depends only on the cap and market terms. Only
       // the VPS may choose a side and issue the actual live request.
       if (gtd) {
-        if (principal) preview = gtdSize(book, limits.limit, principal);
+        if (principal && next)
+          preview = gtdSize(
+            book,
+            limits.limit,
+            principal,
+            shareSteps?.[next - 1],
+          );
       } else if (side) plan = planOrder(book, now, side, limits, principal);
     } catch (e) {
       bookIssue = note(e);
@@ -678,7 +720,7 @@ export default function Trading({
         ? "后台准备已结束。请先核对并撤销原授权，再重新授权。"
         : quoteIssue);
   const intent: OrderIntent | null =
-    plan && side && !gtd
+    plan && side && !gtd && !fixedShares
       ? {
           ...limits,
           ...(automated
@@ -1305,6 +1347,7 @@ export default function Trading({
                 source,
                 mode,
                 stakes,
+                ...(shareSteps ? { shareSteps } : {}),
                 daily: limits.daily,
                 ...(total !== undefined ? { total } : {}),
                 limit: limits.limit,
@@ -1322,12 +1365,13 @@ export default function Trading({
             if (
               vps &&
               (!reply.plan ||
+                !sameSizing(reply.plan, { stakes, shareSteps }) ||
                 !!reply.plan.gtd !== gtd ||
                 reply.plan.late?.min !== plannedEntry?.min ||
                 reply.plan.late?.until !== plannedEntry?.until)
             )
               throw Error(
-                "实盘任务已运行，下单模式或时段未确认。请核对 VPS 后台状态。",
+                "实盘任务已运行，档位、下单模式或时段未确认。请核对 VPS 后台状态。",
               );
             if (vps && !!reply.plan?.earlyCompare !== compare)
               throw Error(
@@ -2014,20 +2058,54 @@ export default function Trading({
                     与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用
                     AI。
                     {supportsGtd
-                      ? "暂停后可在继续执行时调整下单模式。更改信号、金额或最高买价须先停止，再重新授权。"
+                      ? "更改信号、档位设置或最高买价须先停止，再重新授权。"
                       : local
                         ? "暂停新单后可在继续执行时调整延长时段。更改信号、金额或最高买价须先停止，再重新授权。"
                         : "启动后锁定已确认的信号和来源。更改后须恢复原设置才能继续。"}
                   </p>
+                  {(supportsFixedShares || fixedShares) && (
+                    <div className="pm-tabs" role="group" aria-label="下单单位">
+                      {["固定本金", "固定份额"].map((label, i) => (
+                        <button
+                          key={label}
+                          type="button"
+                          aria-pressed={fixedShares === !!i}
+                          disabled={disabled || (!!i && !supportsFixedShares)}
+                          onClick={() => setShareSelected(!!i)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {fixedShares && (
+                    <p className="pm-meta">
+                      固定份额使用 GTD
+                      限价挂单。按每档指定份数提交，可部分成交。FOK
+                      买入仅支持按金额下单。
+                    </p>
+                  )}
                   <div className="pm-flex pm-stakes-head">
-                    <b>连错下注金额</b>
+                    <b>{fixedShares ? "每档份数" : "连错下注金额"}</b>
+                    {fixedShares && (
+                      <button
+                        type="button"
+                        className="pm-text"
+                        disabled={disabled || !steps[0]}
+                        onClick={() =>
+                          updateFields(Array<string>(8).fill(fields[0]))
+                        }
+                      >
+                        首笔填入八档
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="pm-text"
                       disabled={disabled}
                       onClick={() => updateFields(Array<string>(8).fill(""))}
                     >
-                      清空金额
+                      {fixedShares ? "清空份数" : "清空金额"}
                     </button>
                   </div>
                   <div className="pm-ladder">
@@ -2041,7 +2119,7 @@ export default function Trading({
                             (i ? " · 连错 " + i : " · 首笔")
                           }
                           value={v}
-                          unit="USD"
+                          unit={fixedShares ? "份" : "USD"}
                           disabled={disabled}
                           onChange={(text) =>
                             updateFields(
@@ -2049,21 +2127,25 @@ export default function Trading({
                             )
                           }
                         />
+                        {shareCaps && (
+                          <small className="pm-share-cap">
+                            本金 ≤ {money(shareCaps[i])}
+                          </small>
+                        )}
                       </div>
                     ))}
                   </div>
-                  <Line name="八笔本金合计">
-                    {stakes.every((x) => x >= 100)
-                      ? money(stakes.reduce((a, b) => a + b, 0))
-                      : "—"}
-                  </Line>
+                  <Line name={stepsLabel}>{stepsTotal}</Line>
                   <p className="pm-meta">
                     {draftError
                       ? "本地保存失败，请勿刷新。"
-                      : "金额保存在此浏览器。"}
-                    每笔本金至少 1
-                    美元，还需满足市场最小份数。手续费另计。命中回第 1
-                    笔，错一笔进一档，连续错 8 笔回到第 1
+                      : fixedShares
+                        ? "份数和本金分别保存在此浏览器。"
+                        : "金额保存在此浏览器。"}
+                    {fixedShares
+                      ? "每档最多两位小数，须满足市场最低份数，按挂单价计算至少 1 美元。按最高买价预留本金，向上取整至美分。"
+                      : "每笔本金至少 1 美元，还需满足市场最小份数。"}
+                    手续费另计。命中回第 1 笔，错一笔进一档，连续错 8 笔回到第 1
                     笔继续，已用额度不清零。自动单回执不明时按已成交计算，等官方结算后自动进档或复位。切换信号、重启或跨日不清零。
                   </p>
                   <div
@@ -2089,7 +2171,9 @@ export default function Trading({
                         "下一笔 · 第 " +
                           next +
                           " 笔" +
-                          (principal ? "  " + money(principal) : "")}
+                          (next && steps[next - 1]
+                            ? "  " + formatStep(steps[next - 1])
+                            : "")}
                     </b>
                     {sequence?.status === "locked" && (
                       <button
@@ -2171,6 +2255,7 @@ export default function Trading({
                     disabled={disabled}
                     onChange={setEntry}
                     gtd={gtd}
+                    fixedShares={fixedShares}
                     supportsGtd={supportsGtd}
                     onGtdChange={vps ? setGtdSelected : undefined}
                   />
@@ -2244,7 +2329,15 @@ export default function Trading({
               <Line name="今日已预留">
                 {logs.data ? money(logs.data.today) : "—"}
               </Line>
-              <Line name={gtd ? "按当前盘口估算挂单" : "预计买入"}>
+              <Line
+                name={
+                  fixedShares
+                    ? "本笔挂单价 × 份数"
+                    : gtd
+                      ? "按当前盘口估算挂单"
+                      : "预计买入"
+                }
+              >
                 {preview
                   ? fmtPrice(preview.price) +
                     " × " +
@@ -2372,7 +2465,7 @@ export default function Trading({
             {repair.action === "reset" ? (
               <p>
                 本轮连续错 8 笔，重置后下一笔将按第 1
-                笔本金执行。保留历史记录和今日预留额度，不会自动启动。
+                笔设置执行。保留历史记录和今日预留额度，不会自动启动。
               </p>
             ) : (
               <p>
@@ -2523,19 +2616,35 @@ export default function Trading({
                 ) : (
                   <>
                     <Line name="本轮从第几笔开始">第 {next} 笔</Line>
+                    {fixedShares && (
+                      <Line name="下单单位">固定份额 · 按档位提交指定份数</Line>
+                    )}
                     <div className="pm-ladder pm-confirm-stakes">
-                      {stakes.map((c, i) => (
+                      {steps.map((c, i) => (
                         <span
                           key={i}
                           className={next === i + 1 ? "current" : ""}
                         >
-                          第 {i + 1} 笔 <b>{money(c)}</b>
+                          第 {i + 1} 笔 <b>{formatStep(c)}</b>
+                          {shareCaps && (
+                            <small className="pm-share-cap">
+                              本金 ≤ {money(shareCaps[i])}
+                            </small>
+                          )}
                         </span>
                       ))}
                     </div>
-                    <Line name="八笔本金合计">
-                      {money(stakes.reduce((a, b) => a + b, 0))}
-                    </Line>
+                    <Line name={stepsLabel}>{stepsTotal}</Line>
+                    {fixedShares && (
+                      <>
+                        <Line name="本笔本金上限">
+                          {principal ? money(principal) : "—"}
+                        </Line>
+                        <Line name="本笔含费预留">
+                          {limits.cost ? money(limits.cost) : "—"}
+                        </Line>
+                      </>
+                    )}
                     <Line name="每日上限（含费）">{money(limits.daily)}</Line>
                     {local && (
                       <>
@@ -2547,7 +2656,7 @@ export default function Trading({
                         <Line name={plannedEntry ? "延长时段" : "下单时段"}>
                           {entrySummary(plannedEntry, limits.limit, gtd)}
                         </Line>
-                        {gtd && <GtdTerms />}
+                        {gtd && <GtdTerms fixedShares={fixedShares} />}
                         {vps && (
                           <Line name="极速开局模拟">
                             {compare
@@ -2590,7 +2699,7 @@ export default function Trading({
                     )}
                     <p>
                       命中回到第 1 笔，错一笔进一档。连续错 8 笔后按第 1
-                      笔本金继续，已用额度不清零。仅手动停止或资金不足时结束任务。回执不明按已成交计算，实际未成交时也可能进入更高金额档位。等待官方结果时不下新单。
+                      笔设置继续，已用额度不清零。仅手动停止或资金不足时结束任务。回执不明按已成交计算，实际未成交时也可能进入下一档。等待官方结果时不下新单。
                     </p>
                   </>
                 )}

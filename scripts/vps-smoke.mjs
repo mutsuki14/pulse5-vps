@@ -190,6 +190,7 @@ try {
   ).json();
   assert.equal(compact.health.length, 9);
   assert.equal(compact.supportsGtd, true);
+  assert.equal(compact.supportsFixedShares, true);
   assert.equal(compact.resting, undefined);
   assert.deepEqual(compact.openings, []);
   assert.equal(compact.boundary.stream, "off");
@@ -261,6 +262,24 @@ try {
   assert.equal((await get("background")).spent, 124);
   await shutdown();
   assert.equal(vault.load().spent, 124);
+  // The encrypted run must round-trip share units and the USD reservation
+  // independently, even when the recovered session needs reauthorization.
+  const fixedPlan = {
+    ...record.plan,
+    stakes: [],
+    shareSteps: [501, 620, 711, 805, 910, 1000, 1100, 1200],
+    gtd: true,
+  };
+  vault.save({ ...record, plan: fixedPlan, spent: 275 });
+  await boot();
+  await login();
+  const recovered = await get("background");
+  assert.equal(recovered.waiting, "authorization");
+  assert.deepEqual(recovered.plan, fixedPlan);
+  assert.equal(recovered.spent, 275);
+  await shutdown();
+  assert.deepEqual(vault.load().plan, fixedPlan);
+  vault.save(record);
   await boot("0");
   await login();
   assert.equal((await get()).recoverSigner, false);

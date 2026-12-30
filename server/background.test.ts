@@ -3785,6 +3785,139 @@ async function firstGtd(
   await advance(0.1);
 }
 const closedGtd = { state: "closed" as const, filled: 0, paid: 0 };
+function fixedGtd() {
+  return {
+    ...plan(),
+    gtd: true as const,
+    limit: 6099,
+    stakes: [],
+    shareSteps: [702, 800, 600, 600, 600, 600, 600, 600],
+  };
+}
+it("keeps the fixed GTD shares at a lower tick, counts depth in shares and reserves the configured USD ceiling", async () => {
+  const f = gtdFixture();
+  f.io.book.mockImplementation(async (now) => {
+    const book = ask(now, 0.5);
+    book.up.asks[0].size = 7.02;
+    return book;
+  });
+  f.read.mockResolvedValue({ state: "closed", filled: 3, paid: 1.5 });
+  const command = await f.start(fixedGtd());
+  command.plan.shareSteps![0] = 999;
+  await advance(first - begin + 3);
+  await flushRecovery();
+  // 7.02 × 60.99¢ rounds up to 429¢, plus 22¢ of fees and the 1¢ buffer.
+  expect(f.buy.mock.calls[0]?.[0]).toMatchObject({
+    maxPrice: 0.6,
+    amount: 4.212,
+    maxSpend: 4.52,
+    gtd: { fixedShares: true, shares: 7.02, t: first },
+  });
+  expect(await f.status()).toMatchObject({
+    supportsFixedShares: true,
+    plan: fixedGtd(),
+    spent: 452,
+    resting: { state: "closed", shares: 7.02, filled: 3, paid: 1.5 },
+    openings: [{ speed: { enoughAt: expect.any(Number) } }],
+  });
+  expect(await orders()).toMatchObject([
+    { cost: 452, step: 1, status: "matched" },
+  ]);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  await advance(301);
+  await flushRecovery();
+  expect(f.buy.mock.calls[1]?.[0]).toMatchObject({
+    maxSpend: 5.14,
+    gtd: { shares: 8, t: first + 300 },
+  });
+  f.engine.stop();
+});
+
+it("rejects mixed sizing, non-GTD shares and a cap below one tier before connecting", async () => {
+  const f = gtdFixture();
+  const cmd = await f.prepare(fixedGtd());
+  for (const change of [
+    { gtd: undefined },
+    { stakes: plan().stakes },
+    { shareSteps: [702] },
+    { daily: 487 },
+    { total: 487 },
+  ]) {
+    expect(
+      (await f.handle({ ...cmd, plan: { ...cmd.plan, ...change } })).status,
+    ).toBe(409);
+  }
+  expect(f.signer.connect).not.toHaveBeenCalled();
+  f.client.balance = 4.28;
+  expect((await f.handle(cmd)).status).toBe(409);
+  expect(f.buy).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it.each(["daily", "total"])(
+  "applies the %s USD cap to the entire fixed-share reserve before signing",
+  async (cap) => {
+    const f = gtdFixture();
+    await firstGtd(f, {
+      ...fixedGtd(),
+      shareSteps: Array(8).fill(702),
+      [cap]: 451,
+    });
+    expect((await f.status()).phase).toBe("stopped");
+    expect(await orders()).toEqual([]);
+    expect(f.buy).not.toHaveBeenCalled();
+  },
+);
+
+it("restores a paused share plan without switching to a principal order", async () => {
+  const f = gtdFixture();
+  await f.start(fixedGtd());
+  await f.handle(hold);
+  f.engine.shutdown();
+  const g = gtdFixture(f.store);
+  await advance(1);
+  await flushRecovery();
+  const paused = await g.status();
+  expect(paused).toMatchObject({ paused: true, plan: fixedGtd() });
+  const resume = { ...go(paused), shareSteps: fixedGtd().shareSteps };
+  // A stale browser which can only display dollar amounts cannot resume.
+  expect((await g.handle(go(paused))).status).toBe(409);
+  expect(
+    (await g.handle({ ...resume, shareSteps: Array(8).fill(702) })).status,
+  ).toBe(409);
+  expect((await g.handle({ ...resume, gtd: false })).status).toBe(409);
+  expect((await g.handle({ ...resume, late: extended().late })).status).toBe(
+    409,
+  );
+  expect((await g.handle(resume)).status).toBe(200);
+  await advance(first - begin + 3);
+  await flushRecovery();
+  expect(g.buy.mock.calls[0]?.[0].gtd?.shares).toBe(7.02);
+  g.engine.stop();
+});
+
+it("reconciles an interrupted fixed-share reservation by USD cost and restores the exact outstanding size", async () => {
+  const f = gtdFixture();
+  await firstGtd(f, fixedGtd());
+  const precharge = f.store.save.mock.calls.find(
+    ([record]) => record && "pendingReservation" in record,
+  )?.[0];
+  expect(precharge).toMatchObject({ pendingReservation: { cost: 452 } });
+  f.engine.shutdown();
+  f.store.save(precharge!);
+  const g = gtdFixture(f.store);
+  await flushRecovery();
+  await flushRecovery();
+  await advance(1);
+  expect(g.store.load()?.pendingReservation).toBeUndefined();
+  expect(await g.status()).toMatchObject({
+    spent: 452,
+    resting: { shares: 7.02, price: 0.6 },
+  });
+  expect(g.buy).not.toHaveBeenCalled();
+  g.engine.stop();
+});
+
 it("submits one 60 cent GTD above market with no eligible depth and records confirmed partial fills", async () => {
   const f = gtdFixture();
   f.read.mockResolvedValueOnce({ state: "live", filled: 2, paid: 1.2 });

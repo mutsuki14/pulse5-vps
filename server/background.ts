@@ -20,11 +20,13 @@ import type {
 import {
   autoCost,
   badLimits,
-  badStakes,
+  badSizing,
   checkIntent,
+  confirmsShareSteps,
   isUncertainReceipt,
   OrderCondition,
   planOrder,
+  principalFor,
   signalError,
   validateBook,
   type Ledger,
@@ -150,12 +152,12 @@ function validPlan(p: LocalPlan) {
     p &&
     (p.source === "auto" || p.source === "coinbase" || isVenue(p.source)) &&
     modes.includes(p.mode) &&
-    !badStakes(p.stakes, p.daily) &&
+    !badSizing(p, p.daily) &&
     (p.late === undefined || validLateEntry(p.late, p.limit)) &&
     (p.gtd === undefined || (p.gtd === true && p.late === undefined)) &&
     (p.earlyCompare === undefined || p.earlyCompare === true) &&
-    (p.total === undefined || !badStakes(p.stakes, p.total)) &&
-    !badLimits({ cost: p.stakes[0], daily: p.daily, limit: p.limit })
+    (p.total === undefined || !badSizing(p, p.total)) &&
+    !badLimits({ cost: principalFor(p, 1), daily: p.daily, limit: p.limit })
   );
 }
 class LocalFailure extends Error {}
@@ -236,6 +238,7 @@ function copyPlan(p: LocalPlan): LocalPlan {
     source: p.source,
     mode: p.mode,
     stakes: [...p.stakes],
+    ...(p.shareSteps ? { shareSteps: [...p.shareSteps] } : {}),
     daily: p.daily,
     ...(p.total === undefined ? {} : { total: p.total }),
     limit: p.limit,
@@ -480,7 +483,9 @@ export function createBackground(
       ...state,
       pending: busy,
       ...(boundary ? { boundary } : {}),
-      ...(supportsGtd ? { supportsGtd: true as const } : {}),
+      ...(supportsGtd
+        ? ({ supportsGtd: true, supportsFixedShares: true } as const)
+        : {}),
       stream,
       userStream: session?.userStream,
       pricePollMs: session && pollInterval(session, seconds()),
@@ -827,7 +832,7 @@ export function createBackground(
     );
     check(s);
     const { plan: p, validUntil } = input;
-    ensure(validPlan(p), "请核对来源、模式、八笔本金和上限");
+    ensure(validPlan(p), "请核对来源、模式、八档本金或份额和上限");
     ensure(!p.gtd || supportsGtd, "此版本仅在 Linux VPS 支持限价挂单");
     ensure(
       Number.isSafeInteger(validUntil) &&
@@ -876,7 +881,7 @@ export function createBackground(
           seq.step === input.step,
         "当前档位已变化或仍待结算，请重新核对",
       );
-      const cost = plan.stakes[seq.step - 1];
+      const cost = principalFor(plan, seq.step);
       ensure(
         Number.isFinite(client.balance) && client.balance >= cost / 100,
         "可用余额不足",
@@ -1244,7 +1249,15 @@ export function createBackground(
     // Only this explicit, confirmed transition can change an existing
     // task's window. Keep all other settings and budgets from the server.
     const plan = copyPlan(state.plan!);
+    ensure(
+      confirmsShareSteps(plan.shareSteps, input.shareSteps),
+      "下单单位或八档份额与原任务不符，请刷新页面后重新确认",
+    );
     if (input.gtd !== undefined) {
+      ensure(
+        !plan.shareSteps || input.gtd,
+        "固定份额仅支持限价挂单，请停止后重新设置",
+      );
       ensure(
         typeof input.gtd === "boolean" && (!input.gtd || supportsGtd),
         "请核对限价挂单模式",
@@ -1309,7 +1322,7 @@ export function createBackground(
         s.expires > first + (plan.gtd ? gtdGrantThrough : 15),
         "授权有效期不足以覆盖下一场开局",
       );
-      const cost = seq.status === "ready" ? plan.stakes[seq.step - 1] : 0;
+      const cost = seq.status === "ready" ? principalFor(plan, seq.step) : 0;
       ensure(
         Number.isFinite(w.balance) && w.balance >= cost / 100 && w.balance > 0,
         "余额不足或暂时无法核验",
@@ -1941,7 +1954,8 @@ export function createBackground(
       }
       if (entry.side !== previousSide)
         history.event(t, "账本就绪，使用第 " + seq.step + " 笔");
-      const principal = p.stakes[seq.step - 1];
+      const principal = principalFor(p, seq.step);
+      const shareUnits = p.shareSteps?.[seq.step - 1];
       entry.reason = "正在核验 Polymarket 盘口";
       if (s.priceWatch?.t !== t || s.priceWatch.side !== side)
         s.priceWatch = { t, side, after: 0, fullAt: readStart, principal };
@@ -1961,7 +1975,7 @@ export function createBackground(
           trace.book(
             current,
             side,
-            principal,
+            shareUnits ?? principal,
             prepared?.at ?? Date.now() / 1000,
           );
           history.quote(
@@ -2014,7 +2028,7 @@ export function createBackground(
       };
       let plan;
       try {
-        plan = planOrder(book, seconds(), side, limits, principal);
+        plan = planOrder(book, seconds(), side, limits, principal, shareUnits);
       } catch (error) {
         healthy(s, "book");
         missed = undefined;
@@ -2039,6 +2053,7 @@ export function createBackground(
         step: seq.step,
         revision: seq.revision,
         stakes: p.stakes,
+        ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
         price: plan.price,
         amount: plan.amount,
         shares: plan.shares,
@@ -2754,7 +2769,7 @@ export function createBackground(
         if (
           !state.paused &&
           seq.status === "ready" &&
-          log.today + plan.stakes[seq.step - 1] > plan.daily
+          log.today + principalFor(plan, seq.step) > plan.daily
         )
           waitForBudget(now);
         schedule(candidate);

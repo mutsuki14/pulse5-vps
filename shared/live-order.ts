@@ -29,6 +29,7 @@ export type OrderIntent = Limits & {
   step?: number;
   revision?: string;
   stakes?: number[];
+  shareSteps?: number[]; // Hundredths of a share, only on automated GTD.
   cycleAfterEight?: true;
   t: number;
   venue: ReviewVenue;
@@ -112,6 +113,58 @@ export function badStakes(stakes: unknown, daily: number): string {
   return "";
 }
 
+type Sizing = Pick<
+  import("./background").LocalPlan,
+  "stakes" | "shareSteps" | "gtd" | "limit"
+>;
+
+// Hundredths of a share × 1/10000 USD gives exact microdollars. Reserve
+// against the configured cap even when the market rounds the price down.
+const sharePrincipal = (units: number, limit: number) =>
+  Math.ceil((units * limit) / 10000);
+const validShareUnits = (units: number) =>
+  Number.isSafeInteger(units) && units > 0 && units <= 1_000_000_000;
+
+export function badSizing(plan: Sizing, max: number): string {
+  const { stakes, shareSteps, gtd, limit } = plan;
+  if (shareSteps === undefined) return badStakes(stakes, max);
+  if (gtd !== true || !Array.isArray(stakes) || stakes.length !== 0)
+    return "固定份额仅适用于限价挂单，不能同时指定本金";
+  if (!Array.isArray(shareSteps) || shareSteps.length !== 8)
+    return "请填写全部八档份额";
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit >= 10000)
+    return "每份最高买价须大于 0 且低于 100 美分";
+  if (!Number.isSafeInteger(max) || max < 100 || max > 1_000_000_000)
+    return "请设置有效的美元预算上限";
+  for (const units of shareSteps) {
+    if (!validShareUnits(units)) return "每档份数须大于 0，最多两位小数";
+    if (units * limit < 1_000_000)
+      return "每档份额按最高买价计算须至少为 1 美元";
+    if (sharePrincipal(units, limit) > max)
+      return "每档份额按最高买价计算均不得超过预算上限";
+  }
+  return "";
+}
+
+// For a validated ladder. Step numbers are one-based throughout the ledger.
+export function principalFor(plan: Sizing, step: number): number {
+  return plan.shareSteps === undefined
+    ? plan.stakes[step - 1]
+    : sharePrincipal(plan.shareSteps[step - 1], plan.limit);
+}
+
+// The first argument is the validated plan owned by the background service.
+export function confirmsShareSteps(
+  approved: number[] | undefined,
+  input: unknown,
+) {
+  return approved === undefined
+    ? input === undefined
+    : Array.isArray(input) &&
+        input.length === approved.length &&
+        approved.every((n, i) => n === input[i]);
+}
+
 function feeRate(m: LiveMarket) {
   const f = m.fee;
   return f &&
@@ -181,7 +234,12 @@ export function validateBook(m: LiveMarket | undefined, now: number) {
 // A price or depth change is safe to retry before the first claim.
 // Never confuse it with an invalid market identity or intent.
 export class OrderCondition extends Error {}
-export function gtdSize(m: LiveMarket, limit: number, principalCents: number) {
+export function gtdSize(
+  m: LiveMarket,
+  limit: number,
+  principalCents: number,
+  shareUnits?: number,
+) {
   const tick = Math.round(Number(m.tick) * 10000);
   if (
     !validStake(principalCents) ||
@@ -193,10 +251,24 @@ export function gtdSize(m: LiveMarket, limit: number, principalCents: number) {
   )
     throw Error("请检查本金、限价和最小报价单位");
   const cap = Math.floor(limit / tick) * tick;
-  // Convert cents to whole hundredths of a share without raising the stake.
-  const shares = Math.floor((principalCents * 10000) / cap) / 100;
+  if (shareUnits !== undefined) {
+    if (
+      !validShareUnits(shareUnits) ||
+      sharePrincipal(shareUnits, limit) !== principalCents
+    )
+      throw Error("固定份额与预留本金不一致");
+    if (shareUnits * cap < 1_000_000)
+      throw Error("本档份额按实际挂单价计算不足 1 美元");
+  }
+  // Only dollar sizing converts a budget back into shares.
+  const shares =
+    (shareUnits ?? Math.floor((principalCents * 10000) / cap)) / 100;
   if (!Number.isFinite(m.minSize) || m.minSize <= 0 || shares < m.minSize)
-    throw Error("本档本金按限价折算后不足市场最低挂单份数");
+    throw Error(
+      shareUnits === undefined
+        ? "本档本金按限价折算后不足市场最低挂单份数"
+        : "本档份额不足市场最低挂单份数",
+    );
   return { price: cap / 10000, shares };
 }
 export function planOrder(
@@ -205,10 +277,13 @@ export function planOrder(
   side: Direction,
   l: Limits & { late?: LateEntry; gtd?: true },
   principalCents?: number,
+  shareUnits?: number,
 ) {
   const error = badLimits(l) || validateBook(m, now);
   if (error) throw Error(error);
   if (side !== 1 && side !== -1) throw Error("交易方向无效");
+  if (shareUnits !== undefined && l.gtd !== true)
+    throw Error("固定份额仅适用于限价挂单");
   if (principalCents !== undefined && autoCost(principalCents, m) !== l.cost)
     throw Error("本档本金或手续费已变化，请重新核对金额");
   const b = side === 1 ? m.up : m.down;
@@ -225,11 +300,14 @@ export function planOrder(
       ![now, m.now].every((n) => n >= m.t + 2 && n < m.t + openingEnd)
     )
       throw Error("限价挂单须在开局第 2 秒起至第 55 秒前提交");
-    const { shares } = gtdSize(m, l.limit, principalCents);
+    const { shares } = gtdSize(m, l.limit, principalCents, shareUnits);
     return {
       price,
       shares,
-      amount: principalCents / 100,
+      amount:
+        shareUnits === undefined
+          ? principalCents / 100
+          : (shareUnits * limit) / 1_000_000,
       assetId: b.assetId,
       conditionId: m.conditionId,
       version: m.version,
@@ -311,8 +389,15 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
   )
     throw Error("场次或交易时间窗口已变化");
   let principalCents: number | undefined;
+  let shareUnits: number | undefined;
   if (i.automated === true) {
     const { account, revision, step, stakes } = i;
+    const sizing = stakes && {
+      stakes,
+      limit: i.limit,
+      gtd: i.gtd,
+      shareSteps: i.shareSteps,
+    };
     if (
       i.requireAI !== false ||
       (i.cycleAfterEight !== undefined && i.cycleAfterEight !== true) ||
@@ -327,22 +412,24 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
       !Number.isSafeInteger(step) ||
       step < 1 ||
       step > 8 ||
-      !stakes ||
-      badStakes(stakes, i.daily)
+      !sizing ||
+      badSizing(sizing, i.daily)
     )
-      throw Error("自动交易账户、档位或本金设置无效");
-    principalCents = stakes[step - 1];
+      throw Error("自动交易账户、档位或下单设置无效");
+    principalCents = principalFor(sizing, step);
+    shareUnits = i.shareSteps?.[step - 1];
   } else if (
     i.automated !== false ||
     i.account !== undefined ||
     i.revision !== undefined ||
     i.step !== undefined ||
     i.cycleAfterEight !== undefined ||
-    i.stakes !== undefined
+    i.stakes !== undefined ||
+    i.shareSteps !== undefined
   ) {
     throw Error("交易模式或档位参数不匹配");
   }
-  const next = planOrder(m, now, i.side, i, principalCents);
+  const next = planOrder(m, now, i.side, i, principalCents, shareUnits);
   for (const k of [
     "price",
     "shares",

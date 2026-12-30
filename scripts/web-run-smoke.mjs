@@ -324,7 +324,7 @@ class Test {
           if (q.pending) return q.pending;
           q.pending = (async () => {
             try {
-              const data = await q.opt.queryFn();
+              const data = await q.opt.queryFn({});
               Object.assign(q, {
                 data,
                 isError: false,
@@ -525,7 +525,13 @@ class Test {
   }
 }
 const tests = [];
-const test = (label, f, daily) => tests.push([label, f, daily]);
+const scenario = (label, run) => tests.push([label, run]);
+const test = (label, f, daily) =>
+  scenario(label, async (s) => {
+    await s.setup(daily);
+    await f(s);
+  });
+
 function barrier() {
   const b = { entered: false, release: null };
   const wait = new Promise((done) => (b.release = done));
@@ -990,11 +996,77 @@ for (const cause of ["reload", "expired"]) {
     );
   });
 }
+
+scenario(
+  "VPS fixed-share drafts stay separate from dollar stakes",
+  async (s) => {
+    document.querySelector = (name) =>
+      ["meta[name=pulse-private]", "meta[name=pulse-vps]"].includes(name)
+        ? { getAttribute: () => "1" }
+        : null;
+    const fallback = s.fetch.bind(s);
+    let supportsFixedShares;
+    s.fetch = async (url, opts) => {
+      if (opts?.body && JSON.parse(opts.body).op === "status") {
+        if (url === "/api/live/background")
+          return Response.json({
+            phase: "idle",
+            supportsGtd: true,
+            supportsFixedShares,
+          });
+        if (url === "/api/live/vps")
+          return Response.json({
+            since: base,
+            recoverSigner: false,
+            push: {
+              configured: false,
+              enabled: false,
+              service: false,
+              alert: false,
+              trade: false,
+            },
+          });
+      }
+      return fallback(url, opts);
+    };
+    const tiers = (unit) =>
+      s.nodes
+        .filter(
+          (n) => /^第 [1-8] 笔/.test(n.props.label) && n.props.unit === unit,
+        )
+        .map((n) => n.props.value);
+    await s.flush();
+    await s.click(/^自动执行$/);
+    const dollars = tiers("USD");
+    assert.equal(dollars.length, 8);
+    assert.doesNotMatch(text(s.tree), /固定份额/);
+    supportsFixedShares = true;
+    await s.at(111);
+    await s.click(/^固定份额$/);
+    assert.match(text(s.tree), /买入 · GTD/);
+    assert.deepEqual(tiers("份"), Array(8).fill(""));
+    await s.cash("第 1 笔 · 首笔", "10.25");
+    await s.click(/^首笔填入八档$/);
+    const shares = Array(8).fill("10.25");
+    assert.deepEqual(tiers("份"), shares);
+    await s.cash("第 2 笔 · 连错 1", "11.5");
+    shares[1] = "11.5";
+    await s.click(/^固定本金$/);
+    assert.deepEqual(tiers("USD"), dollars);
+    await s.reload();
+    await s.click(/^自动执行$/);
+    assert.deepEqual(tiers("USD"), dollars);
+    await s.click(/^固定份额$/);
+    assert.deepEqual(tiers("份"), shares);
+    assert.deepEqual(s.mutations, []);
+    assert.deepEqual(s.orders, []);
+  },
+);
+
 let fails = 0;
-for (const [name, fn, daily] of tests) {
+for (const [name, fn] of tests) {
   const item = new Test();
   try {
-    await item.setup(daily);
     await fn(item);
     const rows = await item.rows();
     assert.equal(rows.length, new Set(rows.map((x) => x.t)).size);

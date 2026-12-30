@@ -59,6 +59,7 @@ function fixture() {
     chain: "0x89",
     deployed: true,
     allowance: "4000000",
+    tick: 0.01,
     closed: false,
     posted: [] as Record<string, unknown>[],
     keys: [] as Array<{
@@ -152,7 +153,7 @@ function fixture() {
       return Response.json({ condition_id: condition });
     if (path === "/clob-markets/" + condition)
       return Response.json({
-        mts: 0.01,
+        mts: data.tick,
         nr: false,
         fd: { r: 0.07, e: 1 },
         t: [{ t: outcome, o: "Up" }],
@@ -932,6 +933,20 @@ test.each([401, 403, 429, 451])(
   },
 );
 
+test("a simultaneous account read failure cannot hide an invalid session before a GTD order", async () => {
+  const { data, grant, validUntil } = await externalGrant();
+  const client = await grant.connect(validUntil);
+  interrupt(
+    "/auth/ban-status/closed-only",
+    () => new Response(null, { status: 403 }),
+  );
+  interrupt("/balance-allowance", () => new Response(null, { status: 401 }));
+  await expect(client.refresh()).rejects.toBeInstanceOf(InvalidSession);
+  expect(client.validUntil).toBeNull();
+  expect(data.posted).toHaveLength(0);
+  grant.close();
+});
+
 test("a temporary GET failure cannot mask a concurrent CLOB refusal on Node", async () => {
   const { data, grant, validUntil } = await externalGrant();
   const client = await grant.connect(validUntil);
@@ -1461,6 +1476,61 @@ test.each(["live", "matched", "delayed"])(
     stop();
   },
 );
+
+test.each([
+  [0.01, 0.53, 5.65, 2.9945, "2994500", "5650000"],
+  [0.0001, 0.5301, 5.65, 2.995065, "2995065", "5650000"],
+  [0.01, 0.2, 5, 1, "1000000", "5000000"],
+] as const)(
+  "fixed-share GTD signs the exact price × size on a %s tick at %s",
+  async (tick, maxPrice, shares, amount, makerAmount, takerAmount) => {
+    const { client, data, buy, stop, beforePost } = await limitFixture();
+    data.tick = tick;
+    const result = await client.buy(
+      {
+        ...buy,
+        amount,
+        maxPrice,
+        gtd: { ...buy.gtd, fixedShares: true, shares },
+      },
+      vi.fn(),
+    );
+    expect(result.status).toBe("submitted");
+    expect(beforePost).toHaveBeenCalledOnce();
+    expect(data.posted).toHaveLength(1);
+    expect(data.posted[0]).toMatchObject({
+      orderType: "GTD",
+      order: { side: "BUY", makerAmount, takerAmount },
+    });
+    stop();
+  },
+);
+
+test("fixed-share GTD rejects rounding, invalid units, insufficient budget and unknown modes before signing", async () => {
+  const { client, data, buy, ownerWallet, stop, beforePost } =
+    await limitFixture();
+  const guard = vi.fn();
+  const fixed = { ...buy.gtd, fixedShares: true as const };
+  await expect(
+    ownerWallet.buy({ ...buy, amount: 2.9998, gtd: fixed }, guard),
+  ).rejects.toThrow("后台自动挂单");
+  for (const change of [
+    { amount: 3 },
+    { amount: 2.999799 },
+    { amount: 2.9998, maxSpend: 2.99 },
+    { amount: 2.99927, gtd: { ...fixed, shares: 5.659 } },
+    { amount: 0.95, maxPrice: 0.19, gtd: { ...fixed, shares: 5 } },
+    { amount: 3, gtd: { ...fixed, fixedShares: false as unknown as true } },
+  ]) {
+    await expect(
+      client.buy({ ...buy, gtd: fixed, ...change }, guard),
+    ).rejects.toThrow();
+  }
+  expect(guard).not.toHaveBeenCalled();
+  expect(beforePost).not.toHaveBeenCalled();
+  expect(data.posted).toHaveLength(0);
+  stop();
+});
 
 test("GTD cannot be submitted by an owner or a browser session, or with a different size", async () => {
   const { client, ownerWallet, data, buy, stop, beforePost } =

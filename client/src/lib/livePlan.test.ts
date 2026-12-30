@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Ledger, Sequence } from "../../../shared/live-order";
 import type { LiveMarket } from "../../../shared/live-market";
-import { budgetFor, readDraft, walletTag } from "./livePlan";
+import {
+  budgetFor,
+  draftKey,
+  readDraft,
+  sameSizing,
+  shareDraftKey,
+  walletTag,
+} from "./livePlan";
 
 const t = 1_800_000_000,
   now = t + 12;
@@ -34,6 +41,114 @@ function testPlan(log?: Ledger, balance?: number, fields = amounts, at = now) {
   return budgetFor(fields, "20", "50", "", true, log, book, at, balance);
 }
 afterEach(() => vi.unstubAllGlobals());
+describe("fixed share GTD preferences", () => {
+  const quantities = ["10", "10.01", "5", "6", "7", "8", "9", "10"];
+  const size = (
+    fields = quantities,
+    day = "20",
+    total = "",
+    log = ledger(),
+    balance = 100,
+    at = now,
+  ) =>
+    budgetFor(
+      fields,
+      day,
+      "60.25",
+      "",
+      true,
+      log,
+      book,
+      at,
+      balance,
+      total,
+      true,
+    );
+
+  it("keeps saved principal and quantity drafts independent and never reinterprets a missing one", () => {
+    const storage = new Map([[draftKey, JSON.stringify(amounts)]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key),
+    });
+    expect(readDraft(shareDraftKey)).toEqual(Array(8).fill(""));
+    storage.set(shareDraftKey, JSON.stringify(quantities));
+    expect(readDraft()).toEqual(amounts);
+    expect(readDraft(shareDraftKey)).toEqual(quantities);
+  });
+  it("reserves rounded-up principal at the confirmed ceiling and fees in dollars, preserving exact quantities", () => {
+    const budget = size();
+    expect(budget).toMatchObject({
+      next: 2,
+      principal: 604,
+      limits: { daily: 2000, cost: 636, limit: 6025 },
+      stakes: [],
+      shareSteps: [1000, 1001, 500, 600, 700, 800, 900, 1000],
+      shareCaps: [603, 604, 302, 362, 422, 482, 543, 603],
+      error: "",
+    });
+    expect(
+      sameSizing(budget, {
+        stakes: [],
+        shareSteps: budget.shareSteps?.slice(),
+      }),
+    ).toBe(true);
+    expect(sameSizing(budget, { stakes: budget.shareSteps! })).toBe(false);
+    expect(sameSizing(budget, size(Array(8).fill("10")))).toBe(false);
+    expect(size(quantities, "6.35").error).toContain("每日上限");
+    expect(size(quantities, "20", "6.35").error).toContain("累计上限");
+    expect(size(quantities, "20", "", ledger(), 6.35).error).toContain("余额");
+    expect(size(quantities, "20", "", ledger("ready", 2, 1365)).dailyWait).toBe(
+      true,
+    );
+  });
+  it("requires all eight quantities to be valid, including the current market minimum, before launch", () => {
+    for (const x of ["", "-3", "1", "4.99", "5.001", "35"]) {
+      const invalid = size([...quantities.slice(0, 7), x]);
+      expect(invalid.error).toBeTruthy();
+      expect(invalid.limits.cost).toBe(0);
+    }
+    expect(size([...quantities.slice(0, 7), "4.99"]).error).toContain(
+      "第 8 笔",
+    );
+    expect(size([...quantities.slice(0, 7), "12"], "20", "7").error).toContain(
+      "累计上限",
+    );
+  });
+  it("waits for settlement and a fresh market before allocating funds", () => {
+    expect(size(quantities, "20", "", ledger("settling"))).toMatchObject({
+      principal: undefined,
+      limits: { cost: 0 },
+      error: "",
+    });
+    const stale = size(quantities, "20", "", ledger(), 100, now + 6);
+    expect(stale.quote).toBeTruthy();
+    expect(stale.limits.cost).toBe(0);
+  });
+  it("previews each valid principal cap without a wallet but never invents a zero estimate for incomplete inputs", () => {
+    const preview = (fields: string[], cap: string) =>
+      budgetFor(
+        fields,
+        "20",
+        cap,
+        "",
+        true,
+        undefined,
+        book,
+        now,
+        undefined,
+        "",
+        true,
+      );
+    expect(preview(quantities, "60").shareCaps?.slice(0, 2)).toEqual([
+      600, 601,
+    ]);
+    expect(preview(quantities, "60").limits.cost).toBe(0);
+    expect(preview(quantities, "").shareCaps).toBeUndefined();
+    expect(
+      preview(["", ...quantities.slice(1)], "60").shareCaps,
+    ).toBeUndefined();
+  });
+});
 describe("automatic execution preferences", () => {
   it("does not manufacture stakes or reuse malformed storage", () => {
     for (const raw of [

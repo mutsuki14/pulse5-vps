@@ -230,6 +230,49 @@ it("reserves once before signing, rechecks twice and persists one receipt", asyn
   });
   expect(d.sent).toHaveBeenCalledTimes(1);
 });
+it("passes the exact GTD target and signed notional separately from its fee-inclusive reserve", async () => {
+  const d = desk();
+  const order: OrderIntent = {
+    ...intent(),
+    stakes: [],
+    shareSteps: Array(8).fill(1001),
+    gtd: true,
+    limit: 5301,
+    price: 0.53,
+    amount: 5.3053,
+    shares: 10.01,
+    cost: autoCost(531, book()),
+  };
+  const wallet = {
+    ...d.wallet,
+    readGtd: vi.fn(),
+    cancelGtd: vi.fn(),
+  } as unknown as LiveWallet;
+  const hooks = {
+    refresh: d.wallet.refresh,
+    dispatch: vi.fn(),
+    beforeGtdPost: vi.fn(),
+  };
+  await execute(wallet, order, () => {}, "HK", d.deps, hooks);
+  expect(d.ledger.mock.calls[0][0]).toMatchObject({
+    op: "reserve",
+    stakes: [],
+    shareSteps: order.shareSteps,
+    cost: 559,
+  });
+  expect(d.buy.mock.calls[0][0]).toMatchObject({
+    amount: 5.3053,
+    maxPrice: 0.53,
+    maxSpend: 5.59,
+    gtd: { t, fixedShares: true, shares: 10.01 },
+  });
+  wallet.balance = 5.58;
+  await expect(
+    execute(wallet, order, () => {}, "HK", d.deps, hooks),
+  ).rejects.toBeInstanceOf(InsufficientFunds);
+  expect(d.ledger.mock.calls.map(([p]) => p.op)).toEqual(["reserve", "finish"]);
+  expect(d.buy).toHaveBeenCalledTimes(1);
+});
 it("never signs on a missing reservation, budget error, or low balance", async () => {
   for (const error of ["balance", "ledger", "missing"]) {
     const d = desk();

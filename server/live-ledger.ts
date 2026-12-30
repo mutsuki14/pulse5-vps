@@ -1,4 +1,10 @@
-import { assumesFill, type OrderRow } from "../shared/live-order";
+import {
+  assumesFill,
+  badSizing,
+  confirmsShareSteps,
+  principalFor,
+  type OrderRow,
+} from "../shared/live-order";
 import { isVenue } from "../shared/api";
 import {
   openingEnd,
@@ -52,7 +58,14 @@ export async function liveLedger(
   owner: string,
   input: unknown,
   now: number,
-  approved?: { limit: number; late?: LateEntry; gtd?: true; stakes?: number[] },
+  approved?: {
+    limit: number;
+    late?: LateEntry;
+    gtd?: true;
+    stakes?: number[];
+    shareSteps?: number[];
+    daily?: number;
+  },
 ): Promise<Response> {
   if (typeof owner !== "string" || !owner.trim())
     return fail("仅站点所有者可操作", 403);
@@ -242,9 +255,10 @@ export async function liveLedger(
     if (cost > daily) return fail("单笔金额超过每日预算", 409);
 
     const { automated, step, revision, stakes, cycleAfterEight } = request;
-    const gtd = request.gtd;
-    if (gtd !== undefined || approved?.gtd !== undefined) {
-      const principal = positive(step) && approved?.stakes?.[step - 1];
+    const { gtd, shareSteps } = request;
+    const fixed =
+      shareSteps !== undefined || approved?.shareSteps !== undefined;
+    if (gtd !== undefined || approved?.gtd !== undefined || fixed) {
       if (
         gtd !== true ||
         approved?.gtd !== true ||
@@ -257,9 +271,35 @@ export async function liveLedger(
         typeof request.assetId !== "string" ||
         !/^[1-9]\d{0,77}$/.test(request.assetId) ||
         BigInt(request.assetId) >= 1n << 256n ||
+        !positive(step) ||
+        step > 8 ||
+        !approved.stakes
+      )
+        return fail("限价挂单与确认的后台任务不符", 409);
+      const sizing = { ...approved, stakes: approved.stakes };
+      if (fixed) {
+        // Bind the entire ladder to the separately authorized run. Never
+        // infer a share target from the rounded USD reservation.
+        if (
+          !approved.shareSteps ||
+          badSizing(sizing, daily) ||
+          daily !== approved.daily ||
+          !Array.isArray(stakes) ||
+          stakes.length !== 0 ||
+          !confirmsShareSteps(approved.shareSteps, shareSteps) ||
+          shares !== approved.shareSteps[step - 1] / 100 ||
+          priceUnits * shareUnits < 10_000_000_000n ||
+          request.amount !==
+            (approved.shareSteps[step - 1] * Number(priceUnits)) / 1_000_000
+        )
+          return fail("固定份额与确认的后台任务不符", 409);
+      }
+      const principal = principalFor(sizing, step);
+      if (
         !positive(principal) ||
         principal >= cost ||
-        shares !== Math.floor((principal * 10000) / Number(priceUnits)) / 100
+        (!fixed &&
+          shares !== Math.floor((principal * 10000) / Number(priceUnits)) / 100)
       )
         return fail("限价挂单与确认的后台任务不符", 409);
     }

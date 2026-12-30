@@ -1,18 +1,22 @@
 import {
   autoCost,
   badLimits,
-  badStakes,
+  badSizing,
   cents,
+  gtdSize,
+  principalFor,
   validateBook,
   type Ledger,
   type Sequence,
 } from "../../../shared/live-order";
 import type { LiveMarket } from "../../../shared/live-market";
+import type { LocalPlan } from "../../../shared/background";
 
 export const draftKey = "pulse5.auto.stakes.v1";
-export function readDraft() {
+export const shareDraftKey = "pulse5.auto.shares.v1";
+export function readDraft(key = draftKey) {
   try {
-    const fields = JSON.parse(localStorage.getItem(draftKey) ?? "null");
+    const fields = JSON.parse(localStorage.getItem(key) ?? "null");
     if (
       Array.isArray(fields) &&
       fields.length === 8 &&
@@ -21,6 +25,14 @@ export function readDraft() {
       return fields as string[];
   } catch {}
   return Array<string>(8).fill("");
+}
+
+type Sizing = Pick<LocalPlan, "stakes" | "shareSteps">;
+export function sameSizing(a: Sizing, b: Sizing) {
+  return (
+    JSON.stringify(a.stakes) === JSON.stringify(b.stakes) &&
+    JSON.stringify(a.shareSteps) === JSON.stringify(b.shareSteps)
+  );
 }
 
 export async function walletTag(address: string) {
@@ -58,10 +70,18 @@ export function budgetFor(
   now: number,
   balance?: number,
   continuousTotal?: string,
+  fixedShares = false,
 ) {
-  const stakes = fields.map(cents),
+  const steps = fields.map(cents),
     daily = cents(day),
     limit = cents(cap);
+  const shareSteps = automated && fixedShares ? steps : undefined;
+  const stakes = shareSteps ? [] : steps;
+  const sizing = {
+    stakes,
+    limit,
+    ...(shareSteps ? { shareSteps, gtd: true as const } : {}),
+  };
   const continuous = automated && continuousTotal !== undefined;
   const total =
     continuous && continuousTotal.trim() !== ""
@@ -70,12 +90,32 @@ export function budgetFor(
   const sequence = log?.sequence;
   const next =
     automated && sequence?.status === "ready" ? sequence.step : undefined;
-  const principal = next ? stakes[next - 1] : undefined;
   const wait = automated ? sequenceNote(sequence) : "";
   const quote = validateBook(book, now);
-  let error = automated ? badStakes(stakes, daily) : "";
-  if (!error && total !== undefined && badStakes(stakes, total))
-    error = "累计上限需覆盖每档本金，最多两位小数，留空则不设累计上限";
+  let error = automated ? badSizing(sizing, daily) : "";
+  if (!error && total !== undefined && badSizing(sizing, total))
+    error = shareSteps
+      ? "累计上限需覆盖每档按最高买价计算的本金，留空则不设累计上限"
+      : "累计上限需覆盖每档本金，最多两位小数，留空则不设累计上限";
+  const shareCaps =
+    shareSteps && !error
+      ? shareSteps.map((_, i) => principalFor(sizing, i + 1))
+      : undefined;
+  const principal = next ? (shareCaps ?? stakes)[next - 1] : undefined;
+  if (shareSteps && shareCaps && !quote && book) {
+    for (const [i, units] of shareSteps.entries()) {
+      try {
+        gtdSize(book, limit, shareCaps[i], units);
+      } catch (e) {
+        error =
+          "第 " +
+          (i + 1) +
+          " 笔 · " +
+          (e instanceof Error ? e.message : "份数不符合本场要求");
+        break;
+      }
+    }
+  }
   let cost = automated ? 0 : cents(manual);
   if (automated && !error && !wait && !quote && book && principal) {
     cost = autoCost(principal, book);
@@ -107,6 +147,8 @@ export function budgetFor(
   );
   return {
     stakes,
+    shareSteps,
+    shareCaps,
     limits,
     principal,
     next,

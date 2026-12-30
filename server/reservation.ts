@@ -1,4 +1,5 @@
 import type { LocalPlan } from "../shared/background";
+import { principalFor } from "../shared/live-order";
 import type { D1 } from "./db";
 import { accountDigest, rowId } from "./live-sequence";
 
@@ -30,7 +31,7 @@ export function validReservation(
     hold.step <= 8 &&
     (hold.side === 1 || hold.side === -1) &&
     Number.isSafeInteger(hold.cost) &&
-    hold.cost > run.plan.stakes[hold.step - 1] &&
+    hold.cost > principalFor(run.plan, hold.step) &&
     hold.cost <= run.plan.daily &&
     Number.isSafeInteger(hold.before) &&
     hold.before >= 0 &&

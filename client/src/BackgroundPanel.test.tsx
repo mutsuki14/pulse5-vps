@@ -388,6 +388,48 @@ it("leaves old tasks on FOK and disables the late window when GTD is explicitly 
   });
   expect(readEntry(draft, 6000, false).late).toEqual({ min: 5000, until: 180 });
 });
+it("shows the fixed quantity and locks the GTD order type on a paused share ladder", () => {
+  vpsDocument();
+  const view = html({
+    ...running,
+    paused: true,
+    pausedAt: idle.checked,
+    supportsGtd: true,
+    supportsFixedShares: true,
+    step: 2,
+    plan: {
+      ...running.plan!,
+      gtd: true,
+      stakes: [],
+      shareSteps: [500, 1234, 600, 700, 800, 900, 1000, 1123],
+    },
+  });
+  for (const label of [
+    "第 2 笔 · 12.34 份",
+    "八档固定份额",
+    "11.23 份",
+    "限价挂单 · GTD",
+    "停止后台",
+  ])
+    expect(view).toContain(label);
+  expect(view).not.toMatch(/八笔本金|\$12\.34|NaN/);
+  const editor = renderToStaticMarkup(
+    <EntryWindow
+      draft={entryDraft()}
+      limit={6000}
+      disabled={false}
+      onChange={() => {}}
+      supportsGtd
+      gtd
+      fixedShares
+      onGtdChange={() => {}}
+    />,
+  );
+  expect(editor).toContain("<select disabled");
+  expect(editor).toContain('value="gtd" selected');
+  expect(editor).toContain("按本档指定份数挂单");
+  expect(editor).not.toMatch(/本金折算|延长下单时段/);
+});
 it("shows the confirmed VPS mode, partial fill, expiry and emergency stop with no browser wallet", () => {
   vpsDocument();
   const state: LocalState = {

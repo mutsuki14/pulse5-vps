@@ -247,6 +247,9 @@ export async function execute(
               gtd: {
                 t: i.t,
                 shares: i.shares,
+                ...(i.shareSteps !== undefined
+                  ? { fixedShares: true as const }
+                  : {}),
                 beforePost: (candidate: string) =>
                   hooks!.beforeGtdPost!(hold.id, candidate),
               },

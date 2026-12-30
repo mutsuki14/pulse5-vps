@@ -58,6 +58,7 @@ type Buy = {
   gtd?: {
     t: number;
     shares: number;
+    fixedShares?: true;
     beforePost(expectedOrderId: string): Promise<void>;
   };
 };
@@ -1242,6 +1243,10 @@ async function openWallet(
       try {
         await inspect(undefined, true);
       } catch (e) {
+        // A 401 invalidates the local grant immediately. A concurrent read
+        // may then fail its own session guard before sending its request.
+        if (local && !closed && validUntil === null)
+          throw new InvalidSession("本机会话已失效，请重新授权");
         if (canPause() && e instanceof NetworkPause) throw e;
         safe(e, "账户核验失败，请检查余额、授权和网络");
       }
@@ -1339,13 +1344,21 @@ async function openWallet(
           req.gtd = { ...req.gtd };
           gtdWindow(req.gtd.t, validUntil);
           const principal = micros(req.amount),
-            price = micros(req.maxPrice);
+            price = micros(req.maxPrice),
+            shares = micros(req.gtd.shares);
+          // A share target fixes the exact signed notional, down to
+          // microdollars. Only a dollar target is rounded down to whole lots.
           check(
             typeof req.gtd.beforePost === "function" &&
-              principal % 10000n === 0n &&
               price % 100n === 0n &&
-              micros(req.gtd.shares) ===
-                ((principal * 1000000n) / price / 10000n) * 10000n,
+              shares % 10000n === 0n &&
+              (req.gtd.fixedShares === true
+                ? principal >= 1000000n &&
+                  principal * 1000000n === shares * price
+                : req.gtd.fixedShares === undefined &&
+                  principal % 10000n === 0n &&
+                  shares ===
+                    ((principal * 1000000n) / price / 10000n) * 10000n),
             "限价挂单本金或份数无效",
           );
         }

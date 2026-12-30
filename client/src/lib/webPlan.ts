@@ -27,8 +27,11 @@ export function planKey(p: WebPlan) {
 }
 export function rememberPlan(plan: WebPlan | null) {
   try {
-    if (!plan) sessionStorage.removeItem(key);
-    else {
+    // A VPS-only share ladder must never reopen here as an amount-based FOK.
+    if (!plan || plan.shareSteps !== undefined) {
+      sessionStorage.removeItem(key);
+      return !plan;
+    } else {
       const { account, owner, country, mode, source, stakes, daily, limit } =
         plan;
       sessionStorage.setItem(
@@ -55,6 +58,7 @@ export function readPlan(): WebPlan | null {
     const p = JSON.parse(sessionStorage.getItem(key) ?? "null");
     if (
       !p ||
+      p.shareSteps !== undefined ||
       typeof p.account !== "string" ||
       !/^[a-f0-9]{64}$/.test(p.account) ||
       typeof p.owner !== "string" ||

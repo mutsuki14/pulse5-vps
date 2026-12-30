@@ -6,6 +6,9 @@ export type LocalPlan = {
   source: Source;
   mode: Mode;
   stakes: number[];
+  // Fixed-size GTD uses hundredths of shares and an empty USD ladder.
+  // Old servers reject an empty ladder instead of trading the values as USD.
+  shareSteps?: number[];
   daily: number;
   total?: number; // optional cumulative limit in cents for this continuous run
   limit: number;
@@ -42,6 +45,8 @@ export type LocalCommand =
       confirmed: true;
       late?: LateEntry | null;
       gtd?: boolean;
+      // Echo the authorized ladder so an old amount-only tab cannot resume it.
+      shareSteps?: number[];
       earlyCompare?: boolean;
     }
   | { op: "timeline"; t: number }
@@ -128,6 +133,7 @@ export type HealthItem = {
 export type LocalState = {
   boundary?: BoundarySummary;
   supportsGtd?: true;
+  supportsFixedShares?: true;
   resting?: import("./gtd").Resting;
   health?: HealthItem[];
   reservationWarning?: string;

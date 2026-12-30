@@ -4,9 +4,12 @@ import type { Direction, Round } from "./pulse";
 import { defaultMinimum, validLateEntry } from "./entry-window";
 import {
   autoCost,
+  badSizing,
   badStakes,
   checkIntent,
+  gtdSize,
   planOrder,
+  principalFor,
   signalError,
   type OrderIntent,
 } from "./live-order";
@@ -327,6 +330,105 @@ it("optional AI never overrides strategy, time or provenance", () => {
       picks: { ...base.picks, normal: { side: 0, need: 0, prior: 0 } },
     }),
   ).toBeTruthy();
+});
+
+describe("fixed GTD share ladder", () => {
+  const ladder = {
+    gtd: true as const,
+    stakes: [],
+    shareSteps: [500, 1001, 625, 890, 940, 700, 875, 1300],
+    limit: 5301,
+  };
+  it("uses each exact target while reserving whole USD cents from the configured cap", () => {
+    const m = market();
+    m.up.asks = [];
+    expect(badSizing(ladder, daily)).toBe("");
+    expect(principalFor(ladder, 2)).toBe(531);
+    for (const [index, units] of ladder.shareSteps.entries()) {
+      const step = index + 1;
+      const principal = principalFor(ladder, step);
+      const l = { ...ladder, daily, cost: autoCost(principal, m) };
+      const next = planOrder(m, now, 1, l, principal, units);
+      expect(next).toMatchObject({
+        shares: units / 100,
+        price: 0.53,
+        amount: (units * 5300) / 1e6,
+      });
+      expect(() =>
+        checkIntent({ ...automatic(step), ...l, ...next }, m, now),
+      ).not.toThrow();
+    }
+    // A cheaper effective price must not turn a USD buffer into more shares.
+    m.tick = "0.1";
+    expect(gtdSize(m, ladder.limit, 531, 1001)).toEqual({
+      price: 0.5,
+      shares: 10.01,
+    });
+    m.tick = "0.0001";
+    const l = { ...ladder, daily, cost: autoCost(531, m) };
+    expect(planOrder(m, now, 1, l, 531, 1001).amount).toBe(5.306301);
+  });
+  it("rejects invalid share ladders, mixed units, undersized orders and budget overflow", () => {
+    for (const shareSteps of [
+      null,
+      [],
+      [1000],
+      Array(8),
+      Array(8).fill(100.1),
+      ...[0, NaN, -5, 188, 9999999999, "500"].map((n) => [
+        ...ladder.shareSteps.slice(0, 7),
+        n,
+      ]),
+    ]) {
+      expect(
+        badSizing({ ...ladder, shareSteps: shareSteps as number[] }, daily),
+      ).toBeTruthy();
+    }
+    expect(badSizing({ ...ladder, stakes }, daily)).toBeTruthy();
+    expect(badSizing({ ...ladder, gtd: undefined }, daily)).toBeTruthy();
+    expect(badSizing(ladder, 689)).toBeTruthy();
+    expect(badSizing(ladder, 690)).toBe("");
+    expect(() => gtdSize(market(), 6000, 300, 499)).toThrow(/最低/);
+    expect(() => gtdSize(market(), 1999, 100, 500)).toThrow(/1 美元/);
+    expect(() => gtdSize(market(), 6000, 302, 500)).toThrow();
+  });
+  it("refuses changes to the terms after preview even when cents round to the same reserve", () => {
+    const m = market();
+    const l = { ...ladder, daily, cost: autoCost(531, m) };
+    const i = { ...automatic(), ...l, ...planOrder(m, now, 1, l, 531, 1001) };
+    expect(i.amount).toBe(5.3053);
+    for (const patch of [
+      { shareSteps: Array(8).fill(1000) },
+      { stakes },
+      { shareSteps: undefined },
+      { gtd: undefined },
+      { late: { min: 5000, until: 180 } },
+      { automated: false },
+      { amount: 5.31 },
+      { shares: 10 },
+      { cost: l.cost - 1 },
+      { price: 0.5301 },
+    ])
+      expect(() => checkIntent({ ...i, ...patch }, m, now)).toThrow();
+    const manual = {
+      ...automatic(),
+      automated: false,
+      account: undefined,
+      revision: undefined,
+      step: undefined,
+      stakes: undefined,
+      shareSteps: ladder.shareSteps,
+    };
+    expect(() => checkIntent(manual, m, now)).toThrow(/模式/);
+    expect(() =>
+      planOrder(m, now, 1, { ...l, gtd: undefined }, 531, 1001),
+    ).toThrow(/限价挂单/);
+    expect(() => checkIntent(i, { ...m, tick: "0.0001" }, now)).toThrow();
+    expect(() => checkIntent(i, { ...m, minSize: 10.02 }, now)).toThrow();
+    expect(() =>
+      checkIntent(i, { ...m, fee: { ...m.fee!, rate: 0.1 } }, now),
+    ).toThrow();
+  });
 });
 
 describe("GTD buy limit and slot guards", () => {
