@@ -42,6 +42,15 @@ export type LocalCommand =
   | LocalStart
   | { op: "statistics"; days: 1 | 7 | 30 }
   | { op: "pause"; session: string }
+  | {
+      op: "reviewPaused";
+      session: string;
+      pausedAt: number;
+      confirmed: true;
+      revision: string;
+      t: number;
+      matched: boolean;
+    }
   // Keep separate from resume so an older controller rejects the entire
   // change instead of silently continuing with the old sizes.
   | {
@@ -144,11 +153,18 @@ export type HealthItem = {
   next?: number;
   note?: string;
 };
+export type PlanHold = {
+  reason: "receipt" | "cancel" | "settlement" | "review" | "ledger" | "locked";
+  message: string;
+  t?: number;
+  review?: { revision: string; t: number; side: 1 | -1; filled: boolean };
+};
 export type LocalState = {
   boundary?: BoundarySummary;
   supportsGtd?: true;
   supportsFixedShares?: true;
   supportsReconfigure?: true;
+  planHold?: PlanHold;
   resting?: import("./gtd").Resting;
   health?: HealthItem[];
   reservationWarning?: string;

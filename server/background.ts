@@ -15,6 +15,7 @@ import type {
   LocalCommand,
   LocalState,
   LocalPlan,
+  PlanHold,
   OpeningCheck,
 } from "../shared/background";
 import {
@@ -121,6 +122,8 @@ type Active = {
   client?: LiveWallet;
   stream?: ReturnType<typeof createMarketStream>;
   monitor?: ReturnType<typeof watchReceipt>;
+  // Status display only. Mutations always read the account ledger afresh.
+  latestLog?: Ledger;
   gtd?: Awaited<ReturnType<typeof openGtd>>;
   watchedId?: string;
   userStream?: LocalState["userStream"];
@@ -495,6 +498,12 @@ export function createBackground(
         ? ({ supportsGtd: true, supportsFixedShares: true } as const)
         : {}),
       ...(supportsReconfigure ? { supportsReconfigure: true as const } : {}),
+      ...(supportsReconfigure &&
+      session &&
+      state.paused &&
+      state.phase === "running"
+        ? { planHold: planHold(session, session.latestLog) }
+        : {}),
       stream,
       userStream: session?.userStream,
       pricePollMs: session && pollInterval(session, seconds()),
@@ -682,8 +691,15 @@ export function createBackground(
     }
     return value as T;
   }
-  function list(s: Active) {
-    return health.read("ledger", () => readLedger(s));
+  async function list(s: Active) {
+    try {
+      const log = await health.read("ledger", () => readLedger(s));
+      s.latestLog = log;
+      return log;
+    } catch (e) {
+      s.latestLog = undefined;
+      throw e;
+    }
   }
   function refresh(w: LiveWallet) {
     return health.read(
@@ -694,7 +710,7 @@ export function createBackground(
   }
   async function readLedger(s: Active) {
     const rollover = midnightAfter(seconds());
-    const request = { op: "list", account: s.account };
+    const request = { op: "list", account: s.account, includeReview: true };
     const snapshot = await ledger(request);
     if (seconds() < rollover) return snapshot;
     // Settlement polling can straddle midnight. An old budget must not
@@ -1149,6 +1165,9 @@ export function createBackground(
           );
         if (changed && resting.state === "review")
           notify("alert", "挂单状态待核对，请检查平台订单和成交");
+        // openGtd detaches the watcher immediately after this callback.
+        if (state.paused && (final || resting.state === "review"))
+          queueMicrotask(() => void syncPausedOrder(s));
         if (
           session === s &&
           state.plan?.total !== undefined &&
@@ -1199,11 +1218,40 @@ export function createBackground(
           });
           notify("alert", "订单仍需人工核对，请检查成交与档位");
         }
+        void syncPausedOrder(s);
       },
     );
     if (s.watchedId && s.earlyReceipts?.has(s.watchedId)) wakeReceipt(s);
   }
-  function pause(input: Extract<LocalCommand, { op: "pause" }>) {
+  // The last pre-order snapshot may still refer to the previous slot.
+  // Refresh it after the pause has been saved and when a watcher finishes.
+  async function syncPausedOrder(s: Active) {
+    if (
+      !supportsReconfigure ||
+      session !== s ||
+      !state.paused ||
+      state.phase !== "running" ||
+      busy ||
+      s.monitor ||
+      (s.gtd && !s.gtd.done)
+    )
+      return;
+    busy = true;
+    clearTimeout(timer);
+    expectProgress(0);
+    nextCheck = undefined;
+    try {
+      const log = await list(s);
+      if (session === s && state.paused) updateProgress(log);
+    } catch {
+      // A read failure cannot undo a persisted pause. The next tick retries.
+      s.latestLog = undefined;
+    } finally {
+      busy = false;
+      if (session === s) schedule(s);
+    }
+  }
+  async function pause(input: Extract<LocalCommand, { op: "pause" }>) {
     const s = session;
     ensure(
       s?.client &&
@@ -1239,7 +1287,88 @@ export function createBackground(
     }
     if (!busy) history.finish("已暂停新单");
     notify("service", "已暂停新单，保留交易会话");
+    if (state.lastOrder) await syncPausedOrder(s);
     return status();
+  }
+  // A plan change and the paused dashboard must agree on which order is
+  // blocking the change. Only the latest expired ambiguous receipt is editable.
+  function planHold(s: Active, log?: Ledger): PlanHold | undefined {
+    const seq = log?.sequence;
+    if (pendingReservation || state.reservationWarning === reservationAlert)
+      return {
+        reason: "ledger",
+        message: "请先核对原任务的预留记录与累计额度。",
+      };
+    if (s.gtd && !s.gtd.done)
+      return {
+        reason: "cancel",
+        t: s.gtd.t,
+        message:
+          "正在撤销剩余挂单并核对成交，请等待平台回执。撤单确认前仍可能成交。",
+      };
+    if (s.monitor)
+      return {
+        reason: "receipt",
+        t: state.lastOrder,
+        message: "正在自动核对订单回执，请等待核对结束。",
+      };
+    if (!seq || (state.lastOrder && seq.t !== state.lastOrder))
+      return {
+        reason: "ledger",
+        t: state.lastOrder,
+        message:
+          "正在同步原订单与账本。若持续不一致，请核对预留记录与累计额度。",
+      };
+    const { t, side, revision } = seq;
+    if (seq.assumed && seq.canReconcile && t && side && seconds() >= t + 300) {
+      const row = log?.rows.find(
+        (r) => r.id === revision && r.t === t && r.side === side,
+      );
+      if (!row || !isUncertainReceipt(row.status))
+        return {
+          reason: "ledger",
+          t,
+          message: "未能核实最新订单，请等待账本同步后再核对。",
+        };
+      // Neither a later failed read nor a partial fill can undo known fills.
+      const filled = [row.resting, state.resting].some(
+        (order) => order?.t === t && (order.filled > 0 || order.paid > 0),
+      );
+      return {
+        reason: "review",
+        t,
+        message: filled
+          ? "已核实有成交，最终回执不完整。请在平台核对后确认成交。"
+          : "本场已结束，成交回执仍不明确。请先在 Polymarket 核对这笔订单和成交记录。",
+        review: { revision, t, side, filled },
+      };
+    }
+    if (seq.status === "locked")
+      return {
+        reason: "locked",
+        t,
+        message: "原任务档位已锁定，请先核对第八档结果。",
+      };
+    if (
+      seq.assumed ||
+      (t &&
+        log?.rows.some(
+          (r) => r.id === revision && isUncertainReceipt(r.status),
+        ))
+    )
+      return {
+        reason: "receipt",
+        t,
+        message:
+          "成交回执尚未确认。本场结束且自动核对完成后，可在这里核对成交。",
+      };
+    if (seq.status !== "ready")
+      return {
+        reason: "settlement",
+        t,
+        message:
+          "订单已成交，正在等待本场官方结算。后台会自动更新档位，结算后请再确认新方案。",
+      };
   }
   type ContinueCommand = Extract<
     LocalCommand,
@@ -1303,7 +1432,8 @@ export function createBackground(
     // Re-establish the same key order as start() for exact renewal checks.
     return copyPlan(plan);
   }
-  async function resume(input: ContinueCommand) {
+  type ReviewCommand = Extract<LocalCommand, { op: "reviewPaused" }>;
+  function pausedSession(input: ContinueCommand | ReviewCommand) {
     const s = session;
     ensure(
       s?.client &&
@@ -1317,22 +1447,81 @@ export function createBackground(
         input.session === s.signer.address,
       "请刷新并重新确认本次暂停的任务，或等待当前核验完成",
     );
-    const plan = confirmedPlan(input);
-    ensure(
-      !plan.gtd || (s.client.cancelGtd && s.client.readGtd),
-      "当前交易会话不支持限价挂单",
-    );
-    const attempt = ++resumeAttempt,
-      w = s.client;
+    const attempt = ++resumeAttempt;
     const guard = () => {
       check(s);
       ensure(
         attempt === resumeAttempt &&
           state.paused &&
           state.pausedAt === input.pausedAt,
-        "继续操作已取消",
+        "本次暂停操作已取消",
       );
     };
+    return { s, w: s.client, guard };
+  }
+  async function reviewPaused(input: ReviewCommand) {
+    const { s, guard } = pausedSession(input);
+    ensure(
+      supportsReconfigure && typeof input.matched === "boolean",
+      "请核对成交选择",
+    );
+    clearTimeout(timer);
+    busy = true;
+    expectProgress(0);
+    nextCheck = undefined;
+    try {
+      guard();
+      const before = await list(s);
+      guard();
+      const review = planHold(s, before)?.review;
+      ensure(
+        review && review.revision === input.revision && review.t === input.t,
+        "该订单尚不可核对或记录已变化，请刷新后查看最新状态。",
+      );
+      ensure(!review.filled || input.matched, "已有成交记录，不能标为未成交。");
+      // Account comes only from this paused signer. The database rechecks
+      // the latest claim, age and status atomically. Never reserve or resume.
+      await ledger({
+        op: "reconcile",
+        account: s.account,
+        id: review.revision,
+        matched: input.matched,
+      });
+      s.latestLog = undefined;
+      guard();
+      set({
+        step: undefined,
+        ...(state.resting?.t === review.t ? { resting: undefined } : {}),
+        reconciliation: input.matched
+          ? "已手动确认成交，实际份额与金额以平台为准。"
+          : "已手动确认未成交，保留原场次和预留额度。",
+        message: "已记录核对结果，新单仍暂停，正在同步档位。",
+      });
+      const after = await list(s);
+      guard();
+      ensure(
+        after.sequence?.revision === review.revision && !after.sequence.assumed,
+        "订单已变化，请刷新后核对成交和档位。",
+      );
+      updateProgress(after);
+      set({ message: "已核对订单，新单仍暂停。请核对档位和方案后再继续。" });
+    } catch (e) {
+      throw new LocalFailure(
+        message(e, "暂时无法确认核对结果，请刷新并检查订单记录。"),
+      );
+    } finally {
+      busy = false;
+      if (session === s) schedule(s);
+    }
+    return status();
+  }
+  async function resume(input: ContinueCommand) {
+    const { s, w, guard } = pausedSession(input);
+    const plan = confirmedPlan(input);
+    ensure(
+      !plan.gtd || (w.cancelGtd && w.readGtd),
+      "当前交易会话不支持限价挂单",
+    );
     clearTimeout(timer);
     busy = true;
     expectProgress(0);
@@ -1348,24 +1537,11 @@ export function createBackground(
       const log = await list(s);
       guard();
       const seq = log.sequence;
-      ensure(seq && seq.status !== "locked", "请先核对档位");
       if (input.op === "reconfigure") {
-        // A pending checkpoint must remain bound to the ladder that reserved
-        // it. An assumed fill alone cannot authorize a new sizing plan.
-        ensure(
-          !pendingReservation &&
-            state.reservationWarning !== reservationAlert &&
-            (!state.lastOrder || seq.t === state.lastOrder),
-          "请先核对原任务的预留记录与累计额度",
-        );
-        ensure(
-          !s.monitor &&
-            (!s.gtd || s.gtd.done) &&
-            seq.status === "ready" &&
-            !seq.assumed,
-          "原订单仍待核对或结算，请确认成交和档位后再更改方案",
-        );
+        const hold = planHold(s, log);
+        if (hold) throw new LocalFailure(hold.message);
       }
+      ensure(seq && seq.status !== "locked", "请先核对档位");
       prepareWindow(plan, true);
       guard();
       const now = seconds(),
@@ -2972,7 +3148,9 @@ export function createBackground(
             );
             return Response.json(status());
           case "pause":
-            return Response.json(pause(input));
+            return Response.json(await pause(input));
+          case "reviewPaused":
+            return Response.json(await reviewPaused(input));
           case "resume":
           case "reconfigure":
             return Response.json(await resume(input));

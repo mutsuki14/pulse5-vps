@@ -94,15 +94,14 @@ export async function liveLedger(
       // Read totals and the latest rows from one snapshot. The daily total
       // covers all attempts, not just the visible rows.
       const withGtd = db.configureGtd?.(false);
-      const { results } = await db
-        .prepare(
-          `SELECT id,t,side,price,shares,cost,status,order_id AS orderId,venue,mode,step,COALESCE(winner,assumed_winner) AS winner,
+      const select = `SELECT id,t,side,price,shares,cost,status,order_id AS orderId,venue,mode,step,COALESCE(winner,assumed_winner) AS winner,
           ${withGtd ? "g.phase,g.filled,g.paid," : ""}
           (SELECT COALESCE(SUM(cost),0) FROM pulse_live_orders
             WHERE owner=? AND t>=? AND t<?) AS today
         FROM pulse_live_orders ${withGtd ? "LEFT JOIN pulse_gtd g ON g.claim_id=id" : ""}
-        WHERE owner=? ORDER BY t DESC LIMIT 30`,
-        )
+        WHERE owner=?`;
+      const { results } = await db
+        .prepare(select + " ORDER BY t DESC LIMIT 30")
         .bind(owner, start, start + day, owner)
         .all<
           {
@@ -114,6 +113,21 @@ export async function liveLedger(
             paid?: number;
           } & Omit<OrderRow, "step" | "winner">
         >();
+      // A previous wallet's orders can fill the entire visible history.
+      // Look up only this account's latest unresolved claim, never an ID
+      // supplied by the browser. Keep the default display limit unchanged.
+      if (
+        request.includeReview === true &&
+        typeof account === "string" &&
+        sequence?.canReconcile &&
+        !results.some((r) => r.id === sequence.revision)
+      ) {
+        const latest = await db
+          .prepare(select + " AND account=? AND id=?")
+          .bind(owner, start, start + day, owner, account, sequence.revision)
+          .first<(typeof results)[number]>();
+        if (latest) results.push(latest);
+      }
       return respond({
         rows: results.map(
           ({ today, step, winner, phase, filled, paid, ...row }) =>

@@ -46,6 +46,7 @@ import "./sources.css";
 import {
   defaultMode,
   labels,
+  modes,
   slot,
   type Mode,
   type Round,
@@ -76,7 +77,7 @@ const nav = [
   { url: "/history", text: "预测记录", Icon: History },
   { url: "/stats", text: "风险统计", Icon: ShieldCheck },
 ];
-const kinds = ["开局精选提示", "双模型共识通过", "连续错误警戒"];
+const kinds = ["开局信号提示", "双模型共识通过", "连续错误警戒"];
 const descriptions = [
   "所选模式出现新的开局方向时",
   "Gemini 通过原始方向时",
@@ -740,8 +741,8 @@ export default function Home() {
                     : `仅用 ${venueLabel[source]} 的 ${marketPair(source)} 生成本场参考，数据延迟时暂停。支持手动和自动 AI 复核，结果不参与历史统计和通知。`}
               </p>
               <h3>开局筛选</h3>
-              <div className="switchline full">
-                {(["strict", "normal", "base"] as Mode[]).map((m) => (
+              <div className="switchline full mode-options">
+                {modes.map((m) => (
                   <button
                     className={mode === m ? "chosen" : ""}
                     key={m}
@@ -752,11 +753,13 @@ export default function Home() {
                 ))}
               </div>
               <p>
+                {labels[mode]}
+                {mode === defaultMode ? "（默认）" : ""}
                 {mode === "strict"
-                  ? "严选的概率和 |Z| 门槛最高。同向连错时加严，两错起暂停一场。"
+                  ? "的概率和 |Z| 门槛最高。同向连错时加严，两错起暂停一场。"
                   : mode === "normal"
-                    ? "增强按五级门槛平衡筛选强度与频次，两错起暂停一场。"
-                    : "原精选（默认）按连错次数逐级提高概率和 |Z| 门槛，同向时再加严。实盘默认要求每份扣费后净期望至少 2¢。"}
+                    ? "按五级门槛平衡筛选强度与频次，两错起暂停一场。"
+                    : "按连错次数逐级提高概率和 |Z| 门槛，同向时再加严。实盘默认要求每份扣费后净期望至少 2¢。"}
               </p>
               <div className="statline">
                 均线 MA7 / MA25

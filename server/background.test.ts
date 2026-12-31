@@ -2085,6 +2085,10 @@ const go = (state: LocalState) =>
   }) as const;
 const reconfigure = (state: LocalState, plan: LocalPlan) =>
   ({ ...go(state), op: "reconfigure", plan }) as const;
+function reviewPaused(state: LocalState, matched: boolean) {
+  const { t, revision } = state.planHold!.review!;
+  return { ...go(state), op: "reviewPaused", t, revision, matched } as const;
+}
 it("keeps a paused plan awaiting the original account after canceling renewal", async () => {
   const store = runtimeFixture();
   const f = fixture("CA", store);
@@ -3940,7 +3944,100 @@ it("keeps a canceled zero-fill charge against the daily cap after reconfiguring"
   });
   f.engine.stop();
 });
-it("rejects reconfiguration when a settled step still relies on an assumed fill", async () => {
+it("reports a confirmed fill waiting for settlement on the first paused snapshot", async () => {
+  const f = fixture("CA", { ...runtimeFixture(), prewarm: true });
+  await f.start();
+  await advance(12);
+  expect(await orders()).toMatchObject([{ status: "matched", t: first }]);
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.planHold).toMatchObject({ reason: "settlement", t: first });
+  expect(paused.planHold.review).toBeUndefined();
+  f.engine.stop();
+});
+it("allows a paused run to confirm its account's last expired FOK before the new run submits anything", async () => {
+  const previous = fixture();
+  previous.sent.mockRejectedValue(new UnknownExecution());
+  await previous.start();
+  await advance(12);
+  previous.engine.stop();
+  const row = await db
+    .prepare("SELECT id FROM pulse_live_orders")
+    .first<{ id: string }>();
+  await advance(340);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  const f = fixture("CA", { ...runtimeFixture(), prewarm: true });
+  const start = { ...(await f.prepare()), revision: row!.id, step: 2 };
+  expect((await f.handle(start)).status).toBe(200);
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.lastOrder).toBeUndefined();
+  expect(paused.planHold?.review).toMatchObject({
+    t: first,
+    revision: row!.id,
+  });
+  const result = await f.handle(reviewPaused(paused, true));
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({
+    paused: true,
+    step: 2,
+    spent: 0,
+  });
+  expect((await f.status()).planHold).toBeUndefined();
+  expect(await orders()).toMatchObject([
+    { status: "matched", t: first, winner: -1, assumed_winner: null },
+  ]);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+it("retains evidence of a partial fill outside the owner's 30 visible rows", async () => {
+  const previous = gtdFixture();
+  previous.read.mockResolvedValue({ state: "live", filled: 2, paid: 1.2 });
+  await firstGtd(previous);
+  await previous.handle(hold);
+  await advance(340);
+  const revision = (await previous.status()).planHold!.review!.revision;
+  previous.engine.stop();
+  for (let i = 1; i <= 30; i++) {
+    const t = first + i * 300;
+    await db
+      .prepare(
+        `INSERT INTO pulse_live_orders
+      (id,owner,t,side,price,shares,cost,daily,venue,mode,condition_id,status,claimed,account,step)
+      SELECT ?,owner,?,side,price,shares,100,daily,venue,mode,?,'rejected',?,?,step
+      FROM pulse_live_orders WHERE id=?`,
+      )
+      .bind(
+        crypto.randomUUID(),
+        t,
+        quote(t).conditionId,
+        t + 2,
+        "b".repeat(64),
+        revision,
+      )
+      .run();
+  }
+  await advance(30 * 300);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  const f = gtdFixture();
+  const start = { ...(await f.prepare()), revision, step: 2 };
+  expect((await f.handle(start)).status).toBe(200);
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.planHold?.review).toMatchObject({
+    t: first,
+    revision,
+    filled: true,
+  });
+  expect((await f.handle(reviewPaused(paused, false))).status).toBe(409);
+  expect((await f.handle(reviewPaused(paused, true))).status).toBe(200);
+  expect(await f.status()).toMatchObject({
+    paused: true,
+    step: 2,
+    today: 3000,
+    spent: 0,
+  });
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+it("keeps a settled assumption blocked until a single confirmed paused review, retaining the original charge", async () => {
   const f = gtdFixture();
   f.read.mockRejectedValue(new Error("unavailable"));
   f.sent.mockRejectedValue(new UnknownExecution());
@@ -3948,16 +4045,153 @@ it("rejects reconfiguration when a settled step still relies on an assumed fill"
   const paused = await (await f.handle(hold)).json();
   official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
   await advance(340); // include at least one paused ledger poll after settlement
-  expect(await f.status()).toMatchObject({
+  const state = await f.status();
+  expect(state).toMatchObject({
     paused: true,
+    pending: false,
     step: 2,
     resting: { state: "review" },
+    planHold: {
+      reason: "review",
+      review: {
+        t: first,
+        side: 1,
+        filled: false,
+        revision: expect.any(String),
+      },
+    },
   });
-  expect((await f.handle(reconfigure(paused, fixedGtd()))).status).toBe(409);
+  const change = reconfigure(paused, fixedGtd());
+  expect((await f.handle(change)).status).toBe(409);
   expect(f.store.load()).toMatchObject({
     plan: paused.plan,
     pausedAt: paused.pausedAt,
   });
+  const review = reviewPaused(state, false);
+  for (const patch of [
+    { confirmed: false },
+    { session: wallet },
+    { pausedAt: paused.pausedAt - 1 },
+    { revision: crypto.randomUUID() },
+    { t: first - 300 },
+    { matched: "false" },
+  ]) {
+    const invalid = { ...review, ...patch } as typeof review;
+    expect((await f.handle(invalid)).status).toBe(409);
+  }
+  expect(await orders()).toMatchObject([
+    { t: first, status: "unknown", assumed_winner: -1 },
+  ]);
+  const replies = await Promise.all([f.handle(review), f.handle(review)]);
+  expect(replies.map((r) => r.status).sort()).toEqual([200, 409]);
+  const retained = {
+    pausedAt: paused.pausedAt,
+    plan: paused.plan,
+    spent: 526,
+    lastOrder: first,
+  };
+  expect(f.store.load()).toMatchObject(retained);
+  const after = await f.status();
+  expect(after).toMatchObject({ ...retained, paused: true, step: 1, today: 0 });
+  expect(after.planHold).toBeUndefined();
+  expect(await orders()).toMatchObject([
+    { t: first, status: "aborted", cost: 526, assumed_winner: null },
+  ]);
+  expect((await f.handle({ ...review, matched: true })).status).toBe(409);
+  expect(await (await f.handle(change)).json()).toMatchObject({
+    plan: fixedGtd(),
+    first: first + 600,
+    step: 1,
+    spent: 526,
+  });
+  expect(f.signer.connect).toHaveBeenCalledOnce();
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+it("prevents denying a partial GTD fill and still waits for the official result after confirming it", async () => {
+  const f = gtdFixture();
+  f.read.mockResolvedValue({ state: "live", filled: 2, paid: 1.2 });
+  await firstGtd(f);
+  await f.handle(hold);
+  await advance(340);
+  const paused = await f.status();
+  expect(paused.planHold).toMatchObject({
+    reason: "review",
+    review: { t: first, side: 1, filled: true },
+  });
+  expect((await f.handle(reviewPaused(paused, false))).status).toBe(409);
+  const reply = await f.handle(reviewPaused(paused, true));
+  expect(reply.status).toBe(200);
+  expect(await reply.json()).toMatchObject({
+    paused: true,
+    spent: 526,
+    lastOrder: first,
+    planHold: { reason: "settlement" },
+  });
+  const change = reconfigure(paused, fixedGtd());
+  expect((await f.handle(change)).status).toBe(409);
+  expect(await orders()).toMatchObject([
+    { status: "matched", t: first, winner: null },
+  ]);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  await advance(31);
+  expect((await f.status()).planHold).toBeUndefined();
+  expect(await (await f.handle(change)).json()).toMatchObject({
+    plan: fixedGtd(),
+    step: 2,
+    spent: 526,
+    first: first + 600,
+  });
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+it("refuses a paused correction before expiry, during a receipt check or after a newer attempt", async () => {
+  const check = Promise.withResolvers<"review">();
+  const f = fixture(
+    "CA",
+    { ...runtimeFixture(), prewarm: true },
+    {
+      reconcile: () => check.promise,
+    },
+  );
+  f.sent.mockResolvedValue({ status: "submitted", orderId: "pending-order" });
+  await f.start();
+  await advance(12);
+  await f.handle(hold);
+  const row = await db
+    .prepare("SELECT id FROM pulse_live_orders")
+    .first<{ id: string }>();
+  const command = {
+    ...go(await f.status()),
+    op: "reviewPaused",
+    t: first,
+    revision: row!.id,
+    matched: false,
+  } as const;
+  expect((await f.handle(command)).status).toBe(409);
+  await advance(340);
+  expect((await f.status()).planHold?.reason).toBe("receipt");
+  expect((await f.handle(command)).status).toBe(409);
+  check.resolve("review");
+  await advance(0); // The watcher should refresh the hold before the next poll.
+  expect(reviewPaused(await f.status(), false)).toEqual(command);
+  // A second writer advances the account after the confirmation was opened.
+  await db
+    .prepare(
+      `INSERT INTO pulse_live_orders
+     (id,owner,t,side,price,shares,cost,daily,venue,mode,condition_id,status,claimed,account,step)
+     SELECT ?,owner,t+300,side,price,shares,cost,daily,venue,mode,?,'reserved',claimed+300,account,step
+     FROM pulse_live_orders WHERE id=?`,
+    )
+    .bind(crypto.randomUUID(), quote(first + 300).conditionId, row!.id)
+    .run();
+  expect((await f.handle(command)).status).toBe(409);
+  expect(await orders()).toMatchObject([
+    { t: first, status: "submitted" },
+    { t: first + 300, status: "reserved" },
+  ]);
+  expect((await f.status()).paused).toBe(true);
+  expect(f.sent).toHaveBeenCalledOnce();
   f.engine.stop();
 });
 it("requires cancellation and official settlement before resizing, retaining the slot, step and spent budget", async () => {
@@ -3967,11 +4201,17 @@ it("requires cancellation and official settlement before resizing, retaining the
   const paused = await (await f.handle(hold)).json();
   const next = { ...plan(), total, mode: "base" as const };
   const change = reconfigure(paused, next);
+  expect(paused.planHold).toMatchObject({ reason: "cancel", t: first });
   expect((await f.handle(change)).status).toBe(409);
   f.read.mockResolvedValue({ state: "closed", filled: 2, paid: 1.2 });
   await advance(4);
-  expect((await f.status()).resting?.state).toBe("closed");
-  expect((await f.handle(change)).status).toBe(409);
+  expect(await f.status()).toMatchObject({
+    resting: { state: "closed" },
+    planHold: { reason: "settlement", t: first },
+  });
+  const settling = await f.handle(change);
+  expect(settling.status).toBe(409);
+  expect((await settling.json()).error).toContain("结算");
   official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
   await advance(300);
   // The new step-2 principal alone would exceed the remaining 474 cents.

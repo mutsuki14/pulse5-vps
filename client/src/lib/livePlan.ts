@@ -5,6 +5,7 @@ import {
   cents,
   gtdSize,
   principalFor,
+  resolveEvGate,
   validateBook,
   type Ledger,
   type Sequence,
@@ -43,6 +44,27 @@ export function sameSizing(a: Sizing, b: Sizing) {
   return (
     JSON.stringify(a.stakes) === JSON.stringify(b.stakes) &&
     JSON.stringify(a.shareSteps) === JSON.stringify(b.shareSteps)
+  );
+}
+
+// Compare effective settings, including options not exposed by the editor.
+// Older saved plans omit default flags and the default EV threshold.
+export function samePlan(a: LocalPlan, b: LocalPlan) {
+  const gateA = resolveEvGate(a.evGate),
+    gateB = resolveEvGate(b.evGate);
+  return (
+    sameSizing(a, b) &&
+    a.mode === b.mode &&
+    a.source === b.source &&
+    a.daily === b.daily &&
+    a.total === b.total &&
+    a.limit === b.limit &&
+    !!a.gtd === !!b.gtd &&
+    !!a.earlyCompare === !!b.earlyCompare &&
+    a.late?.min === b.late?.min &&
+    a.late?.until === b.late?.until &&
+    gateA.enabled === gateB.enabled &&
+    gateA.minNetEv === gateB.minNetEv
   );
 }
 

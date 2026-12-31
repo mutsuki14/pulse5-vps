@@ -12,7 +12,7 @@ import {
   Fingerprint,
   Radio,
 } from "lucide-react";
-import { slot, labels, type Direction } from "@shared/pulse";
+import { slot, labels, legacyLabels, type Direction } from "@shared/pulse";
 import { reviewLabel, marketPair, type Source } from "@shared/api";
 import type { LiveBook } from "@shared/live-market";
 import {
@@ -1759,8 +1759,9 @@ export default function Trading({
               </div>
               <div>
                 <small>
-                  {!round || round.version === "2.0.0" ? "V2.0" : "V3.2"} ·{" "}
-                  {labels[mode]}
+                  {!round || round.version === "2.0.0"
+                    ? `V2.0 · ${labels[mode]}`
+                    : `旧版 V3.2 · ${legacyLabels[mode]}`}
                 </small>
                 <b>
                   <Side value={round?.picks[mode]?.side} />

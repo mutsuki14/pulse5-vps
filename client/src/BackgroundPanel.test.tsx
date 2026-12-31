@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BackgroundPanel } from "./BackgroundPanel";
+import { SignalFields } from "./TradingFields";
+import { ModeSelect } from "./ui";
 import { EntryWindow, entryDraft, readEntry } from "./EntryWindow";
 import { localCommand, useBackground } from "./lib/localBackground";
 import { pairKey } from "./lib/walletMemory";
@@ -19,6 +21,28 @@ const html = (state?: LocalState, failed = false) =>
     <BackgroundPanel state={state} failed={failed} stop={async () => {}} />,
   );
 afterEach(() => vi.unstubAllGlobals());
+it("keeps saved mode IDs and uses V2 names in the dashboard and live selectors", () => {
+  for (const [mode, name] of [
+    ["strict", "严选·防连错"],
+    ["normal", "增强·低连错"],
+    ["base", "精选·稳健"],
+  ] as const) {
+    const props = { mode, setMode: vi.fn() };
+    const selected = `<option value="${mode}" selected="">${name}</option>`;
+    const dashboard = renderToStaticMarkup(<ModeSelect {...props} />);
+    const live = renderToStaticMarkup(
+      <SignalFields
+        {...props}
+        source="gate"
+        setSource={vi.fn()}
+        disabled={false}
+      />,
+    );
+    expect(dashboard).toContain(`<span>${name}</span>`);
+    expect(dashboard).toContain(selected);
+    expect(live).toContain(selected);
+  }
+});
 it("displays the fixed plan on reopening, even without a browser wallet", () => {
   const view = html({
     ...idle,
@@ -36,7 +60,7 @@ it("displays the fixed plan on reopening, even without a browser wallet", () => 
   for (const text of [
     "运行中",
     "Gate.io",
-    "原精选",
+    "精选·稳健",
     "$4.25",
     "停止后台",
     "可关闭浏览器",
@@ -86,12 +110,12 @@ it("shows each opening independently of the order log with the actual venue and 
     "开局诊断 · 最近 2 场 · UTC+8",
     "12-29 10:00",
     "核验 8 轮 · 末次 +52 秒",
-    "Coinbase · 增强",
+    "Coinbase · 增强·低连错",
     "看跌",
     "已跳过",
     "限价内卖盘深度不足",
     "12-29 09:55",
-    "配置来源 Gate.io · 原精选",
+    "配置来源 Gate.io · 精选·稳健",
     "已尝试",
     "预留后未发送",
     "不代表订单已发送或成交",

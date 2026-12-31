@@ -291,6 +291,46 @@ it("requires an explicitly approved GTD plan and atomically binds the metadata t
   expect((await list()).rows[0].resting.shares).toBe(8.33);
 });
 
+it("never erases a known partial GTD fill during a late manual review", async () => {
+  db.configureGtd(true);
+  const plan = { gtd: true as const, limit: 6000, stakes: Array(8).fill(500) };
+  const account = "b".repeat(64);
+  const reply = await liveLedger(
+    db,
+    "alice",
+    {
+      ...valid,
+      ...plan,
+      account,
+      step: 1,
+      revision: "",
+      assetId: "111",
+      price: 0.6,
+      shares: 8.33,
+      automated: true,
+      requireAI: false,
+      cost: 526,
+      daily: 2000,
+    },
+    t + 2,
+    plan,
+  );
+  const { id } = await reply.json();
+  const review = { op: "reconcile", account, id, matched: false };
+  await db
+    .prepare(
+      "UPDATE pulse_gtd SET phase='review',filled=2,paid=1.2 WHERE claim_id=?",
+    )
+    .bind(id)
+    .run();
+  expect((await send(review, t + 301)).status).toBe(409);
+  expect((await send({ ...review, matched: true }, t + 301)).ok).toBe(true);
+  expect(await list(t + 301)).toMatchObject({
+    today: 526,
+    rows: [{ id, status: "matched", resting: { filled: 2, paid: 1.2 } }],
+  });
+});
+
 it("only claims a fixed share order against the matching authorized GTD ladder and USD budget", async () => {
   db.configureGtd(true);
   const plan = {

@@ -1,12 +1,18 @@
 export const modes = ["strict", "normal", "base"] as const;
 export type Mode = (typeof modes)[number];
 export const defaultMode: Mode = "base";
-export const labels = { strict: "严选", normal: "增强", base: "原精选" };
-export const v2Labels = {
+export const legacyLabels: ByMode<string> = {
+  strict: "严选",
+  normal: "增强",
+  base: "原精选",
+};
+export const v2Labels: ByMode<string> = {
   strict: "严选·防连错",
   normal: "增强·低连错",
   base: "精选·稳健",
 };
+// Keep persisted mode keys stable across the dashboard and running plans.
+export const labels = v2Labels;
 export type Direction = 1 | -1;
 export type Signal = Direction | 0;
 export type ByMode<T> = Record<Mode, T>;

@@ -134,11 +134,18 @@ export async function updateSequence(
   const guard = reset
     ? `step=8 AND cycle_after_eight IS NULL AND ${outcome}=-side`
     : "status IN ('reserved','submitted','unknown')";
+  // A partial fill is a trade. Recheck persisted evidence in the same
+  // statement, even if it arrived after the review screen was displayed.
+  const noFill =
+    action === "aborted" && db.configureGtd?.(false)
+      ? `AND NOT EXISTS (SELECT 1 FROM pulse_gtd g
+           WHERE g.claim_id=pulse_live_orders.id AND (g.filled>0 OR g.paid>0))`
+      : "";
   const result = await db
     .prepare(
       `UPDATE pulse_live_orders SET ${update}
     WHERE id=? AND id=(SELECT id ${latest}) AND t+300<=?
-    AND ${resetTime} IS NULL AND ${guard}`,
+    AND ${resetTime} IS NULL AND ${guard} ${noFill}`,
     )
     .bind(reset ? now : action, now, id, owner, account, now)
     .run();

@@ -32,6 +32,7 @@ function hasCounts(row: RunCounts | null) {
 
 export const onDevice = () =>
   !!document.querySelector("meta[name=pulse-private]");
+export class BackgroundConflict extends Error {}
 export async function localCommand<T extends LocalCommand>(
   body: T,
 ): Promise<
@@ -54,7 +55,9 @@ export async function localCommand<T extends LocalCommand>(
     signal: AbortSignal.timeout(
       body.op === "start"
         ? 95000
-        : body.op === "resume" || body.op === "reconfigure"
+        : body.op === "resume" ||
+            body.op === "reconfigure" ||
+            body.op === "reviewPaused"
           ? 45000
           : 15000,
     ),
@@ -67,6 +70,8 @@ export async function localCommand<T extends LocalCommand>(
         : "本机登录已过期，请在终端输入 O 并按回车重新打开。",
     );
   const data = await res?.json().catch(() => null);
+  if (res?.status === 409 && typeof data?.error === "string" && data.error)
+    throw new BackgroundConflict(data.error);
   if (!data || !res?.ok)
     throw Error(
       data?.error ||

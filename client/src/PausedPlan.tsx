@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { LocalPlan, LocalState } from "@shared/background";
+import type { LocalPlan, LocalState, PlanHold } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { badLimits, badSizing, cents, principalFor } from "@shared/live-order";
@@ -11,11 +11,115 @@ import {
   entrySummary,
   readEntry,
 } from "./EntryWindow";
-import { num } from "./ui";
+import { samePlan } from "./lib/livePlan";
+import { dateTime, num, Side } from "./ui";
 
 const money = (n: number) => "$" + num(n / 100);
 const field = (n: number) => String(n / 100);
 const empty = () => Array<string>(8).fill("");
+
+type Review = NonNullable<PlanHold["review"]>;
+
+// The parent keys this form by pause and order. A different order must
+// never inherit the user's choice, even when the session is unchanged.
+export function PausedOrderReview({
+  order,
+  wallet,
+  disabled,
+  submit,
+}: {
+  order: Review;
+  wallet?: string;
+  disabled: boolean;
+  submit: (matched: boolean) => void;
+}) {
+  const [choice, setChoice] = useState<boolean | null>(null);
+  const [checked, setChecked] = useState(false);
+  return (
+    <div role="group" aria-label="核对上笔订单">
+      <p>
+        {wallet && wallet + " · "}
+        {dateTime(order.t)} UTC+8 · <Side value={order.side} />
+      </p>
+      <p>
+        请在{" "}
+        <a
+          href="https://polymarket.com/portfolio"
+          target="_blank"
+          rel="noreferrer"
+        >
+          Polymarket 持仓
+        </a>
+        核对本场订单和实际成交。部分成交也选「已成交」。
+        {order.filled && "已记录部分或全部成交，不能标记未成交。"}
+        更新只影响成交记录和档位，不撤单、不退还预留额度，也不会恢复实盘。
+      </p>
+      {choice === null ? (
+        <div className="pm-run-actions">
+          <button
+            type="button"
+            className="pm-button alt"
+            disabled={disabled}
+            onClick={() => setChoice(true)}
+          >
+            已成交
+          </button>
+          <button
+            type="button"
+            className="pm-button alt"
+            disabled={disabled || order.filled}
+            onClick={() => setChoice(false)}
+          >
+            未成交
+          </button>
+        </div>
+      ) : (
+        <>
+          <p>
+            {choice
+              ? "标记已成交，按官方结算确定下一档。"
+              : "标记未成交，沿用下单前档位。"}
+          </p>
+          <label className="pm-check">
+            <input
+              type="checkbox"
+              checked={checked}
+              disabled={disabled}
+              onChange={(e) => setChecked(e.target.checked)}
+            />
+            {choice ? "已在平台确认成交" : "已在平台确认零成交"}
+          </label>
+          <div className="pm-run-actions">
+            <button
+              type="button"
+              className="pm-text"
+              disabled={disabled}
+              onClick={() => {
+                setChoice(null);
+                setChecked(false);
+              }}
+            >
+              取消核对
+            </button>
+            <button
+              type="button"
+              className="pm-button"
+              disabled={disabled || !checked || (!choice && order.filled)}
+              onClick={() => {
+                if (disabled || !checked || (!choice && order.filled)) return;
+                setChoice(null);
+                setChecked(false);
+                submit(choice);
+              }}
+            >
+              确认更新成交记录
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 // A paused task may have been created in another browser. Start from the
 // confirmed plan, never the workbench drafts or a newly selected preset.
@@ -72,6 +176,8 @@ export function PausedPlan({
       badSizing(plan, total) &&
       "每档本金不得超过原累计上限") ||
     error;
+  const changed = !samePlan(original, plan);
+  const held = changed && !!state.planHold;
   const caps =
     !issue && fixed
       ? shares.map((_, i) => principalFor(plan, i + 1))
@@ -83,7 +189,12 @@ export function PausedPlan({
       aria-label="调整暂停中的实盘方案"
     >
       <strong>
-        {review ? "确认新方案" : "调整方案 · 保留授权"} · {state.walletLabel}
+        {review
+          ? changed
+            ? "确认新方案"
+            : "确认原方案"
+          : "调整方案 · 保留授权"}{" "}
+        · {state.walletLabel}
       </strong>
       <p>
         每日上限 {money(daily)}
@@ -162,6 +273,16 @@ export function PausedPlan({
           {issue}
         </p>
       )}
+      {held && (
+        <p className="pm-meta" role="status">
+          本页保留草稿，待上方订单核对完成后再确认新方案。
+        </p>
+      )}
+      {review && !changed && state.planHold && (
+        <p className="pm-meta">
+          本次未更改方案。继续执行不会确认成交，回执不明时档位暂按已成交计算。
+        </p>
+      )}
       <div className="pm-run-actions">
         <button type="button" className="pm-text" onClick={cancel}>
           取消调整
@@ -179,14 +300,18 @@ export function PausedPlan({
         <button
           type="button"
           className="pm-button"
-          disabled={disabled || !!issue}
+          disabled={disabled || !!issue || (review && held)}
           onClick={() => {
-            if (disabled || issue) return;
+            if (disabled || issue || (review && held)) return;
             if (review) submit(plan);
             else setReview(true);
           }}
         >
-          {review ? "确认新方案并继续实盘" : "核对新方案"}
+          {review
+            ? changed
+              ? "确认新方案并继续实盘"
+              : "确认按原方案继续实盘"
+            : "核对方案"}
         </button>
       </div>
     </div>

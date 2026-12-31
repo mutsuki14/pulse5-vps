@@ -1315,6 +1315,9 @@ tbody tr:hover .more {
   flex: 1;
   padding: 9px 12px;
 }
+.switchline.full.mode-options button {
+  padding-inline: 3px;
+}
 .datum {
   font-size: 14px;
   color: var(--sub);

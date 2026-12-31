@@ -77,7 +77,7 @@ export function ModeSelect({
 }) {
   return (
     <label className="mode">
-      <span>{labels[mode]}模式</span>
+      <span>{labels[mode]}</span>
       <ChevronDown size={15} />
       <select
         aria-label="选择开局模式"
@@ -86,7 +86,7 @@ export function ModeSelect({
       >
         {modes.map(k => (
           <option key={k} value={k}>
-            {labels[k]}模式
+            {labels[k]}
           </option>
         ))}
       </select>

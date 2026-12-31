@@ -18,6 +18,7 @@ import { market } from "./lib/market";
 import { marketPair, quoteCurrency, venueLabel, type Venue } from "@shared/api";
 import {
   labels,
+  legacyLabels,
   legacyNames,
   modeRules,
   names,
@@ -498,7 +499,7 @@ export function Detail({
       </div>
       <div className="detailgrid">
         <div>
-          开局 · {labels[mode]}
+          {r.version === "2.0.0" ? labels[mode] : `旧版 · ${legacyLabels[mode]}`}
           <Side value={p.side} />
         </div>
         <div>
@@ -600,8 +601,8 @@ export function Detail({
         </p>
       ) : (
         <p>
-          开局前代理连错 {p.prior} 次。|Z| = {num(Math.abs(r.z), 4)}，原精选要求
-          ≥ 0.230。
+          旧版开局前代理连错 {p.prior} 次。|Z| = {num(Math.abs(r.z), 4)}，
+          {legacyLabels.base}要求 ≥ 0.230。
           {mode !== "base"
             ? `多因子分 ${num(r.score, 4)}，本场要求 ≥ ${num(p.need, 4)}。`
             : ""}
@@ -651,9 +652,9 @@ export function About({ mode }: { mode: Mode }) {
       <h3>V2.0 五级门槛 · 模型概率 / |Z|</h3>
       <div className="levelrow">
         <span>连错</span>
-        <span>原精选</span>
-        <span>增强</span>
-        <span>严选</span>
+        <span>{labels.base}</span>
+        <span>{labels.normal}</span>
+        <span>{labels.strict}</span>
       </div>
       {[0, 1, 2, 3, 4].map((i) => (
         <div className="levelrow" key={i}>
@@ -671,8 +672,9 @@ export function About({ mode }: { mode: Mode }) {
       ))}
       <p>
         三种模式都使用 9 项开局特征。模型给出估计概率，实际命中率会有差异。
-        与上次失误同向时，原精选再提高 0.8 个百分点，增强和严选再提高 1 个百分点。
-        增强和严选连错两次及以上后跳过紧接的一场。方向冲突、|Z| 超过 1.20 或反向影线过长时观望。
+        与上次失误同向时，{labels.base}的概率门槛再提高 0.8 个百分点。
+        {labels.normal}和{labels.strict}再提高 1 个百分点，并在连错两次及以上后跳过紧接的一场。
+        方向冲突、|Z| 超过 1.20 或反向影线过长时观望。
       </p>
       <p>
         新版实盘默认要求每份扣费后净期望至少 2¢（EV-Gate）。

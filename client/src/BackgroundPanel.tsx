@@ -1,8 +1,8 @@
 import { onVps, vpsStop, publicVps } from "./lib/vps";
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { CircleStop, Monitor, Radio } from "lucide-react";
 import type { LocalPlan, LocalState, OpeningCheck } from "@shared/background";
-import { PausedPlan } from "./PausedPlan";
+import { PausedOrderReview, PausedPlan } from "./PausedPlan";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
 import { clock, dateTime, num, pct, Side } from "./ui";
@@ -14,8 +14,12 @@ import {
   OpeningTimeline,
   SystemHealth,
 } from "./ExecutionDashboard";
-import { isRunning, localCommand } from "./lib/localBackground";
-import { sameSizing } from "./lib/livePlan";
+import {
+  BackgroundConflict,
+  isRunning,
+  localCommand,
+} from "./lib/localBackground";
+import { samePlan } from "./lib/livePlan";
 import {
   EarlyOption,
   EntryWindow,
@@ -145,7 +149,9 @@ export function BackgroundPanel({
 }) {
   const vps = onVps();
   const [busy, setBusy] = useState(false);
-  const [switching, setSwitching] = useState<"pause" | "resume" | null>(null);
+  const [switching, setSwitching] = useState<
+    "pause" | "resume" | "review" | null
+  >(null);
   const [confirmation, setConfirmation] = useState("");
   const [adjusting, setAdjusting] = useState("");
   const [entry, setEntry] = useState(entryDraft);
@@ -171,6 +177,13 @@ export function BackgroundPanel({
   const pauseKey =
     canChange && paused ? state.session + "/" + state.pausedAt : "";
   const confirming = !!pauseKey && confirmation === pauseKey;
+  const hold = pauseKey ? state?.planHold : undefined;
+  const review = hold?.review;
+  // A conflict can race the status poll. Once the dashboard shows the
+  // live reason, do not leave its old copy behind after settlement.
+  useEffect(() => {
+    if (hold?.message && switchError === hold.message) setSwitchError("");
+  }, [hold?.message, switchError]);
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
   const supportsGtd = vps && state?.supportsGtd === true;
   const canAdjust = supportsGtd && state?.supportsReconfigure === true;
@@ -191,71 +204,27 @@ export function BackgroundPanel({
     fixedShares && (!gtd || state?.supportsFixedShares !== true);
   const blocked = !!entryError || (gtd && !supportsGtd) || shareIssue;
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
-  async function change(revised?: LocalPlan) {
-    if (!state?.session || !canChange || changingDisabled) return;
-    if (!!revised !== editing) return;
-    if (paused && !confirming && !revised) {
-      setEntry(entryDraft(p?.late));
-      setGtd(vps && p?.gtd === true);
-      setEarlyCompare(vps && p?.earlyCompare === true);
-      setConfirmation(pauseKey);
-      return;
-    }
-    if (paused && !revised && blocked) return;
-    setConfirmation("");
+  const editedOptions =
+    edited || modeChanged || (vps && earlyCompare !== !!p?.earlyCompare);
+  async function perform(
+    action: NonNullable<typeof switching>,
+    label: string,
+    run: () => Promise<void>,
+  ) {
     setSwitchError("");
-    setSwitching(paused ? "resume" : "pause");
+    setSwitching(action);
     try {
-      const reply = await localCommand(
-        revised
-          ? {
-              op: "reconfigure",
-              session: state.session,
-              pausedAt: state.pausedAt!,
-              confirmed: true,
-              plan: revised,
-            }
-          : paused
-            ? {
-                op: "resume",
-                confirmed: true,
-                session: state.session,
-                pausedAt: state.pausedAt!,
-                ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
-                ...(edited ? { late: late ?? null } : {}),
-                ...(modeChanged ? { gtd } : {}),
-                ...(vps && earlyCompare !== !!p?.earlyCompare
-                  ? { earlyCompare }
-                  : {}),
-              }
-            : { op: "pause", session: state.session },
-      );
-      const expected = revised ?? { ...p, gtd, earlyCompare, late };
-      if (
-        reply.phase !== "running" ||
-        !!reply.paused !== !paused ||
-        reply.session !== state.session ||
-        (paused &&
-          (!reply.plan ||
-            !sameSizing(reply.plan, expected) ||
-            reply.plan.mode !== expected.mode ||
-            reply.plan.source !== expected.source ||
-            reply.plan.daily !== expected.daily ||
-            reply.plan.total !== expected.total ||
-            reply.plan.limit !== expected.limit ||
-            (vps && !!reply.plan.earlyCompare !== !!expected.earlyCompare) ||
-            (vps && !!reply.plan.gtd !== !!expected.gtd) ||
-            reply.plan.late?.min !== expected.late?.min ||
-            reply.plan.late?.until !== expected.late?.until))
-      )
-        throw Error("unconfirmed");
-      setAdjusting("");
+      await run();
     } catch (cause) {
       const detail =
         cause instanceof Error && /[\u4e00-\u9fff]/.test(cause.message)
           ? cause.message
           : "请核对后台最新状态及订单记录。";
-      setSwitchError((paused ? "继续执行" : "暂停") + "未确认。" + detail);
+      setSwitchError(
+        cause instanceof BackgroundConflict
+          ? detail
+          : label + "结果未确认。" + detail,
+      );
     } finally {
       try {
         await refresh?.();
@@ -264,6 +233,101 @@ export function BackgroundPanel({
       }
       setSwitching(null);
     }
+  }
+  async function reviewOrder(matched: boolean) {
+    if (
+      !state?.session ||
+      !state.pausedAt ||
+      !pauseKey ||
+      confirming ||
+      changingDisabled ||
+      !review ||
+      (review.filled && !matched)
+    )
+      return;
+    const { session, pausedAt } = state;
+    await perform("review", "订单核对", async () => {
+      const reply = await localCommand({
+        op: "reviewPaused",
+        session,
+        pausedAt,
+        confirmed: true,
+        revision: review.revision,
+        t: review.t,
+        matched,
+      });
+      if (
+        reply.phase !== "running" ||
+        !reply.paused ||
+        reply.session !== session ||
+        reply.pausedAt !== pausedAt ||
+        reply.planHold?.review?.revision === review.revision
+      )
+        throw Error("unconfirmed");
+    });
+  }
+  async function change(revised?: LocalPlan) {
+    if (!state?.session || !canChange || changingDisabled) return;
+    if (revised && (!editing || confirming)) return;
+    if (paused && !confirming && !revised) {
+      setSwitchError("");
+      setEntry(entryDraft(p?.late));
+      setGtd(vps && p?.gtd === true);
+      setEarlyCompare(vps && p?.earlyCompare === true);
+      setConfirmation(pauseKey);
+      return;
+    }
+    if (paused && !revised && (blocked || (hold && editedOptions))) return;
+    const expected: LocalPlan = revised ?? {
+      ...p,
+      gtd: (vps ? gtd : p.gtd) || undefined,
+      earlyCompare: (vps ? earlyCompare : p.earlyCompare) || undefined,
+      late,
+    };
+    const reconfigure = revised && !samePlan(revised, p);
+    if (reconfigure && hold) return;
+    const { session } = state;
+    setConfirmation("");
+    await perform(
+      paused ? "resume" : "pause",
+      reconfigure ? "应用新方案" : paused ? "继续执行" : "暂停",
+      async () => {
+        const reply = await localCommand(
+          reconfigure
+            ? {
+                op: "reconfigure",
+                session,
+                pausedAt: state.pausedAt!,
+                confirmed: true,
+                plan: expected,
+              }
+            : paused
+              ? {
+                  op: "resume",
+                  confirmed: true,
+                  session,
+                  pausedAt: state.pausedAt!,
+                  ...(p.shareSteps ? { shareSteps: p.shareSteps } : {}),
+                  // An unchanged editor submission must not copy options
+                  // from a separate, possibly cancelled, resume form.
+                  ...(!revised && edited ? { late: late ?? null } : {}),
+                  ...(!revised && modeChanged ? { gtd } : {}),
+                  ...(!revised && vps && earlyCompare !== !!p?.earlyCompare
+                    ? { earlyCompare }
+                    : {}),
+                }
+              : { op: "pause", session },
+        );
+        if (
+          reply.phase !== "running" ||
+          !!reply.paused !== !paused ||
+          reply.session !== session ||
+          (paused && (!reply.plan || !samePlan(reply.plan, expected)))
+        )
+          throw Error("unconfirmed");
+        setAdjusting("");
+      },
+    );
   }
   async function halt() {
     if (busy) return;
@@ -296,7 +360,7 @@ export function BackgroundPanel({
           {vps ? "VPS 自动执行" : "本机后台 · 持续运行"}
         </h2>
         <div className="pm-run-actions">
-          {canChange && !confirming && !editing && (
+          {canChange && !confirming && (!editing || hold) && (
             <button
               type="button"
               className="pm-button alt"
@@ -309,11 +373,13 @@ export function BackgroundPanel({
                   ? "正在核验"
                   : paused && state?.pending
                     ? "等待核验"
-                    : paused
-                      ? "继续执行"
-                      : canAdjust
-                        ? "暂停新单 · 保留授权"
-                        : "暂停新单"}
+                    : hold
+                      ? "按原方案继续"
+                      : paused
+                        ? "继续执行"
+                        : canAdjust
+                          ? "暂停新单 · 保留授权"
+                          : "暂停新单"}
             </button>
           )}
           {canAdjust && pauseKey && !editing && !confirming && (
@@ -350,19 +416,51 @@ export function BackgroundPanel({
             "取消准备会保留原任务与已用额度。"}
         </p>
       )}
-      {editing && state && p && (
-        <PausedPlan
-          key={pauseKey}
-          state={state}
-          original={p}
-          disabled={changingDisabled}
-          cancel={() => {
-            if (!switching) setAdjusting("");
-          }}
-          submit={change}
-        />
+      {hold && (
+        <div className="pm-step-state waiting pm-continue pm-adjust">
+          <strong>
+            {hold.reason === "settlement"
+              ? "等待官方结算"
+              : "调整方案前需核对原订单"}
+            {hold.t && !review && " · " + dateTime(hold.t) + " UTC+8"}
+          </strong>
+          <p role="status">{hold.message}</p>
+          {review && !confirming && (
+            <PausedOrderReview
+              key={[
+                pauseKey,
+                review.revision,
+                review.t,
+                review.side,
+                review.filled,
+              ].join("/")}
+              order={review}
+              wallet={state?.walletLabel}
+              disabled={changingDisabled}
+              submit={reviewOrder}
+            />
+          )}
+          {switching === "review" && <p role="status">正在更新成交记录…</p>}
+        </div>
       )}
-      {canAdjust && canChange && !editing && !confirming && (
+      {editing && state && p && (
+        <div hidden={confirming}>
+          <PausedPlan
+            key={pauseKey}
+            state={state}
+            original={p}
+            disabled={changingDisabled}
+            cancel={() => {
+              if (!switching) {
+                setSwitchError("");
+                setAdjusting("");
+              }
+            }}
+            submit={change}
+          />
+        </div>
+      )}
+      {canAdjust && canChange && !hold && !editing && !confirming && (
         <p className="pm-meta">
           {paused
             ? "当前已暂停。可直接继续，或调整信号、八档和最高买价。授权有效时无需重新填写 API 密钥。"
@@ -376,6 +474,14 @@ export function BackgroundPanel({
           aria-label="确认继续实盘"
         >
           <strong>确认继续使用 {state.walletLabel} 的实盘任务？</strong>
+          {editing && <p>将按原方案继续，不应用本次调整。取消可返回草稿。</p>}
+          {hold && (
+            <p>
+              {editedOptions
+                ? "核对期间无法应用改动，请取消后重新选择原方案。"
+                : "继续执行不会确认成交。回执不明时，档位暂按已成交计算。"}
+            </p>
+          )}
           <p>
             {p.source === "auto" ? "自动选择" : reviewLabel[p.source]} ·{" "}
             {labels[p.mode]} · 最高买价 {p.limit / 100}¢ · 每日上限{" "}
@@ -397,7 +503,7 @@ export function BackgroundPanel({
             draft={entry}
             onChange={setEntry}
             limit={p.limit}
-            disabled={busy || !!switching}
+            disabled={busy || !!switching || !!hold || editing}
             gtd={gtd}
             fixedShares={fixedShares}
             supportsGtd={supportsGtd}
@@ -406,7 +512,7 @@ export function BackgroundPanel({
           {vps && (
             <EarlyOption
               checked={earlyCompare}
-              disabled={busy || !!switching}
+              disabled={busy || !!switching || !!hold || editing}
               onChange={setEarlyCompare}
             />
           )}
@@ -431,7 +537,9 @@ export function BackgroundPanel({
             <button
               type="button"
               className="pm-button"
-              disabled={changingDisabled || blocked}
+              disabled={
+                changingDisabled || blocked || (!!hold && editedOptions)
+              }
               onClick={() => change()}
             >
               {gtd ? "确认限价挂单并继续实盘" : "确认继续实盘"}
