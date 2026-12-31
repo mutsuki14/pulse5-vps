@@ -81,11 +81,57 @@ test("opening an old ledger never opts in, even after a restart", async (t) => {
   for (let i = 0; i < 2; i++) {
     db = reopen();
     assert.equal(await db.configureLateEntry(false), false);
+    assert.equal(db.configurePreOpen(false), false);
     assert.equal(await version(db), schema);
     await assert.rejects(claim(db, 1, 55), /CHECK constraint failed/);
+    await assert.rejects(claim(db, 1, -2), /CHECK constraint failed/);
     assert.equal((await rows(db)).length, 1);
   }
 });
+
+for (const [firstWindow, secondWindow, age] of [
+  ["configurePreOpen", "configureLateEntry", -2],
+  ["configureLateEntry", "configurePreOpen", 60],
+]) {
+  test(
+    firstWindow +
+      " then " +
+      secondWindow +
+      " retains both windows across restarts",
+    async (t) => {
+      const reopen = fixture(t);
+      let db = reopen();
+      await claim(db, 0, 2, manual);
+      const keys = await indexes(db);
+      assert.equal(db[firstWindow](true), true);
+      assert.equal(db[secondWindow](false), false);
+      await claim(db, 1, age);
+      const before = await rows(db);
+      db = reopen();
+      assert.equal(db[secondWindow](true), true);
+      const schema = await version(db);
+      db = reopen();
+      for (const option of [firstWindow, secondWindow]) {
+        assert.equal(db[option](false), true);
+        assert.equal(db[option](true), true);
+      }
+      assert.equal(await version(db), schema);
+      assert.deepEqual(await rows(db), before);
+      assert.deepEqual(await indexes(db), keys);
+      for (const invalid of [-4, -1.5, 0, 1, 180])
+        await assert.rejects(claim(db, 2, invalid), /CHECK constraint failed/);
+      await assert.rejects(claim(db, 2, -2, manual), /CHECK constraint failed/);
+      await claim(db, 2, -3);
+      await assert.rejects(claim(db, 2, 2), /UNIQUE constraint failed/);
+      await claim(db, 3, -1);
+      await claim(db, 4, 179);
+      assert.equal(
+        (await db.prepare("PRAGMA integrity_check").first()).integrity_check,
+        "ok",
+      );
+    },
+  );
+}
 
 test("an explicit upgrade preserves receipts, constraints, indexes and real late claim times", async (t) => {
   const reopen = fixture(t);
@@ -165,6 +211,10 @@ for (const [name, sql] of [
     const schema = await version(db);
     assert.throws(
       () => db.configureLateEntry(true),
+      /Unsupported local order schema/,
+    );
+    assert.throws(
+      () => db.configurePreOpen(true),
       /Unsupported local order schema/,
     );
     db = reopen();

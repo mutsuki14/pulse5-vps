@@ -2,12 +2,19 @@ import { useState } from "react";
 import type { LocalPlan, LocalState, PlanHold } from "@shared/background";
 import { labels } from "@shared/pulse";
 import { reviewLabel } from "@shared/api";
-import { badLimits, badSizing, cents, principalFor } from "@shared/live-order";
+import {
+  badLimits,
+  badSizing,
+  cents,
+  principalFor,
+  type PreOpenPlan,
+} from "@shared/live-order";
 import { CashInput, LadderFields, SignalFields } from "./TradingFields";
 import {
   EarlyOption,
   EntryWindow,
   HybridTerms,
+  PreOpenTerms,
   entryDraft,
   entrySummary,
   readEntry,
@@ -150,12 +157,17 @@ export function PausedPlan({
   const [entry, setEntry] = useState(() => entryDraft(original.late));
   const [useGtd, setGtd] = useState(!!original.gtd);
   const [useHybrid, setHybrid] = useState(!!original.hybrid);
+  const [usePreOpen, setPreOpen] = useState<PreOpenPlan | undefined>(
+    original.preOpen ? { ...original.preOpen } : undefined,
+  );
   const [early, setEarly] = useState(!!original.earlyCompare);
   const [review, setReview] = useState(false);
   const gtd = fixed || useGtd;
-  const hybrid = !fixed && !gtd && useHybrid;
+  const preOpen =
+    !fixed && !gtd && usePreOpen?.enabled ? usePreOpen : undefined;
+  const hybrid = !fixed && !gtd && (useHybrid || !!preOpen);
   const limit = cents(cap);
-  const { late, error } = readEntry(entry, limit, gtd, hybrid);
+  const { late, error } = readEntry(entry, limit, gtd, hybrid, preOpen);
   const { daily, total } = original;
   const fields = fixed ? shares : stakes;
   const plan: LocalPlan = {
@@ -169,11 +181,13 @@ export function PausedPlan({
     ...(late ? { late } : {}),
     ...(gtd ? { gtd: true } : {}),
     ...(hybrid ? { hybrid: true } : {}),
+    ...(preOpen ? { preOpen } : {}),
     ...(early ? { earlyCompare: true } : {}),
     ...(original.evGate ? { evGate: { ...original.evGate } } : {}),
   };
   const issue =
     (fixed && !state.supportsFixedShares && "请先确认后台支持固定份额") ||
+    (preOpen && !state.supportsPreOpen && "请先确认后台支持盘前策略") ||
     (hybrid &&
       (!state.supportsGtd || !state.supportsHybrid) &&
       "请先确认后台支持智能混合路由") ||
@@ -214,15 +228,20 @@ export function PausedPlan({
           <p>
             {source === "auto" ? "自动选择" : reviewLabel[source]} ·{" "}
             {labels[mode]} · 最高买价 {field(limit)}¢ ·{" "}
-            {hybrid
-              ? "智能混合路由（FOK/GTD）"
-              : gtd
-                ? "限价挂单（GTD）"
-                : "即时全额成交（FOK）"}
-            。{entrySummary(late, limit, gtd, hybrid, original.evGate)}
+            {preOpen
+              ? preOpen.preset === "route1a"
+                ? "盘前纯 FOK（Route-1a）+ 常规混合"
+                : "盘前混合路由（Route-3b）+ 常规混合"
+              : hybrid
+                ? "智能混合路由（FOK/GTD）"
+                : gtd
+                  ? "限价挂单（GTD）"
+                  : "即时全额成交（FOK）"}
+            。{entrySummary(late, limit, gtd, hybrid, original.evGate, preOpen)}
             。极速开局模拟
             {early ? "开" : "关"}。
           </p>
+          {preOpen && <PreOpenTerms plan={preOpen} />}
           {hybrid && <HybridTerms evGate={original.evGate} />}
           <b>{fixed ? "八档固定份额" : "八档固定本金"} · 另计费用</b>
           <div className="pm-ladder pm-confirm-stakes">
@@ -272,11 +291,16 @@ export function PausedPlan({
             gtd={gtd}
             hybrid={hybrid}
             evGate={original.evGate}
+            preOpen={preOpen}
+            supportsPreOpen={
+              state.supportsGtd && state.supportsHybrid && state.supportsPreOpen
+            }
             fixedShares={fixed}
             supportsGtd={state.supportsGtd}
             supportsHybrid={state.supportsGtd && state.supportsHybrid}
             onGtdChange={setGtd}
             onHybridChange={setHybrid}
+            onPreOpenChange={setPreOpen}
           />
           <EarlyOption
             checked={early}

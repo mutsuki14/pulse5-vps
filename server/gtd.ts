@@ -5,6 +5,7 @@ import { walletTag } from "../client/src/lib/livePlan";
 import { rowId, accountDigest } from "./live-sequence";
 import type { D1 } from "./db";
 import { isUncertainReceipt, type OrderRow } from "../shared/live-order";
+import { shouldSpotCancel } from "../shared/engine";
 
 const hash = (id: unknown): id is string =>
   typeof id === "string" && /^0x[a-f0-9]{64}$/i.test(id);
@@ -45,6 +46,13 @@ export async function recoverUnsignedGtd(
     .run();
 }
 
+export type SpotCancelGuard = {
+  anchorSpot: number;
+  thresholdBp: number;
+  subscribe(listener: (price: number) => void): () => void;
+  onTrigger?: (price: number) => void;
+};
+
 // A candidate is durable before the network boundary. It is never sufficient
 // evidence of acceptance, non-execution or permission to cancel.
 export async function openGtd(
@@ -56,6 +64,7 @@ export async function openGtd(
   publish: (snapshot: Resting) => void,
   signing?: { id: string; candidate: string },
   untilSec?: number,
+  spotCancel?: SpotCancelGuard,
 ) {
   if (
     !accountDigest(account) ||
@@ -77,6 +86,7 @@ export async function openGtd(
     .first<Claim>();
   if (!stored) throw Error("找不到限价挂单");
   const row = stored;
+  const preOpen = row.claimed < t && !!db.configurePreOpen?.(false);
   if (
     !rowId(row.id) ||
     !isUncertainReceipt(row.status) ||
@@ -85,7 +95,7 @@ export async function openGtd(
     t % 300 ||
     !hash(row.conditionId) ||
     !/^[1-9]\d{0,77}$/.test(row.assetId) ||
-    row.claimed < t + 2 ||
+    row.claimed < (preOpen ? t - 3 : t + 2) ||
     row.claimed >= t + 55 ||
     ![1, -1].includes(row.side) ||
     !(row.price > 0 && row.price < 1 && row.shares > 0) ||
@@ -137,7 +147,9 @@ export async function openGtd(
     paid: row.paid,
     state: row.phase,
   };
-  let cancelRequested = row.phase === "canceling",
+  // A restart cannot reconstruct intervening spot moves. Verify the
+  // candidate with the venue, then cancel any remaining pre-open size.
+  let cancelRequested = row.phase === "canceling" || (preOpen && !signing),
     verified = false,
     cancelled = false;
   let finished = false,
@@ -152,6 +164,27 @@ export async function openGtd(
     failures = 0,
     lastCancel = -Infinity;
   let onClose: (() => void) | undefined;
+  let stopSpotWatch: (() => void) | undefined;
+  if (spotCancel && spotCancel.anchorSpot > 0 && spotCancel.thresholdBp > 0) {
+    stopSpotWatch = spotCancel.subscribe((spotPrice) => {
+      if (finished || cancelRequested) return;
+      if (
+        shouldSpotCancel(
+          side,
+          spotCancel.anchorSpot,
+          spotPrice,
+          spotCancel.thresholdBp,
+        )
+      ) {
+        try {
+          spotCancel.onTrigger?.(spotPrice);
+        } catch {
+          /* observer failure never blocks cancel */
+        }
+        cancel();
+      }
+    });
+  }
   function emit(state: Resting["state"], report?: GtdReport) {
     if (finished) return;
     snapshot = {
@@ -167,6 +200,12 @@ export async function openGtd(
     clearTimeout(pollTimer);
     clearTimeout(deadline);
     clearTimeout(closing);
+    try {
+      stopSpotWatch?.();
+    } catch {
+      /* ignore cleanup error */
+    }
+    stopSpotWatch = undefined;
     onClose?.();
   }
   function done(state: "closed" | "review", report?: GtdReport) {
@@ -337,6 +376,7 @@ export async function openGtd(
         side,
         price,
         shares,
+        ...(preOpen ? { preOpen: true as const } : {}),
       });
       if (finished) return;
       if (
@@ -403,6 +443,9 @@ export async function openGtd(
     wake();
   }
   return {
+    get cancelRequested() {
+      return cancelRequested;
+    },
     get done() {
       return finished;
     },

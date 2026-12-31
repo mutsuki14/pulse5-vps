@@ -7,20 +7,27 @@ import type {
   Mode,
   Opening,
   OpeningV2,
+  PreOpenPreset,
+  PreOpenRouteDecision,
+  PreOpenSignal,
   Review,
   Round,
   RouterMode,
+  SecBar,
   Signal,
   StreakContext,
   StreakMeta,
 } from "./pulse";
 
 /**
- * Pulse5 v2.2.0 (V2.2_BayesRouter) frozen dual-head spot probability coefficients
- * (inherited unchanged from V2.1_DualApex Dev fit: 2026-08-14 00:00 UTC to 2026-11-22 23:55 UTC,
- * 29,063 rounds; 7,646 tradeable rounds) paired with regime-invariant Monotone Bayesian
- * Spot+Orderbook Posterior Pooling (w_mkt=0.45) and Hybrid FOK/GTD Maker Execution Router.
- * Zero lookahead: only bars strictly in [t-3660, t) enter opening().
+ * Pulse5 v2.3.0 (V2.3_PreOpenHybrid) frozen signal parameters:
+ * - Post-open engine: V2.2_BayesRouter dual-head spot model + Bayes45 + FOK/45s GTD hybrid.
+ * - Pre-open engine (Route-3b @ t=-2s / Route-1a @ t=-3s): exact 1s running 60s-TWAP
+ *   physics mu(u)=(k/60)*(S(u)-TWAP_known), V(x)=13/3+x-x^2+x^3/3, 29,063-round Dev
+ *   calibrated 3-parameter monotone logistic, Bayes45 joint posterior, <=70c FOK/FAK
+ *   + (70c,76c] PostOnly -2c Maker with 2bp SpotCancel and t+20s active TTL.
+ * Zero lookahead: opening() uses strictly [t-3660, t); preOpenOpening() uses strictly
+ * [t-3660, t-60) 1m bars + [t-60, t+dSec) 1s bars.
  */
 export const oddCoef = [
   0.26248377757770736, // z_cc (clipped [-2, 2])
@@ -72,6 +79,40 @@ export const DEFAULT_MAKER_OFFSET = 0.02;
 export const DEFAULT_MAKER_TTL_SEC = 45;
 export const DEFAULT_MAKER_ADVERSE_HAIRCUT = 0.1;
 export const DEFAULT_NO_MAKER_AFTER_LOSSES = 2;
+
+/**
+ * Dev-frozen (n=29,063 Coinbase Dev rounds, 2026-08-14..2026-11-22 UTC) 3-param monotone
+ * pre-open probability calibration: sigmoid(w0 + w1*min(|z_pre|, 2.5) + w2*oppWickRatio).
+ */
+export const preOpenCoef = [
+  0.13947680374548482, // intercept
+  1.4356616965119018, // min(|z_pre|, 2.5)
+  -0.4607332742192954, // partial-bar opposing rejection wick ratio
+] as const;
+
+export const DEFAULT_PREOPEN_LEAD_SEC = 2;
+export const MAX_PREOPEN_LEAD_SEC = 3;
+export const DEFAULT_PREOPEN_Z_BASE = 0.35;
+export const DEFAULT_PREOPEN_Z_STEP = 0.04;
+export const DEFAULT_PREOPEN_MAX_Z = 1.35;
+export const DEFAULT_PREOPEN_P_BASE = 0.64;
+export const DEFAULT_PREOPEN_P_STEP = 0.025;
+export const DEFAULT_PREOPEN_SAME_DIR_BUMP = 0.008;
+export const DEFAULT_PREOPEN_MAX_OPP_WICK = 0.4;
+export const DEFAULT_PREOPEN_MAX_FLIPS = 0.78;
+export const DEFAULT_PREOPEN_COOLDOWN_AFTER_2 = 1;
+export const DEFAULT_PREOPEN_MIN_MARKET_PROB = 0.56;
+export const DEFAULT_PREOPEN_MAX_DIVERGENCE = 0.1;
+export const DEFAULT_PREOPEN_FOK_CAP = 0.7;
+export const DEFAULT_PREOPEN_FOK_SWEEP_CAP = 0.74;
+export const DEFAULT_PREOPEN_MIN_FOK_EDGE = -0.015;
+export const DEFAULT_PREOPEN_MAKER_CAP = 0.74;
+export const DEFAULT_PREOPEN_MAKER_FLOOR = 0.54;
+export const DEFAULT_PREOPEN_MAKER_OFFSET = 0.02;
+export const DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC = 20;
+export const DEFAULT_PREOPEN_SPOT_CANCEL_BP = 2.0;
+export const DEFAULT_PREOPEN_MAX_NOTIONAL_USD = 150;
+export const DEFAULT_PREOPEN_MAX_CLOCK_DRIFT_MS = 100;
 
 const GK_BODY_COEF = 2 * Math.LN2 - 1;
 const SQRT_5 = Math.sqrt(5);
@@ -318,7 +359,7 @@ export function opening(
     score,
     features,
     picks,
-    version: "2.2.0",
+    version: "2.3.0",
     prob,
     logit,
     logitOdd,
@@ -1356,4 +1397,559 @@ export function routeOrder(
     fokEval,
     gtdEval,
   });
+}
+
+const validSecBar = (b: SecBar) =>
+  b &&
+  [b.t, b.o, b.h, b.l, b.c].every(Number.isFinite) &&
+  Number.isSafeInteger(b.t) &&
+  b.l > 0 &&
+  b.l <= Math.min(b.o, b.c) &&
+  b.h >= Math.max(b.o, b.c) &&
+  (b.v === undefined || (Number.isFinite(b.v) && b.v >= 0));
+
+/**
+ * Exact 1-second running 60s-TWAP pre-open signal (V2.3_PreOpenHybrid).
+ * Strictly causal:
+ *   - prior60Bars: 60 closed 1m bars in [t - 3660, t - 60)
+ *   - secBars: k contiguous 1s bars in [t - 60, t + dSec), 10 <= k <= 60 (dSec = k - 60)
+ * Computes exact partial-TWAP drift mu(u) = (k/60)*(S(u) - TWAP_known) and exact
+ * Chainlink 60s-TWAP variance factor V(x) = 13/3 + x - x^2 + x^3/3 (x = tau/60),
+ * calibrated via the 29,063-round Dev monotone logistic + 5-tier official-first anti-streak.
+ */
+export function preOpenOpening(
+  t: number,
+  prior60Bars: Bar[],
+  secBars: SecBar[],
+  prior = 0,
+  streakMeta?: Partial<StreakMeta> | null,
+  options: {
+    zBase?: number;
+    zStep?: number;
+    maxZ?: number;
+    pBase?: number;
+    pStep?: number;
+    sameDirBump?: number;
+    maxOppWick?: number;
+    maxFlips?: number;
+    cooldownAfter2?: number;
+  } = {},
+): PreOpenSignal | null {
+  if (!Number.isSafeInteger(t) || t % 300 !== 0 || prior60Bars.length !== 60)
+    return null;
+  if (!prior60Bars.every((b, i) => validBar(b) && b.t === t - (61 - i) * 60))
+    return null;
+  const k = secBars.length;
+  if (k < 10 || k > 60) return null;
+  if (!secBars.every((b, i) => validSecBar(b) && b.t === t - 60 + i))
+    return null;
+
+  const close = prior60Bars.map((b) => b.c);
+  const d1m = close.slice(1).map((c, i) => c - close[i]); // 59 diffs strictly < t-60s
+  const slow = Math.sqrt(mean(d1m.map((d) => d * d)));
+  if (!(slow > 0) || !Number.isFinite(slow)) return null;
+  const fast = Math.sqrt(mean(d1m.slice(-12).map((d) => d * d)));
+
+  const gk2 = prior60Bars.map((b) => {
+    const hl = b.h - b.l;
+    const co = b.c - b.o;
+    return Math.max(1e-12, 0.5 * hl * hl - GK_BODY_COEF * co * co);
+  });
+  const gk60 = Math.sqrt(mean(gk2));
+  const gk12 = Math.sqrt(mean(gk2.slice(-12)));
+  const scaleCc = Math.max(0.5 * slow, 0.6 * fast + 0.4 * slow);
+  const scaleGk = Math.max(0.5 * gk60, 0.6 * gk12 + 0.4 * gk60);
+  const scaleHyb = 0.5 * scaleCc + 0.5 * scaleGk;
+
+  let twapSum = 0;
+  let barH = -Infinity;
+  let barL = Infinity;
+  for (let i = 0; i < k; i++) {
+    const b = secBars[i];
+    twapSum += 0.25 * (b.o + b.h + b.l + b.c);
+    if (b.h > barH) barH = b.h;
+    if (b.l < barL) barL = b.l;
+  }
+  const twapKnown = twapSum / k;
+  const spotNow = secBars[k - 1].c;
+  const barO = secBars[0].o;
+  if (!(twapKnown > 0) || !(spotNow > 0)) return null;
+
+  const dSec = k - 60;
+  const tau = -dSec;
+  const x = tau / 60;
+  const muTwap = (k / 60) * (spotNow - twapKnown);
+  const correction = 0.04 * symClip(close[59] - close[55], 4 * slow);
+
+  const scBp = (scaleHyb / twapKnown) * 10000;
+  const scalePhys =
+    (Math.pow(scBp, VOL_PHYS_GAMMA) *
+      Math.pow(VOL_PHYS_PIVOT_BP, 1 - VOL_PHYS_GAMMA) *
+      twapKnown) /
+    10000;
+  const floorPx = (VOL_PHYS_FLOOR_BP * twapKnown) / 10000;
+  const varFactor = 13 / 3 + x - x * x + (x * x * x) / 3;
+  const denomPhys = Math.sqrt(
+    scalePhys * scalePhys * varFactor + floorPx * floorPx,
+  );
+  if (!(denomPhys > 0) || !Number.isFinite(denomPhys)) return null;
+
+  const zPre = (muTwap - correction) / denomPhys;
+  const zPreRaw = muTwap / denomPhys;
+  const side = direction(zPre);
+  const azPre = Math.abs(zPre);
+  const headAgree: Direction = side * (spotNow - twapKnown) > 0 ? 1 : -1;
+
+  const width = barH - barL;
+  const oppWick =
+    side > 0 ? barH - Math.max(barO, spotNow) : Math.min(barO, spotNow) - barL;
+  const oppWickRatio = width > 0 ? oppWick / width : 0;
+
+  // Non-zero sign-change rate on last 15 closed 1m diffs strictly before t-60s
+  const d15 = d1m.slice(-15);
+  const nzSigns: number[] = [];
+  for (let i = 0; i < d15.length; i++) {
+    if (d15[i] > 0) nzSigns.push(1);
+    else if (d15[i] < 0) nzSigns.push(-1);
+  }
+  let flips = 0;
+  for (let i = 1; i < nzSigns.length; i++) {
+    if (nzSigns[i] !== nzSigns[i - 1]) flips++;
+  }
+  const flips15 = nzSigns.length >= 2 ? flips / (nzSigns.length - 1) : 0;
+
+  const prob = sigmoid(
+    preOpenCoef[0] +
+      preOpenCoef[1] * Math.min(azPre, 2.5) +
+      preOpenCoef[2] * oppWickRatio,
+  );
+
+  if (
+    ![
+      twapKnown,
+      spotNow,
+      muTwap,
+      correction,
+      scaleHyb,
+      scalePhys,
+      denomPhys,
+      zPre,
+      oppWickRatio,
+      flips15,
+      prob,
+    ].every(Number.isFinite)
+  ) {
+    return null;
+  }
+
+  const n = count(streakMeta?.prior ?? prior);
+  const lastMissDir: Signal =
+    streakMeta?.lastMissDir === 1 || streakMeta?.lastMissDir === -1
+      ? streakMeta.lastMissDir
+      : 0;
+  const lastMissAt =
+    typeof streakMeta?.lastMissAt === "number" &&
+    Number.isSafeInteger(streakMeta.lastMissAt)
+      ? streakMeta.lastMissAt
+      : null;
+
+  const zBase = options.zBase ?? DEFAULT_PREOPEN_Z_BASE;
+  const zStep = options.zStep ?? DEFAULT_PREOPEN_Z_STEP;
+  const maxZ = options.maxZ ?? DEFAULT_PREOPEN_MAX_Z;
+  const pBase = options.pBase ?? DEFAULT_PREOPEN_P_BASE;
+  const pStep = options.pStep ?? DEFAULT_PREOPEN_P_STEP;
+  const sameDirBump = options.sameDirBump ?? DEFAULT_PREOPEN_SAME_DIR_BUMP;
+  const maxOppWick = options.maxOppWick ?? DEFAULT_PREOPEN_MAX_OPP_WICK;
+  const maxFlips = options.maxFlips ?? DEFAULT_PREOPEN_MAX_FLIPS;
+  const cooldownAfter2 =
+    options.cooldownAfter2 ?? DEFAULT_PREOPEN_COOLDOWN_AFTER_2;
+
+  const tier = Math.min(4, n);
+  const zMin = zBase + zStep * tier;
+  let need = pBase + pStep * tier;
+  if (n >= 1 && lastMissDir === side) need += sameDirBump;
+
+  const slotsSinceMiss =
+    lastMissAt !== null && t > lastMissAt
+      ? Math.floor((t - lastMissAt) / 300)
+      : Infinity;
+
+  let veto: string | null = null;
+  if (n >= 2 && slotsSinceMiss <= cooldownAfter2) {
+    veto = "cooldown_after_2_losses";
+  } else if (headAgree <= 0) {
+    veto = "head_conflict";
+  } else if (azPre < zMin) {
+    veto = "low_z";
+  } else if (azPre > maxZ) {
+    veto = "extreme_spike";
+  } else if (oppWickRatio > maxOppWick) {
+    veto = "rejection_wick";
+  } else if (flips15 > maxFlips) {
+    veto = "whipsaw_chop";
+  } else if (prob < need) {
+    veto = "below_threshold";
+  }
+
+  return {
+    version: "2.3.0",
+    t,
+    dSec,
+    k,
+    twapKnown,
+    spotNow,
+    muTwap,
+    correction,
+    slow,
+    scaleHyb,
+    scalePhys,
+    varFactor,
+    denomPhys,
+    zPre,
+    zPreRaw,
+    azPre,
+    headAgree,
+    oppWickRatio,
+    flips15,
+    prob,
+    side,
+    pick: {
+      side: veto === null ? side : 0,
+      prior: n,
+      need,
+      veto,
+    },
+    streakMeta: { prior: n, lastMissDir, lastMissAt },
+  };
+}
+
+/**
+ * Pure adverse-move check for pre-open PostOnly Maker SpotCancel.
+ * Returns true when spot moves adversely against `side` by >= thresholdBp basis points.
+ */
+export function shouldSpotCancel(
+  side: Direction,
+  anchorSpot: number,
+  currentSpot: number,
+  thresholdBp: number = DEFAULT_PREOPEN_SPOT_CANCEL_BP,
+): boolean {
+  if (
+    (side !== 1 && side !== -1) ||
+    !(anchorSpot > 0) ||
+    !(currentSpot > 0) ||
+    !Number.isFinite(anchorSpot) ||
+    !Number.isFinite(currentSpot) ||
+    !(thresholdBp > 0) ||
+    !Number.isFinite(thresholdBp)
+  ) {
+    return false;
+  }
+  const adverseBp = ((-side * (currentSpot - anchorSpot)) / anchorSpot) * 10000;
+  return adverseBp >= thresholdBp;
+}
+
+/**
+ * Pre-open Route-3b (default) / Route-1a order router.
+ * - Enforces dual toxic-flow guards (marketMid >= 56c, pSpot - marketMid <= 10c),
+ *   book freshness, valid fee schedule, and shallow pre-open notional cap.
+ * - Route-3b (preset="route3b"):
+ *     * ask <= 70c & Bayes45 FOK EV >= -1.5c & sweep <= 74c & sufficient depth -> FOK
+ *     * else if prior < 2 & PostOnly limit (bestAsk - 2c) in [54c, 74c] -> PostOnly GTD
+ *       (active cancel at t + 20s + 2bp SpotCancel)
+ * - Route-1a (preset="route1a"):
+ *     * Pure pre-open FOK <= 76c (sweep <= 78c), no Maker fallback.
+ */
+export function routePreOpenOrder(
+  preSignal: PreOpenSignal | null,
+  market: MarketSnapshot | null,
+  options: {
+    preset?: PreOpenPreset;
+    stakeUsd?: number;
+    maxNotionalUsd?: number;
+    maxBuyPrice?: number;
+    fokCap?: number;
+    fokSweepCap?: number;
+    minFokEdge?: number | null;
+    enableMaker?: boolean;
+    makerOffset?: number;
+    makerFloor?: number;
+    makerCap?: number;
+    makerCancelAfterOpenSec?: number;
+    spotCancelBp?: number;
+    noMakerAfterLosses?: number;
+    minMarketProb?: number;
+    maxModelDivergence?: number;
+    bayesianMktWeight?: number;
+    maxBookAgeSec?: number;
+  } = {},
+): PreOpenRouteDecision {
+  const preset: PreOpenPreset = options.preset ?? "route3b";
+  const isRoute1a = preset === "route1a";
+  const stakeUsd = options.stakeUsd ?? 100;
+  const maxNotionalUsd =
+    options.maxNotionalUsd ?? DEFAULT_PREOPEN_MAX_NOTIONAL_USD;
+  const maxBuyPrice = options.maxBuyPrice ?? 0.76;
+  const fokCap = Math.min(
+    maxBuyPrice,
+    options.fokCap ?? (isRoute1a ? 0.76 : DEFAULT_PREOPEN_FOK_CAP),
+  );
+  const fokSweepCap = Math.min(
+    Math.min(0.99, maxBuyPrice),
+    options.fokSweepCap ?? (isRoute1a ? 0.78 : DEFAULT_PREOPEN_FOK_SWEEP_CAP),
+  );
+  const minFokEdge =
+    options.minFokEdge !== undefined
+      ? options.minFokEdge
+      : isRoute1a
+        ? null
+        : DEFAULT_PREOPEN_MIN_FOK_EDGE;
+  const enableMaker = options.enableMaker ?? !isRoute1a;
+  const makerOffset = options.makerOffset ?? DEFAULT_PREOPEN_MAKER_OFFSET;
+  const makerFloor = options.makerFloor ?? DEFAULT_PREOPEN_MAKER_FLOOR;
+  const makerCap = Math.min(
+    maxBuyPrice,
+    options.makerCap ?? DEFAULT_PREOPEN_MAKER_CAP,
+  );
+  const makerCancelAfterOpenSec =
+    options.makerCancelAfterOpenSec ??
+    DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC;
+  const spotCancelBp = options.spotCancelBp ?? DEFAULT_PREOPEN_SPOT_CANCEL_BP;
+  const noMakerAfterLosses =
+    options.noMakerAfterLosses ?? DEFAULT_NO_MAKER_AFTER_LOSSES;
+  const minMarketProb =
+    options.minMarketProb ?? DEFAULT_PREOPEN_MIN_MARKET_PROB;
+  const maxModelDivergence =
+    options.maxModelDivergence ?? DEFAULT_PREOPEN_MAX_DIVERGENCE;
+  const bayesianMktWeight =
+    options.bayesianMktWeight ?? DEFAULT_BAYESIAN_MKT_WEIGHT;
+  const maxBookAgeSec = options.maxBookAgeSec ?? 8;
+
+  const probSpot =
+    preSignal && Number.isFinite(preSignal.prob) ? preSignal.prob : 0;
+  const side: Signal = preSignal?.pick.side ?? 0;
+
+  const skip = (
+    reason: string,
+    extra: Partial<PreOpenRouteDecision> = {},
+  ): PreOpenRouteDecision => ({
+    route: "skip",
+    reason,
+    side,
+    postOnly: false,
+    probSpot,
+    marketMid: null,
+    posteriorProb: null,
+    modelDivergence: null,
+    bestAsk: null,
+    vwapAsk: null,
+    depthUsd: 0,
+    fokNetEdge: null,
+    recommendedLimitPrice: null,
+    recommendedCancelAt: null,
+    spotCancelAnchor: null,
+    spotCancelBp: null,
+    ...extra,
+  });
+
+  if (!preSignal) return skip("no_preopen_signal");
+  if (preSignal.pick.side === 0) {
+    return skip(
+      preSignal.pick.veto ? `signal_veto:${preSignal.pick.veto}` : "no_signal",
+    );
+  }
+  if (!Number.isFinite(probSpot) || probSpot <= 0 || probSpot >= 1)
+    return skip("missing_prob");
+  if (!(stakeUsd > 0) || !Number.isFinite(stakeUsd))
+    return skip("invalid_stake");
+  if (maxNotionalUsd > 0 && stakeUsd > maxNotionalUsd)
+    return skip("notional_above_preopen_cap");
+  if (!market || market.t !== preSignal.t) return skip("market_mismatch");
+
+  const book = preSignal.pick.side === 1 ? market.up : market.down;
+  if (!book) return skip("empty_book");
+  if (
+    typeof market.now === "number" &&
+    typeof book.timestamp === "number" &&
+    (market.now - book.timestamp > maxBookAgeSec ||
+      book.timestamp - market.now > 2)
+  ) {
+    return skip("stale_book");
+  }
+
+  const feeRate = resolveFeeRate(market);
+  if (feeRate === null) return skip("unknown_fee");
+
+  const tick = resolveTick(market);
+  const asks = Array.isArray(book.asks)
+    ? [...book.asks]
+        .filter(
+          (lv) =>
+            Number.isFinite(lv.price) &&
+            lv.price > 0 &&
+            lv.price < 1 &&
+            Number.isFinite(lv.size) &&
+            lv.size > 0,
+        )
+        .sort((a, b) => a.price - b.price)
+    : [];
+  if (!asks.length) return skip("empty_book");
+
+  const bestAsk = asks[0].price;
+  const marketMid = inferMarketMid(book, bestAsk);
+  const refProb = marketMid ?? bestAsk;
+  const modelDivergence = probSpot - refProb;
+  const posteriorProb = bayesianPosteriorProb(
+    probSpot,
+    refProb,
+    bayesianMktWeight,
+  );
+
+  // Dual toxic adverse-selection guards block BOTH FOK and PostOnly Maker channels
+  if (minMarketProb > 0 && refProb < minMarketProb) {
+    return skip("market_disagrees", {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+    });
+  }
+  if (maxModelDivergence < 1 && modelDivergence > maxModelDivergence) {
+    return skip("toxic_divergence", {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+    });
+  }
+
+  // Sweep real pre-open ask depth up to fokSweepCap
+  let remaining = stakeUsd;
+  let totalShares = 0;
+  let depthUsd = 0;
+  for (const lv of asks) {
+    if (lv.price > fokSweepCap) break;
+    const lvUsd = lv.price * lv.size;
+    depthUsd += lvUsd;
+    if (remaining > 1e-9) {
+      const take = Math.min(remaining, lvUsd);
+      totalShares += take / lv.price;
+      remaining -= take;
+    }
+  }
+
+  const minSize = market.minSize ?? 5;
+  const vwapAsk =
+    remaining <= 1e-8 && totalShares > 0 ? stakeUsd / totalShares : null;
+  const fokNetEdge =
+    vwapAsk !== null
+      ? posteriorProb - (vwapAsk + polymarketTakerFee(vwapAsk, feeRate))
+      : null;
+
+  let fokReject = "fok_above_cap";
+  if (bestAsk <= fokCap + 1e-9) {
+    if (vwapAsk === null) {
+      fokReject = "insufficient_depth";
+    } else if (totalShares < minSize) {
+      fokReject = "below_min_size";
+    } else if (vwapAsk > fokSweepCap + 1e-9) {
+      fokReject = "sweep_above_cap";
+    } else if (minFokEdge !== null && fokNetEdge! < minFokEdge) {
+      fokReject = "insufficient_ev";
+    } else {
+      return {
+        route: "fok",
+        reason: "ok_preopen_fok",
+        side: preSignal.pick.side,
+        postOnly: false,
+        probSpot,
+        marketMid,
+        posteriorProb,
+        modelDivergence,
+        bestAsk,
+        vwapAsk,
+        depthUsd,
+        fokNetEdge,
+        recommendedLimitPrice: snapDownTick(
+          Math.min(maxBuyPrice, fokSweepCap),
+          tick,
+        ),
+        recommendedCancelAt: null,
+        spotCancelAnchor: null,
+        spotCancelBp: null,
+      };
+    }
+  }
+
+  // Fallback to PostOnly passive Maker leg (Route-3b) when ask > fokCap or FOK blocked
+  if (!enableMaker) {
+    return skip(fokReject, {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+      vwapAsk,
+      depthUsd,
+      fokNetEdge,
+    });
+  }
+  if (preSignal.pick.prior >= noMakerAfterLosses) {
+    return skip("streak_no_maker", {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+      vwapAsk,
+      depthUsd,
+      fokNetEdge,
+    });
+  }
+
+  let limitPrice = snapDownTick(
+    Math.min(makerCap, bestAsk - makerOffset),
+    tick,
+  );
+  if (limitPrice >= bestAsk - 1e-9) {
+    limitPrice = snapDownTick(bestAsk - tick, tick);
+  }
+  if (limitPrice < makerFloor - 1e-9 || limitPrice > makerCap + 1e-9) {
+    return skip("maker_limit_out_of_range", {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+      vwapAsk,
+      depthUsd,
+      fokNetEdge,
+    });
+  }
+  if (stakeUsd / limitPrice < minSize) {
+    return skip("below_min_size", {
+      marketMid,
+      posteriorProb,
+      modelDivergence,
+      bestAsk,
+      vwapAsk,
+      depthUsd,
+      fokNetEdge,
+    });
+  }
+
+  return {
+    route: "gtd",
+    reason: "ok_preopen_postonly_maker",
+    side: preSignal.pick.side,
+    postOnly: true,
+    probSpot,
+    marketMid,
+    posteriorProb,
+    modelDivergence,
+    bestAsk,
+    vwapAsk,
+    depthUsd,
+    fokNetEdge,
+    recommendedLimitPrice: limitPrice,
+    recommendedCancelAt: preSignal.t + makerCancelAfterOpenSec,
+    spotCancelAnchor: preSignal.spotNow,
+    spotCancelBp: spotCancelBp > 0 ? spotCancelBp : null,
+  };
 }

@@ -11,6 +11,7 @@ export type GtdCheck = {
   side: 1 | -1;
   price: number;
   shares: number;
+  preOpen?: true;
 };
 
 export type GtdReport = {

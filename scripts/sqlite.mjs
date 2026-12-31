@@ -29,39 +29,65 @@ function knownLedger() {
     const sql = original.find((row) => row.type === "table").sql;
     const check = "claimed-t BETWEEN 2 AND 54";
     if (!sql.includes(check)) throw Error("Unexpected slot constraint");
-    const extended = sql.replace(
-      check,
-      "(" +
-        check +
-        " OR (account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN 55 AND 179))",
-    );
+    // These exact four shapes form a closed set. Adding a window must not
+    // revoke an already enabled one, regardless of the order of enrollment.
+    const variants = [
+      { late: false, preOpen: false },
+      { late: true, preOpen: false },
+      { late: false, preOpen: true },
+      { late: true, preOpen: true },
+    ].map(({ late, preOpen }) => {
+      const ranges = [check];
+      if (late)
+        ranges.push(
+          "(account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN 55 AND 179)",
+        );
+      if (preOpen)
+        ranges.push(
+          "(account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN -3 AND -1)",
+        );
+      const ddl = sql.replace(check, "(" + ranges.join(" OR ") + ")");
+      const schema =
+        !late && !preOpen
+          ? original
+          : original.map((row) =>
+              row.type === "table"
+                ? {
+                    ...row,
+                    sql: ddl.replace(
+                      "`pulse_live_orders`",
+                      '"pulse_live_orders"',
+                    ),
+                  }
+                : row,
+            );
+      return { late, preOpen, ddl, schema };
+    });
     const columns = ref
       .prepare("PRAGMA table_info(pulse_live_orders)")
       .all()
       .map((row) => row.name);
-    return { original, extended, columns };
+    return { original, variants, columns };
   } finally {
     ref.close();
   }
 }
-function configureLateEntry(db, confirmed) {
-  const { original, extended, columns } = knownLedger();
-  const next = original.map((row) =>
-    row.type === "table"
-      ? {
-          ...row,
-          sql: extended.replace("`pulse_live_orders`", '"pulse_live_orders"'),
-        }
-      : row,
-  );
-  const matches = (expected) =>
-    JSON.stringify(orderSchema(db)) === JSON.stringify(expected);
-  if (matches(next)) return true;
+function configureOrderWindow(db, feature, confirmed) {
+  const { original, variants, columns } = knownLedger();
+  const current = JSON.stringify(orderSchema(db));
+  const from = variants.find((v) => JSON.stringify(v.schema) === current);
+  if (from?.[feature]) return true;
   if (confirmed !== true) return false;
+  if (!from) throw Error("Unsupported local order schema");
+  const next = variants.find(
+    (v) =>
+      v.late === (from.late || feature === "late") &&
+      v.preOpen === (from.preOpen || feature === "preOpen"),
+  );
   db.exec("BEGIN IMMEDIATE");
   try {
     if (
-      !matches(original) ||
+      JSON.stringify(orderSchema(db)) !== current ||
       db
         .prepare(
           `SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name) fk
@@ -71,7 +97,7 @@ function configureLateEntry(db, confirmed) {
     )
       throw Error("Unsupported local order schema");
     const list = ["rowid", ...columns].join(",");
-    db.exec(extended.replace("`pulse_live_orders`", '"pulse_extended_orders"'));
+    db.exec(next.ddl.replace("`pulse_live_orders`", '"pulse_extended_orders"'));
     db.exec(
       `INSERT INTO pulse_extended_orders (${list}) SELECT ${list} FROM pulse_live_orders`,
     );
@@ -88,7 +114,8 @@ function configureLateEntry(db, confirmed) {
     );
     for (const row of original)
       if (row.type === "index" && row.sql) db.exec(row.sql);
-    if (!matches(next)) throw Error("Order constraints or indexes changed");
+    if (JSON.stringify(orderSchema(db)) !== JSON.stringify(next.schema))
+      throw Error("Order constraints or indexes changed");
     db.exec("COMMIT");
     return true;
   } catch (error) {
@@ -165,7 +192,10 @@ export function openDatabase(name = ":memory:") {
       );
       return true;
     },
-    configureLateEntry: (confirmed) => configureLateEntry(db, confirmed),
+    configureLateEntry: (confirmed) =>
+      configureOrderWindow(db, "late", confirmed),
+    configurePreOpen: (confirmed) =>
+      configureOrderWindow(db, "preOpen", confirmed),
     async batch(statements) {
       db.exec("BEGIN");
       try {

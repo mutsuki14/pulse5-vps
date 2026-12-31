@@ -55,11 +55,14 @@ type Buy = {
   version: "v1" | "v2";
   negRisk: boolean;
   automated: boolean;
+  preOpen?: true;
+  preOpenT?: number;
   gtd?: {
     t: number;
     shares: number;
     fixedShares?: true;
     postOnly?: true;
+    preOpen?: true;
     beforePost(expectedOrderId: string): Promise<void>;
   };
 };
@@ -250,14 +253,41 @@ const orderHash = (s: unknown): s is string =>
 // CLOB expires GTD orders 60 s before the supplied timestamp and only
 // accepts timestamps >= 180 s in the future. Leave 5 s of dispatch margin.
 const expiration = (t: number) => t + latestEntryEnd + 60;
-function gtdWindow(t: number, validUntil: number | null) {
+// Both FOK and Maker can cross the opening while awaiting a guard or signing.
+// Recheck just before signature and again at the final transport boundary.
+function checkPreOpenWindow(req: Buy) {
+  if (req.preOpen === undefined) {
+    check(req.preOpenT === undefined && req.gtd?.preOpen === undefined);
+    return;
+  }
+  const t = req.preOpenT;
   const at = now();
+  check(
+    req.preOpen === true &&
+      req.automated &&
+      typeof t === "number" &&
+      Number.isSafeInteger(t) &&
+      t > 0 &&
+      t % 300 === 0 &&
+      at >= t - 3 &&
+      at < t &&
+      (!req.gtd ||
+        (req.gtd.preOpen === true &&
+          req.gtd.t === t &&
+          req.gtd.postOnly === true &&
+          req.gtd.fixedShares === undefined)),
+    "盘前下单时段或订单类型不符",
+  );
+}
+function gtdWindow(t: number, validUntil: number | null, allowPreOpen = false) {
+  const at = now();
+  const earliest = allowPreOpen ? t - 3 : t + 2;
   check(
     Number.isSafeInteger(t) &&
       t > 0 &&
       t % 300 === 0 &&
-      at >= t + 2 &&
-      at < t + openingEnd &&
+      at >= earliest &&
+      at < (allowPreOpen ? t : t + openingEnd) &&
       expiration(t) >= at + 180,
     "已过限价挂单提交时段或场次不符",
   );
@@ -453,7 +483,7 @@ async function readReceipt(
     !Number.isSafeInteger(t) ||
     t % 300 ||
     !Number.isSafeInteger(claimed) ||
-    claimed < t + 2 ||
+    !((claimed >= t - 3 && claimed < t) || claimed >= t + 2) ||
     claimed >= t + latestEntryEnd ||
     !Number.isSafeInteger(cost) ||
     cost <= 0 ||
@@ -877,7 +907,9 @@ async function openWallet(
       alive();
       allowOpening();
       request.signal.throwIfAborted();
-      if (order.req.gtd) gtdWindow(order.req.gtd.t, validUntil);
+      checkPreOpenWindow(order.req);
+      if (order.req.gtd)
+        gtdWindow(order.req.gtd.t, validUntil, order.req.gtd.preOpen === true);
       check(
         order === trade &&
           !order.dispatched &&
@@ -984,6 +1016,7 @@ async function openWallet(
           alive();
           allowOpening();
           check(current === trade && !current.signed);
+          checkPreOpenWindow(req);
           if (req.gtd) {
             check(
               local &&
@@ -991,7 +1024,7 @@ async function openWallet(
                 data.domain.name === "Polymarket CTF Exchange" &&
                 data.domain.version === (req.version === "v2" ? "3" : "2"),
             );
-            gtdWindow(req.gtd.t, validUntil);
+            gtdWindow(req.gtd.t, validUntil, req.gtd.preOpen === true);
             // Hash the inner exchange Order, not the Deposit Wallet envelope.
             // This ID is only a lookup candidate until the authenticated
             // endpoint verifies the original account, market and order terms.
@@ -1419,6 +1452,8 @@ async function openWallet(
       const placeOrder = async (): Promise<Outcome> => {
         allowOpening();
         check(!local || req.automated === true, "后台会话只允许已授权的自动单");
+        check(!req.preOpen || local, "仅限已授权的后台盘前订单");
+        checkPreOpenWindow(req);
         check(
           /^[1-9]\d{0,77}$/.test(req.assetId) &&
             BigInt(req.assetId) < 1n << 256n &&
@@ -1435,7 +1470,7 @@ async function openWallet(
             "仅限已授权的后台自动挂单",
           );
           req.gtd = { ...req.gtd };
-          gtdWindow(req.gtd.t, validUntil);
+          gtdWindow(req.gtd.t, validUntil, req.gtd.preOpen === true);
           const principal = micros(req.amount),
             price = micros(req.maxPrice),
             shares = micros(req.gtd.shares);
@@ -1512,7 +1547,7 @@ async function openWallet(
             current.signedLimit = order;
             await req.gtd.beforePost(current.expectedId);
             alive();
-            gtdWindow(req.gtd.t, validUntil);
+            gtdWindow(req.gtd.t, validUntil, req.gtd.preOpen === true);
           }
           current.ready = true;
           const reply = await client.postOrder(order);

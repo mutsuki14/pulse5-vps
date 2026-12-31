@@ -40,8 +40,8 @@ export async function readGtd(
         t > 0 &&
         t % 300 === 0 &&
         Number.isSafeInteger(claimed) &&
-        claimed >= t + 2 &&
-        claimed < t + openingEnd &&
+        claimed >= (expected.preOpen ? t - 3 : t + 2) &&
+        claimed < (expected.preOpen ? t : t + openingEnd) &&
         (side === 1 || side === -1) &&
         price < 1 &&
         /^0x[0-9a-f]{40}$/i.test(wallet) &&

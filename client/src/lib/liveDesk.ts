@@ -165,6 +165,7 @@ export async function execute(
   hooks?: {
     refresh(): Promise<void>;
     dispatch(): void;
+    verifyPreOpen?(book: LiveMarket, now: number): void;
     beforeGtdPost?(id: string, candidate: string): Promise<void>;
   },
   opening?: Opening | null,
@@ -211,7 +212,12 @@ export async function execute(
     checkIntent(i, book, checkedAt);
     // A later quote can still fit the price cap while failing the net edge.
     // Recheck the same frozen opening on every wallet guard, including dispatch.
-    checkOrderEv(opening, i, book, checkedAt);
+    if (i.preOpen) {
+      if (!hooks?.verifyPreOpen) throw Error("盘前订单缺少信号复核");
+      hooks.verifyPreOpen(book, checkedAt);
+    } else {
+      checkOrderEv(opening, i, book, checkedAt);
+    }
   };
   localGuard();
   const [, market] = await checkedReads(
@@ -249,15 +255,17 @@ export async function execute(
         version: i.version,
         negRisk: i.negRisk,
         automated: i.automated,
+        ...(i.preOpen ? { preOpen: true as const, preOpenT: i.t } : {}),
         ...(i.gtd
           ? {
               gtd: {
                 t: i.t,
                 shares: i.shares,
-                ...(i.hybrid ? { postOnly: true as const } : {}),
+                ...(i.hybrid || i.postOnly ? { postOnly: true as const } : {}),
                 ...(i.shareSteps !== undefined
                   ? { fixedShares: true as const }
                   : {}),
+                ...(i.preOpen ? { preOpen: true as const } : {}),
                 beforePost: (candidate: string) =>
                   hooks!.beforeGtdPost!(hold.id, candidate),
               },

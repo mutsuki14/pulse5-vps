@@ -1975,3 +1975,94 @@ test("GTD final guard rechecks a pause that occurs while the expected order ID i
   expect(data.posted).toHaveLength(0);
   stop();
 });
+
+test.each(["fok", "maker"])(
+  "pre-open %s is limited to the approved local wallet before the slot",
+  async (route) => {
+    const { client, buy, t, data, stop, ownerWallet } = await limitFixture();
+    try {
+      const order = {
+        ...autoReq,
+        preOpen: true as const,
+        preOpenT: t,
+        ...(route === "maker"
+          ? {
+              gtd: {
+                ...buy.gtd,
+                preOpen: true as const,
+                postOnly: true as const,
+              },
+            }
+          : {}),
+      };
+      vi.setSystemTime((t - 4) * 1000);
+      await expect(client.buy(order, vi.fn())).rejects.toThrow();
+      vi.setSystemTime((t - 2) * 1000);
+      await expect(ownerWallet.buy(order, vi.fn())).rejects.toThrow();
+      await expect(
+        client.buy({ ...order, preOpenT: t + 1 }, vi.fn()),
+      ).rejects.toThrow();
+      if (order.gtd) {
+        await expect(
+          client.buy(
+            { ...order, gtd: { ...order.gtd, postOnly: undefined } },
+            vi.fn(),
+          ),
+        ).rejects.toThrow();
+        await expect(
+          client.buy(
+            { ...order, gtd: { ...order.gtd, preOpen: undefined } },
+            vi.fn(),
+          ),
+        ).rejects.toThrow();
+      }
+      expect(data.posted).toHaveLength(0);
+      await client.buy(order, vi.fn());
+      expect(data.posted).toHaveLength(1);
+      expect(data.posted[0].orderType).toBe(route === "maker" ? "GTD" : "FOK");
+      expect(data.posted[0].postOnly ?? false).toBe(route === "maker");
+    } finally {
+      stop();
+    }
+  },
+);
+
+test.each(["fok", "maker"])(
+  "pre-open %s blocks dispatch when the last guard crosses the opening",
+  async (route) => {
+    const { client, buy, t, data, stop } = await limitFixture();
+    try {
+      vi.setSystemTime((t - 2) * 1000);
+      let calls = 0;
+      const guard = vi.fn(async () => {
+        if (++calls === 2) vi.setSystemTime(t * 1000);
+      });
+      const dispatch = vi.fn();
+      await expect(
+        client.buy(
+          {
+            ...autoReq,
+            preOpen: true,
+            preOpenT: t,
+            ...(route === "maker"
+              ? {
+                  gtd: {
+                    ...buy.gtd,
+                    preOpen: true as const,
+                    postOnly: true as const,
+                  },
+                }
+              : {}),
+          },
+          guard,
+          dispatch,
+        ),
+      ).rejects.toThrow();
+      expect(guard).toHaveBeenCalledTimes(2);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(data.posted).toHaveLength(0);
+    } finally {
+      stop();
+    }
+  },
+);

@@ -4,11 +4,18 @@ import {
   confirmsShareSteps,
   principalFor,
   sameEvGate,
+  samePreOpenPlan,
   validEvGate,
   validMakerDeadline,
+  validPreOpenPlan,
   type EvGate,
   type OrderRow,
+  type PreOpenPlan,
 } from "../shared/live-order";
+import {
+  DEFAULT_PREOPEN_MAKER_CAP,
+  DEFAULT_PREOPEN_MAKER_FLOOR,
+} from "../shared/engine";
 import { isVenue } from "../shared/api";
 import {
   openingEnd,
@@ -34,6 +41,8 @@ const terminal = new Set([
 ]);
 const day = 86400;
 const offset = 8 * 3600;
+const budgetDay = (time: number) =>
+  Math.floor((time + offset) / day) * day - offset;
 const respond = (data: unknown, status = 200) =>
   Response.json(data, {
     status,
@@ -67,6 +76,7 @@ export async function liveLedger(
     late?: LateEntry;
     gtd?: true;
     hybrid?: true;
+    preOpen?: PreOpenPlan;
     stakes?: number[];
     shareSteps?: number[];
     daily?: number;
@@ -83,11 +93,11 @@ export async function liveLedger(
   )
     return fail("无效的请求");
   const request = input as Record<string, unknown>;
-  const start = Math.floor((now + offset) / day) * day - offset;
 
   try {
     const { account } = request;
     if (request.op === "list") {
+      const start = budgetDay(now);
       if (account !== undefined && !accountDigest(account))
         return fail("自动交易账户标识无效");
       const sequence =
@@ -255,7 +265,32 @@ export async function liveLedger(
       )
         return fail("延长下单设置与已确认任务不符", 409);
     }
+    const isPreOpen = request.preOpen === true;
     if (
+      !isPreOpen &&
+      (request.preOpen !== undefined || request.preOpenPlan !== undefined)
+    )
+      return fail("盘前路由参数无效", 409);
+    if (isPreOpen) {
+      if (
+        !approved?.preOpen?.enabled ||
+        !validPreOpenPlan(approved.preOpen) ||
+        !validPreOpenPlan(request.preOpenPlan) ||
+        !samePreOpenPlan(request.preOpenPlan, approved.preOpen) ||
+        !db.configurePreOpen?.(false) ||
+        venue !== "coinbase" ||
+        request.hybrid !== undefined ||
+        !positive(approved.limit) ||
+        approved.limit >= 10000
+      )
+        return fail("盘前路由设置与已确认任务不符", 409);
+      if (
+        !positive(t) ||
+        t !== slot(now) + 300 ||
+        t - now > approved.preOpen.leadSec
+      )
+        return fail("当前不在盘前允许的提交时段", 409);
+    } else if (
       !positive(t) ||
       t !== slot(now) ||
       now - t < 2 ||
@@ -289,14 +324,19 @@ export async function liveLedger(
     if (cost > daily) return fail("单笔金额超过每日预算", 409);
 
     const { automated, step, revision, stakes, cycleAfterEight } = request;
-    const { gtd, hybrid, shareSteps, gtdUntil } = request;
+    const { gtd, hybrid, shareSteps, gtdUntil, postOnly } = request;
     let cancelAt: number | undefined;
+    const preOpenGtd = isPreOpen && gtd === true;
+    if (postOnly !== (preOpenGtd ? true : undefined))
+      return fail("盘前被动挂单必须启用 postOnly", 409);
     const fixed =
       shareSteps !== undefined || approved?.shareSteps !== undefined;
-    if (hybrid !== undefined || approved?.hybrid !== undefined) {
+    // A hybrid plan is allowed as the post-open fallback. Its permission
+    // must never authorize a pre-open order or substitute its own deadline.
+    if (isPreOpen || hybrid !== undefined || approved?.hybrid !== undefined) {
       if (
-        hybrid !== true ||
-        approved?.hybrid !== true ||
+        !approved ||
+        (!isPreOpen && (hybrid !== true || approved.hybrid !== true)) ||
         approved.gtd !== undefined ||
         approved.late !== undefined ||
         fixed ||
@@ -316,6 +356,29 @@ export async function liveLedger(
         price > approved.limit / 10000
       )
         return fail("混合路由设置与确认的后台任务不符", 409);
+      if (isPreOpen) {
+        const plan = approved.preOpen;
+        const principal = approved.stakes[step - 1];
+        if (!plan || principal > plan.maxNotionalCents)
+          return fail("盘前下单本金超出浅深度限额", 409);
+        if (preOpenGtd) {
+          if (
+            plan.preset !== "route3b" ||
+            !plan.enableMaker ||
+            price < DEFAULT_PREOPEN_MAKER_FLOOR ||
+            price > DEFAULT_PREOPEN_MAKER_CAP ||
+            !db.configureHybrid?.(false) ||
+            gtdUntil !== t + plan.makerCancelAfterOpenSec
+          )
+            return fail("盘前挂单的价格、撤单时间或存储无效", 409);
+          cancelAt = gtdUntil;
+        } else if (
+          Number(priceUnits) > plan.fokSweepCap ||
+          shares !==
+            Math.floor((principal * 100 * 1e6) / Number(priceUnits)) / 1e6
+        )
+          return fail("盘前成交限价或份额与已确认任务不符", 409);
+      }
     }
     if (hybrid === true && gtd === true) {
       if (
@@ -324,20 +387,21 @@ export async function liveLedger(
       )
         return fail("混合路由挂单的撤单时间或存储无效", 409);
       cancelAt = gtdUntil;
-    } else if (gtdUntil !== undefined) {
+    } else if (!preOpenGtd && gtdUntil !== undefined) {
       return fail("仅混合路由的被动挂单可指定撤单时间", 409);
     }
     if (gtd !== undefined || approved?.gtd !== undefined || fixed) {
       const hybridGtd =
         hybrid === true && approved?.hybrid === true && gtd === true;
       if (
+        !approved ||
         gtd !== true ||
-        (approved?.gtd !== true && !hybridGtd) ||
+        (approved.gtd !== true && !hybridGtd && !preOpenGtd) ||
         !db.configureGtd?.(false) ||
         request.automated !== true ||
         request.requireAI !== false ||
-        approved?.late !== undefined ||
-        request.limit !== approved?.limit ||
+        approved.late !== undefined ||
+        request.limit !== approved.limit ||
         price > approved.limit / 10000 ||
         typeof request.assetId !== "string" ||
         !/^[1-9]\d{0,77}$/.test(request.assetId) ||
@@ -396,6 +460,9 @@ export async function liveLedger(
 
     // A single conditional INSERT serializes the daily budget test with the
     // unique owner/round claim. An earlier read must never grant permission.
+    // The midnight market consumes the new UTC+8 day's allowance, even
+    // when the reservation is made seconds before the day rolls over.
+    const start = budgetDay(t);
     const id = crypto.randomUUID();
     const insert = db
       .prepare(

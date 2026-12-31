@@ -5,7 +5,13 @@ import {
   validLateEntry,
   type LateEntry,
 } from "@shared/entry-window";
-import { cents, resolveEvGate, type EvGate } from "@shared/live-order";
+import {
+  cents,
+  resolveEvGate,
+  type EvGate,
+  defaultPreOpenPlan,
+  type PreOpenPlan,
+} from "@shared/live-order";
 
 // An untouched minimum follows edits to the ceiling. Once confirmed, a plan
 // carries the exact two prices, even if the browser has since been closed.
@@ -28,14 +34,15 @@ export function readEntry(
   limit: number,
   gtd = false,
   hybrid = false,
+  preOpen?: PreOpenPlan,
 ) {
   const validLimit = limit > 0 && limit < 10000;
   const minimum =
     draft.minimum ?? (validLimit ? String(defaultMinimum(limit) / 100) : "");
   let late: LateEntry | undefined;
   let error = "";
-  // Keep edits to the original mode in the form but never submit them with GTD or Hybrid.
-  if (draft.enabled && !gtd && !hybrid) {
+  // Keep edits to the original mode in the form but never submit them with GTD, Hybrid or PreOpen.
+  if (draft.enabled && !gtd && !hybrid && !preOpen?.enabled) {
     const candidate = {
       min: cents(minimum),
       until: /^\d{2,3}$/.test(draft.until) ? Number(draft.until) : 0,
@@ -56,7 +63,13 @@ export function entrySummary(
   gtd = false,
   hybrid = false,
   evGate?: EvGate,
+  preOpen?: PreOpenPlan,
 ) {
+  if (preOpen?.enabled) {
+    const route =
+      preOpen.preset === "route1a" ? "Route-1a 纯 FOK" : "Route-3b 混合";
+    return `开盘前 ${preOpen.leadSec} 秒评估 ${route}，盘前未预留时按常规混合路由核验`;
+  }
   if (hybrid) {
     const { makerOffset, makerTtlSec } = resolveEvGate(evGate);
     return `第 2 秒起至第 55 秒前优先 FOK，可回退至被动挂单（卖一价减 ${makerOffset / 100}¢，约 ${makerTtlSec} 秒后请求撤单）`;
@@ -112,6 +125,43 @@ export function HybridTerms({ evGate }: { evGate?: EvGate }) {
   );
 }
 
+export function PreOpenTerms({ plan }: { plan: PreOpenPlan }) {
+  const isRoute1a = plan.preset === "route1a";
+  return (
+    <>
+      <p className="pm-meta pm-caution">
+        实验性盘前实盘 · {isRoute1a ? "Route-1a" : "Route-3b"} 在开盘前{" "}
+        {plan.leadSec} 秒尝试下单。 盘前固定使用 Coinbase BTC-USD
+        秒线和独立模型，所选行情源和三种模式的常规门槛不适用于盘前。
+        可能出现负净期望，无法保证成交或提高胜率。
+      </p>
+      <p className="pm-meta">
+        盘前单笔本金最多 ${plan.maxNotionalCents / 100}，仍受每份最高买价限制。
+        盘口隐含概率至少 {plan.minMarketProb / 100}%，模型概率高出盘口不超过{" "}
+        {plan.maxDivergence / 100} 个百分点。 FOK 要求卖一不高于{" "}
+        {plan.fokCap / 100}¢，扫单上限 {plan.fokSweepCap / 100}¢。
+        {isRoute1a
+          ? "盘前只用 FOK，不设扣费后净期望门槛。"
+          : `每份 FOK 扣费后净期望须 ≥ ${plan.minFokEdge / 100}¢。`}
+      </p>
+      {plan.enableMaker && (
+        <p className="pm-meta">
+          FOK
+          条件不满足且信号连错少于两次时，可改用只挂单（PostOnly），报价至少比卖一低{" "}
+          {plan.makerOffset / 100}¢，最高 74¢。 开盘后{" "}
+          {plan.makerCancelAfterOpenSec} 秒请求撤单
+          {plan.spotCancelTenthsBp > 0 &&
+            `，现货反向波动达到 ${plan.spotCancelTenthsBp / 10} 个基点时提前请求撤单`}
+          。确认撤单前仍可能成交。
+        </p>
+      )}
+      <p className="pm-meta">
+        盘前未预留时才会在开盘后尝试常规混合路由。以下规则仅适用于常规开局。
+      </p>
+    </>
+  );
+}
+
 export function EarlyOption({
   checked,
   onChange,
@@ -135,7 +185,7 @@ export function EarlyOption({
       <p className="pm-meta">
         开局后前 2
         秒尝试计算模拟信号，对比标准信号和两次卖价。模拟不下单、不占额度，也不会自动切换到实盘。
-        实盘仍按标准信号从第 2 秒起核验。
+        常规开局从第 2 秒起核验。
       </p>
     </div>
   );
@@ -149,11 +199,14 @@ export function EntryWindow({
   gtd = false,
   hybrid = false,
   evGate,
+  preOpen,
   fixedShares = false,
   onGtdChange,
   onHybridChange,
+  onPreOpenChange,
   supportsGtd = false,
   supportsHybrid = false,
+  supportsPreOpen = false,
 }: {
   draft: Draft;
   limit: number;
@@ -162,17 +215,35 @@ export function EntryWindow({
   gtd?: boolean;
   hybrid?: boolean;
   evGate?: EvGate;
+  preOpen?: PreOpenPlan;
   fixedShares?: boolean;
   supportsGtd?: boolean;
   supportsHybrid?: boolean;
+  supportsPreOpen?: boolean;
   onGtdChange?: (gtd: boolean) => void;
   onHybridChange?: (hybrid: boolean) => void;
+  onPreOpenChange?: (preOpen: PreOpenPlan | undefined) => void;
 }) {
-  const { minimum, late, error } = readEntry(draft, limit, gtd, hybrid);
-  const modeValue = hybrid && !fixedShares ? "hybrid" : gtd ? "gtd" : "fok";
+  const { minimum, late, error } = readEntry(
+    draft,
+    limit,
+    gtd,
+    hybrid,
+    preOpen,
+  );
+  const modeValue =
+    preOpen?.enabled && !fixedShares
+      ? preOpen.preset === "route1a"
+        ? "preopen1a"
+        : "preopen3b"
+      : hybrid && !fixedShares
+        ? "hybrid"
+        : gtd
+          ? "gtd"
+          : "fok";
   return (
     <div className="pm-entry">
-      {onGtdChange && (supportsGtd || gtd || hybrid) && (
+      {onGtdChange && (supportsGtd || gtd || hybrid || preOpen?.enabled) && (
         <label className="pm-input pm-signal-options">
           下单模式
           <select
@@ -181,7 +252,16 @@ export function EntryWindow({
             onChange={(e) => {
               const next = e.target.value;
               onGtdChange(next === "gtd");
-              onHybridChange?.(next === "hybrid");
+              onHybridChange?.(
+                next === "hybrid" ||
+                  next === "preopen3b" ||
+                  next === "preopen1a",
+              );
+              if (next === "preopen3b")
+                onPreOpenChange?.(defaultPreOpenPlan("route3b"));
+              else if (next === "preopen1a")
+                onPreOpenChange?.(defaultPreOpenPlan("route1a"));
+              else onPreOpenChange?.(undefined);
             }}
           >
             <option value="fok">原有模式 · 即时全额成交（FOK）</option>
@@ -193,10 +273,37 @@ export function EntryWindow({
                 智能混合路由 · FOK + 短时 GTD Maker
               </option>
             )}
+            {onPreOpenChange && (supportsPreOpen || preOpen?.enabled) && (
+              <>
+                <option
+                  value="preopen3b"
+                  disabled={!supportsPreOpen || fixedShares}
+                >
+                  盘前混合 · Route-3b（提前 2 秒，实验）
+                </option>
+                <option
+                  value="preopen1a"
+                  disabled={!supportsPreOpen || fixedShares}
+                >
+                  盘前纯 FOK · Route-1a（提前 3 秒，实验）
+                </option>
+              </>
+            )}
           </select>
         </label>
       )}
-      {hybrid && !fixedShares ? (
+      {preOpen?.enabled && !fixedShares ? (
+        supportsPreOpen ? (
+          <>
+            <PreOpenTerms plan={preOpen} />
+            <HybridTerms evGate={evGate} />
+          </>
+        ) : (
+          <p className="pm-field-error" role="alert">
+            当前后台未确认支持盘前混合路由，请先检查 VPS 版本。
+          </p>
+        )
+      ) : hybrid && !fixedShares ? (
         supportsHybrid ? (
           <HybridTerms evGate={evGate} />
         ) : (

@@ -262,7 +262,7 @@ export async function decide(
     if (!key) return finish("error");
     // Only frozen opening numbers. Do not spread/serialize round, picks, timestamps,
     // prices, modes, review, settlement, result, source or any unknown attached fields.
-    // Supports v2.2.0 / v2.1.0 (10 features), v2.0.0 (9 features) and legacy v1.12.0 (12 features).
+    // Supports v2.3.0 / v2.2.0 / v2.1.0 (10 features), v2.0.0 (9 features) and legacy v1.12.0 (12 features).
     const featureCount = Array.isArray(round?.features)
       ? round.features.length
       : -1;

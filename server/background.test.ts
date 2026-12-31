@@ -3,7 +3,9 @@ import { openDatabase } from "../scripts/sqlite.mjs";
 import type { LiveWallet } from "../client/src/lib/liveWallet";
 import type { LocalPlan, LocalStart, LocalState } from "../shared/background";
 import type { LiveMarket } from "../shared/live-market";
-import { slot, type Round } from "../shared/pulse";
+import { slot, type Bar, type Round } from "../shared/pulse";
+import { defaultPreOpenPlan } from "../shared/live-order";
+import { createPreOpenFeed } from "./preopen-feed";
 import { MarketError } from "./live-market";
 import { createBackground } from "./background";
 import type { D1 } from "./db";
@@ -5074,5 +5076,376 @@ it("rejects hybrid plus fixed shares, late entry or plain GTD before authorizing
     expect((await f.handle({ ...input, plan })).status).toBe(409);
   expect(db.configureHybrid?.(false)).toBe(false);
   expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+function preOpenFixture(
+  options: {
+    prior?: number;
+    missing?: boolean;
+    asks?: number[];
+    store?: ReturnType<typeof runtimeFixture> & { prewarm: boolean };
+  } = {},
+) {
+  const store = options.store ?? { ...runtimeFixture(), prewarm: true };
+  const preFeed = createPreOpenFeed({
+    nowMs: () => Date.now(),
+    requireDualFeed: true,
+    webSocketCtor: undefined,
+  });
+  // Disable real network sockets in unit test
+  preFeed.start = () => {};
+  preFeed.stop = () => {};
+
+  const makePrior60 = (slotT: number): Bar[] => {
+    const bars: Bar[] = [];
+    let px = 88_000;
+    for (let i = 0; i < 60; i++) {
+      const step = i % 3 === 0 ? 10 : i % 3 === 1 ? -5 : 8;
+      const o = px;
+      const c = px + step;
+      bars.push({
+        t: slotT - (61 - i) * 60,
+        o,
+        h: Math.max(o, c) + 6,
+        l: Math.min(o, c) - 6,
+        c,
+        v: 20,
+      });
+      px = c;
+    }
+    return bars;
+  };
+  const prior60 = makePrior60(first);
+  const startPx = prior60[59].c;
+  const pick = { side: 0, prior: options.prior ?? 0, need: 0.6 };
+  const prev = options.missing
+    ? null
+    : ({
+        t: first - 300,
+        anchor: startPx,
+        source: "live",
+        end: null,
+        proxy: null,
+        picks: { base: pick, normal: pick, strict: pick },
+      } as Round);
+  const read = vi.fn<NonNullable<LiveWallet["readGtd"]>>(async () => ({
+    state: "live",
+    filled: 0,
+    paid: 0,
+  }));
+  const cancel = vi.fn<NonNullable<LiveWallet["cancelGtd"]>>(async () => {});
+  const f = fixture("CA", store, {
+    prime: async () => {},
+    preOpenFeed: () => preFeed,
+    preOpenContext: async (_db, targetT) =>
+      targetT === first ? { bars: prior60, prev } : null,
+  });
+  Object.assign(f.client, { readGtd: read, cancelGtd: cancel });
+  f.sent.mockResolvedValue({ status: "submitted", orderId: orderHash });
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await guard();
+    await req.gtd?.beforePost(orderHash);
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  const asks = options.asks ?? [0.73];
+  let index = 0;
+  f.io.book.mockImplementation(async (nowSec, _disp, _sig, _hint, targetT) => {
+    const slotT = targetT ?? slot(nowSec);
+    const m = quote(slotT);
+    m.t = slotT;
+    m.closesAt = slotT + 300;
+    m.slug = "btc-updown-5m-" + slotT;
+    m.now = nowSec;
+    m.up.timestamp = nowSec;
+    m.down.timestamp = nowSec;
+    const ask = asks[Math.min(index++, asks.length - 1)];
+    const bid = Number((ask - 0.01).toFixed(2));
+    m.up.bids = [{ price: bid, size: 300 }];
+    m.up.asks = [{ price: ask, size: 300 }];
+    m.down.bids = [{ price: Number((1 - ask).toFixed(2)), size: 300 }];
+    m.down.asks = [{ price: Number((1 - bid).toFixed(2)), size: 300 }];
+    return m;
+  });
+
+  const run = async (override: Partial<LocalPlan> = {}) => {
+    await f.start({
+      source: "coinbase",
+      mode: "base",
+      limit: 7600,
+      hybrid: true,
+      preOpen: defaultPreOpenPlan("route3b"),
+      ...override,
+    });
+    await advance(first - begin - 2.5);
+    for (let i = 0; i < 58; i++) {
+      const tsMs = (first - 60 + i) * 1000 + 100;
+      const cbPx = startPx + (34 * (i + 1)) / 58;
+      preFeed.ingestCoinbase(cbPx, tsMs);
+      preFeed.ingestBinance(cbPx * 1.0012, tsMs);
+    }
+    preFeed.setClockSample(18, 12, "binance", Date.now());
+    await advance(0.6);
+    await flushRecovery();
+  };
+  return { ...f, run, store, read, cancel, preFeed };
+}
+
+it("executes Route-3b pre-open PostOnly GTD at t-2s with preOpenKey, SpotCancel, and prevents duplicate V2.2 fallback in the same slot", async () => {
+  const f = preOpenFixture();
+  const { store, preFeed, cancel } = f;
+  await f.run();
+  expect((await f.status()).supportsPreOpen).toBe(true);
+  expect(store.load()?.preOpenKey).toBeTruthy();
+  expect(store.load()?.hybridKey).toBeUndefined();
+  expect(store.load()?.sessionKey).toBeUndefined();
+
+  expect(f.buy).toHaveBeenCalledOnce();
+  const req = f.buy.mock.calls[0]?.[0];
+  expect(req?.preOpen).toBe(true);
+  expect(req?.gtd?.postOnly).toBe(true);
+  expect(req?.gtd?.preOpen).toBe(true);
+  expect(req?.maxPrice).toBe(0.71);
+  expect((await f.status()).resting?.until).toBe(first + 20);
+
+  // Spot reverses by -2.5bp -> SpotCancel immediately triggers cancelGtd before t+20s!
+  const anchorSpot = preFeed.latestSpot()!.price;
+  preFeed.ingestCoinbase(anchorSpot * (1 - 0.00025), Date.now());
+  await advance(1);
+  await flushRecovery();
+  expect(cancel).toHaveBeenCalledWith(orderHash);
+
+  // Advancing past t = first + 3s must NOT place a duplicate V2.2 order on the same slot!
+  await advance(5);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+
+it("fails closed on pre-open clock drift >= 100ms and seamlessly falls back to V2.2_BayesRouter at t+2s", async () => {
+  const store = { ...runtimeFixture(), prewarm: true };
+  const preFeed = createPreOpenFeed({
+    nowMs: () => Date.now(),
+    requireDualFeed: false,
+    webSocketCtor: undefined,
+  });
+  preFeed.start = () => {};
+  preFeed.stop = () => {};
+  // Clock unsynced (drift = 150ms >= 100ms) -> pre-open leg must fail-closed!
+  preFeed.setClockSample(150, 15, "binance", (first - 2) * 1000);
+
+  const read = vi.fn<NonNullable<LiveWallet["readGtd"]>>(async () => ({
+    state: "closed",
+    filled: 0,
+    paid: 0,
+  }));
+  const cancel = vi.fn<NonNullable<LiveWallet["cancelGtd"]>>(async () => {});
+  const f = fixture("CA", store, {
+    prime: async () => {},
+    preOpenFeed: () => preFeed,
+    preOpenContext: async () => null,
+  });
+  Object.assign(f.client, { readGtd: read, cancelGtd: cancel });
+  f.sent.mockResolvedValue({ status: "matched", orderId: orderHash });
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  f.io.signal.mockImplementation(async (_db, _src, _mode, nowSec) => ({
+    venue: "coinbase" as const,
+    round: {
+      t: slot(nowSec),
+      version: "2.3.0" as const,
+      anchor: 88_000,
+      z: 0.45,
+      zHyb: 0.44,
+      zPhys: 0.42,
+      scaleHyb: 12,
+      oppWickRatio: 0.05,
+      flips15: 0.3,
+      slow: 10,
+      correction: 0,
+      prob: 0.74,
+      score: 0.74,
+      features: Array(10).fill(0),
+      picks: {
+        base: { side: 1 as const, prior: 0, need: 0.6 },
+        normal: { side: 1 as const, prior: 0, need: 0.678 },
+        strict: { side: 1 as const, prior: 0, need: 0.722 },
+      },
+      open: 88_015,
+      review: null,
+      proxy: null,
+      end: null,
+      official: null,
+      ai: null,
+      source: "live" as const,
+    },
+  }));
+  f.io.book.mockImplementation(async (nowSec) => {
+    const m = quote(nowSec);
+    m.up.bids = [{ price: 0.65, size: 200 }];
+    m.up.asks = [{ price: 0.67, size: 200 }];
+    m.down.bids = [{ price: 0.33, size: 200 }];
+    m.down.asks = [{ price: 0.35, size: 200 }];
+    return m;
+  });
+
+  await f.start({
+    source: "coinbase",
+    mode: "base",
+    limit: 7600,
+    hybrid: true,
+    preOpen: defaultPreOpenPlan("route3b"),
+  });
+
+  // At t = first - 2s: pre-open degrades due to clock drift -> zero orders yet
+  await advance(first - begin - 2);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledTimes(0);
+
+  // At t = first + 3s: V2.2_BayesRouter fallback fires FOK cleanly!
+  await advance(5);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledOnce();
+  const req = f.buy.mock.calls[0]?.[0];
+  expect(req?.preOpen).toBeUndefined();
+  expect(req?.gtd).toBeUndefined();
+  f.engine.stop();
+});
+
+it("keeps the pre-open 74c sweep cap under a 76c authorization", async () => {
+  const f = preOpenFixture({ asks: [0.66] });
+  f.sent.mockResolvedValue({ status: "matched", orderId: orderHash });
+  await f.run();
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(f.buy.mock.calls[0]?.[0]).toMatchObject({
+    preOpen: true,
+    maxPrice: 0.74,
+  });
+  expect(await orders()).toMatchObject([{ status: "matched", t: first }]);
+  f.engine.stop();
+});
+
+it.each([
+  ["missing prior", { missing: true }],
+  ["unresolved skip after two misses", { prior: 2 }],
+  ["FOK to maker before reservation", { asks: [0.66, 0.73] }],
+  ["maker price cut before reservation", { asks: [0.73, 0.72] }],
+] as const)("blocks unsafe pre-open %s", async (_name, opts) => {
+  const f = preOpenFixture(opts);
+  await f.run();
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  f.engine.stop();
+});
+
+it("rechecks the pre-open route after reservation and never retries at open", async () => {
+  const f = preOpenFixture({ asks: [0.66, 0.66, 0.66, 0.73] });
+  await f.run({ limit: 7400 });
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ status: "aborted", t: first }]);
+  await advance(8);
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});
+
+it("stops a reserved pre-open order if signing crosses T", async () => {
+  const f = preOpenFixture();
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await req.gtd?.beforePost(orderHash);
+    await new Promise((r) => setTimeout(r, 2100));
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  await f.run();
+  await advance(6);
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([{ status: "aborted", t: first }]);
+  f.engine.stop();
+});
+
+it("cancels a restored pre-open GTD after checking the receipt, without a fresh TTL", async () => {
+  const f = preOpenFixture();
+  await f.run({ hybrid: undefined });
+  expect(f.sent).toHaveBeenCalledOnce();
+  const before = await f.status();
+  expect(before.resting?.until).toBe(first + 20);
+  f.engine.shutdown();
+  const resumed = preOpenFixture({ store: f.store });
+  await advance(1);
+  await flushRecovery();
+  await flushRecovery();
+  await advance(0.3);
+  expect(resumed.read).toHaveBeenCalledWith(
+    expect.objectContaining({ preOpen: true, t: first, orderId: orderHash }),
+  );
+  expect(resumed.cancel).toHaveBeenCalledWith(orderHash);
+  expect((await resumed.status()).resting?.until).toBe(first + 20);
+  expect(resumed.buy).not.toHaveBeenCalled();
+  resumed.engine.stop();
+});
+
+it("releases an invalid pre-open grant instead of falling back after the bell", async () => {
+  const f = preOpenFixture();
+  f.client.refresh.mockImplementation(async () => {
+    if (Date.now() >= (first - 2) * 1000) throw new InvalidSession();
+  });
+  await f.run();
+  await advance(6);
+  expect((await f.status()).waiting).toBe("authorization");
+  expect(f.store.load()?.preOpenKey).toBeUndefined();
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  f.engine.stop();
+});
+
+it("does not retry a pre-open permission refusal in the ordinary opening window", async () => {
+  const f = preOpenFixture();
+  f.io.country.mockImplementation(async () =>
+    Date.now() >= (first - 2) * 1000 ? "NZ" : "CA",
+  );
+  await f.run();
+  await advance(6);
+  expect((await f.status()).waiting).toBe("permission");
+  expect(f.io.signal).not.toHaveBeenCalled();
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  f.engine.stop();
+});
+
+it("rejects an old resume tab until pre-open is confirmed or explicitly removed", async () => {
+  const f = preOpenFixture();
+  const preOpen = defaultPreOpenPlan();
+  await f.start({
+    source: "coinbase",
+    mode: "base",
+    limit: 7600,
+    hybrid: true,
+    preOpen,
+  });
+  const paused = await (await f.handle(hold)).json();
+  const resume = { ...go(paused), hybrid: true };
+  expect((await f.handle(resume)).status).toBe(409);
+  expect(
+    (await f.handle({ ...resume, preOpen: { ...preOpen, leadSec: undefined } }))
+      .status,
+  ).toBe(409);
+  expect(await f.status()).toMatchObject({ paused: true, plan: { preOpen } });
+  expect((await f.handle({ ...resume, preOpen })).status).toBe(200);
+  expect(f.store.load()?.preOpenKey).toBeTruthy();
+  const again = await (await f.handle(hold)).json();
+  expect((await f.handle({ ...go(again), preOpen: null })).status).toBe(200);
+  expect((await f.status()).plan?.preOpen).toBeUndefined();
+  expect(f.store.load()?.preOpenKey).toBeUndefined();
+  expect(f.store.load()?.hybridKey).toBeTruthy();
+  expect(f.buy).not.toHaveBeenCalled();
   f.engine.stop();
 });

@@ -442,7 +442,7 @@ export function StatsView({ mode, setMode, openModal }: MainProps) {
               ? `${day(s.from)} ${clock(s.from)} 至 ${day(s.to)} ${clock(s.to)} 开局 · `
               : ""}
             {s.count} 场，含 {s.archived} 场历史回放和 {s.backfill} 场补录。
-            {s.archived > 0 ? "历史回放保留旧版信号，未用 2.2.0 重算。" : ""}
+            {s.archived > 0 ? "历史回放保留旧版信号，未用 2.3.0 重算。" : ""}
             {basis === "official"
               ? "仅统计官方已结算且有提示的场次。"
               : "代理按开局前及结束前一分钟 OHLC4 比较，不等于官方结算。"}
@@ -587,7 +587,7 @@ export function Detail({
       <h3>开局依据</h3>
       {r.version ? (
         <p>
-          Pulse5 v{r.version}（{r.version === "2.2.0" ? "V2.2_BayesRouter" : r.version === "2.1.0" ? "V2.1_DualApex" : "V2_Apex"}）开局前连错 {p.prior} 次。
+          Pulse5 v{r.version}（{r.version === "2.3.0" ? "V2.3_PreOpenHybrid" : r.version === "2.2.0" ? "V2.2_BayesRouter" : r.version === "2.1.0" ? "V2.1_DualApex" : "V2_Apex"}）开局前连错 {p.prior} 次。
           {venue ? "按该来源的代理结果计数。" : "开局时优先用已到达的官方结果，缺失时用代理结果。"}
           |Z|
           = {num(Math.abs(r.z), 4)}
@@ -653,7 +653,7 @@ export function About({ mode }: { mode: Mode }) {
       <p>
         可手动或自动让 Gemini 复核当前来源的开局，所有来源每场合计一次。备用结果不计入预测记录和风险统计，也不触发通知。
       </p>
-      <h3>V2.2 五级门槛 · 模型概率 / |Z|</h3>
+      <h3>V2.3 常规开局五级门槛 · 模型概率 / |Z|</h3>
       <div className="levelrow">
         <span>连错</span>
         <span>{labels.base}</span>
@@ -675,7 +675,7 @@ export function About({ mode }: { mode: Mode }) {
         </div>
       ))}
       <p>
-        V2.2 结合两个模型估计概率，实际命中率会有差异。与上次失误同向时，
+        常规开局沿用 V2.2，结合两个模型估计概率，实际命中率会有差异。与上次失误同向时，
         {labels.base}的门槛再提高 0.8 个百分点，{labels.normal}和{labels.strict}再提高 1 个百分点。
         三种模式连错两次及以上都会跳过紧接的一场。方向冲突、|Z| 超过 1.20、反向影线过长或近 15 分钟方向反复变动时观望。
       </p>
@@ -683,6 +683,9 @@ export function About({ mode }: { mode: Mode }) {
         实盘默认用 Bayes45 结合现货和盘口。盘口隐含概率低于 54% 或模型概率高出盘口超过
         12 个百分点时跳过。FOK 每份扣费后净期望门槛为 −0.5¢，允许小幅负期望。
         VPS 可选混合路由，优先尝试 FOK。若改用被动挂单，默认报价至少低于卖一 2¢，约 45 秒后请求撤销余单。连错两次及以上时停用这一回退方式。
+      </p>
+      <p>
+        VPS 固定本金任务可手动启用实验性盘前策略。Route-3b 在开盘前 2 秒尝试 FOK 或被动挂单，Route-1a 在开盘前 3 秒仅尝试 FOK。两者都使用独立的 Coinbase 模型，可能接受负净期望。这里的常规开局信号与盘前实盘方向可能不同。
       </p>
       <p>
         信号筛选不会改写已确认的八档计划。失误后，下一档的金额或份数可能增加。

@@ -7,6 +7,7 @@ import {
   principalFor,
   resolveEvGate,
   sameEvGate,
+  samePreOpenPlan,
   validateBook,
   type Ledger,
   type Sequence,
@@ -48,6 +49,10 @@ export function sameSizing(a: Sizing, b: Sizing) {
   );
 }
 
+export function samePreOpen(a: LocalPlan["preOpen"], b: LocalPlan["preOpen"]) {
+  return a && b ? samePreOpenPlan(a, b) : a === b;
+}
+
 // Compare effective settings, including options not exposed by the editor.
 // Older saved plans omit default flags and the default EV threshold.
 export function samePlan(a: LocalPlan, b: LocalPlan) {
@@ -62,6 +67,7 @@ export function samePlan(a: LocalPlan, b: LocalPlan) {
     a.limit === b.limit &&
     !!a.gtd === !!b.gtd &&
     !!a.hybrid === !!b.hybrid &&
+    samePreOpen(a.preOpen, b.preOpen) &&
     !!a.earlyCompare === !!b.earlyCompare &&
     a.late?.min === b.late?.min &&
     a.late?.until === b.late?.until &&

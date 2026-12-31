@@ -19,7 +19,7 @@ import {
   isRunning,
   localCommand,
 } from "./lib/localBackground";
-import { samePlan } from "./lib/livePlan";
+import { samePlan, samePreOpen } from "./lib/livePlan";
 import {
   EarlyOption,
   EntryWindow,
@@ -77,7 +77,8 @@ const OpeningHistory = memo(function OpeningHistory({
           {r.side && <Side value={r.side} />}
         </span>
         <span className="pm-opening-time">
-          核验 {r.checks} 轮 · 末次 +{r.at - r.t} 秒
+          核验 {r.checks} 轮 · 末次 {r.at >= r.t ? "+" : ""}
+          {r.at - r.t} 秒
         </span>
       </div>
       <p>{r.reason}</p>
@@ -157,6 +158,9 @@ export function BackgroundPanel({
   const [entry, setEntry] = useState(entryDraft);
   const [gtd, setGtd] = useState(false);
   const [hybrid, setHybrid] = useState(false);
+  const [preOpen, setPreOpen] = useState<
+    import("@shared/live-order").PreOpenPlan | undefined
+  >(undefined);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
@@ -188,6 +192,7 @@ export function BackgroundPanel({
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
   const supportsGtd = vps && state?.supportsGtd === true;
   const supportsHybrid = supportsGtd && state?.supportsHybrid === true;
+  const supportsPreOpen = supportsHybrid && state?.supportsPreOpen === true;
   const canAdjust = supportsGtd && state?.supportsReconfigure === true;
   const cancelOnly =
     !failed &&
@@ -200,12 +205,15 @@ export function BackgroundPanel({
   const steps = p?.shareSteps ?? p?.stakes;
   const formatStep = (n: number) =>
     fixedShares ? num(n / 100) + " 份" : money(n);
-  const modeChanged = vps && (gtd !== !!p?.gtd || hybrid !== !!p?.hybrid);
+  const preOpenChanged = !samePreOpen(preOpen, p?.preOpen);
+  const modeChanged =
+    vps && (gtd !== !!p?.gtd || hybrid !== !!p?.hybrid || preOpenChanged);
   const { late, error: entryError } = readEntry(
     entry,
     p?.limit ?? 0,
     gtd,
     hybrid,
+    preOpen,
   );
   const shareIssue =
     fixedShares && (!gtd || state?.supportsFixedShares !== true);
@@ -213,6 +221,7 @@ export function BackgroundPanel({
     !!entryError ||
     (gtd && !supportsGtd) ||
     (hybrid && (!supportsHybrid || fixedShares)) ||
+    (!!preOpen?.enabled && (!supportsPreOpen || fixedShares)) ||
     shareIssue;
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
   const editedOptions =
@@ -285,6 +294,7 @@ export function BackgroundPanel({
       setEntry(entryDraft(p?.late));
       setGtd(vps && p?.gtd === true);
       setHybrid(vps && p?.hybrid === true);
+      setPreOpen(vps && p?.preOpen ? { ...p.preOpen } : undefined);
       setEarlyCompare(vps && p?.earlyCompare === true);
       setConfirmation(pauseKey);
       return;
@@ -294,6 +304,7 @@ export function BackgroundPanel({
       ...p,
       gtd: (vps ? gtd : p.gtd) || undefined,
       hybrid: (vps ? hybrid : p.hybrid) || undefined,
+      preOpen: vps ? preOpen : p.preOpen,
       earlyCompare: (vps ? earlyCompare : p.earlyCompare) || undefined,
       late,
     };
@@ -327,6 +338,11 @@ export function BackgroundPanel({
                   ...(!revised && vps && gtd !== !!p.gtd ? { gtd } : {}),
                   ...(!revised && vps && hybrid !== !!p.hybrid
                     ? { hybrid }
+                    : {}),
+                  // Echo the approved pre-open rules even for a plain resume.
+                  // Older tabs cannot acknowledge a strategy they do not show.
+                  ...(vps && (p.preOpen || expected.preOpen)
+                    ? { preOpen: expected.preOpen ?? null }
                     : {}),
                   ...(!revised && vps && earlyCompare !== !!p?.earlyCompare
                     ? { earlyCompare }
@@ -523,11 +539,14 @@ export function BackgroundPanel({
             gtd={gtd}
             hybrid={hybrid}
             evGate={p.evGate}
+            preOpen={preOpen}
             fixedShares={fixedShares}
             supportsGtd={supportsGtd}
             supportsHybrid={supportsHybrid}
+            supportsPreOpen={supportsPreOpen}
             onGtdChange={vps ? setGtd : undefined}
             onHybridChange={vps ? setHybrid : undefined}
+            onPreOpenChange={vps ? setPreOpen : undefined}
           />
           {vps && (
             <EarlyOption
@@ -539,13 +558,15 @@ export function BackgroundPanel({
           {(edited || modeChanged) && !blocked && (
             <p role="status">
               {modeChanged
-                ? hybrid
-                  ? "确认后改用智能混合路由（FOK + 短时 GTD Maker）。"
-                  : gtd
-                    ? "确认后改用限价挂单。"
-                    : "确认后改用原有模式。"
+                ? preOpen?.enabled
+                  ? "确认后启用盘前实盘，常规开局使用智能混合路由。"
+                  : hybrid
+                    ? "确认后改用智能混合路由（FOK + 短时 GTD Maker）。"
+                    : gtd
+                      ? "确认后改用限价挂单。"
+                      : "确认后改用原有模式。"
                 : "确认后更改下单时段。"}
-              {entrySummary(late, p.limit, gtd, hybrid, p.evGate)}。
+              {entrySummary(late, p.limit, gtd, hybrid, p.evGate, preOpen)}。
             </p>
           )}
           <div className="pm-run-actions">
@@ -564,11 +585,13 @@ export function BackgroundPanel({
               }
               onClick={() => change()}
             >
-              {hybrid
-                ? "确认混合路由并继续实盘"
-                : gtd
-                  ? "确认限价挂单并继续实盘"
-                  : "确认继续实盘"}
+              {preOpen?.enabled
+                ? "确认盘前策略并继续实盘"
+                : hybrid
+                  ? "确认混合路由并继续实盘"
+                  : gtd
+                    ? "确认限价挂单并继续实盘"
+                    : "确认继续实盘"}
             </button>
           </div>
         </div>
@@ -617,6 +640,17 @@ export function BackgroundPanel({
       {vps && state?.executionCountry && (
         <p className="pm-meta">
           自动交易使用 VPS 出口 IP · 任务绑定地区 {state.executionCountry}
+        </p>
+      )}
+      {vps && p?.preOpen?.enabled && state?.preOpenFeed && (
+        <p className="pm-meta" role="status">
+          盘前秒线 · Coinbase{" "}
+          {state.preOpenFeed.coinbaseConnected ? "在线" : "重连中"} · Binance
+          校验 {state.preOpenFeed.binanceConnected ? "在线" : "重连中"} ·
+          毫秒对时{" "}
+          {state.preOpenFeed.synced
+            ? `已同步 (${state.preOpenFeed.driftMs ?? 0}ms)`
+            : `未同步（${state.preOpenFeed.driftMs ?? "—"}ms，跳过盘前评估）`}
         </p>
       )}
       {error && (
@@ -689,17 +723,30 @@ export function BackgroundPanel({
           </div>
           <div>
             <small>
-              {p.hybrid
-                ? "智能混合路由 · FOK/GTD"
-                : p.gtd
-                  ? "限价挂单 · GTD"
-                  : p.late
-                    ? "延长时段 · 沿用原开局"
-                    : supportsGtd
-                      ? "原有模式 · FOK"
-                      : "下单时段"}
+              {p.preOpen?.enabled
+                ? p.preOpen.preset === "route1a"
+                  ? "盘前纯 FOK · Route-1a"
+                  : "盘前混合 · Route-3b"
+                : p.hybrid
+                  ? "智能混合路由 · FOK/GTD"
+                  : p.gtd
+                    ? "限价挂单 · GTD"
+                    : p.late
+                      ? "延长时段 · 沿用原开局"
+                      : supportsGtd
+                        ? "原有模式 · FOK"
+                        : "下单时段"}
             </small>
-            <b>{entrySummary(p.late, p.limit, p.gtd, p.hybrid, p.evGate)}</b>
+            <b>
+              {entrySummary(
+                p.late,
+                p.limit,
+                p.gtd,
+                p.hybrid,
+                p.evGate,
+                p.preOpen,
+              )}
+            </b>
             {p.gtd && <small>无最低触发价 · 允许部分成交</small>}
             {p.hybrid && <small>FOK 优先 · 连错两次起不回退挂单</small>}
           </div>
@@ -707,7 +754,7 @@ export function BackgroundPanel({
             <div>
               <small>极速开局模拟</small>
               <b>{p.earlyCompare ? "已开启 · 只读" : "关闭"}</b>
-              <small>实盘使用标准信号</small>
+              <small>模拟信号不参与实盘</small>
             </div>
           )}
           {hot && state.resumeAt && (

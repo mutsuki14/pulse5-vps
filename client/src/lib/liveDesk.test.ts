@@ -6,6 +6,7 @@ import {
   badLimits,
   cents,
   checkIntent,
+  defaultPreOpenPlan,
   planOrder,
   signalError,
   type OrderIntent,
@@ -575,5 +576,62 @@ it.each(["stable", "lower ask", "crossed", "expired"])(
       maxPrice: 0.72,
       gtd: { postOnly: true },
     });
+  },
+);
+
+it.each(["missing", "stable", "expired", "changed"])(
+  "requires a live pre-open check at reservation, signing and dispatch (%s)",
+  async (scenario) => {
+    const d = desk();
+    const i = intent();
+    now = t - 2;
+    d.state.market = book(now);
+    const order: OrderIntent = {
+      ...i,
+      preOpen: true,
+      preOpenPlan: defaultPreOpenPlan(),
+      venue: "coinbase",
+    };
+    const verify = vi.fn(() => {});
+    d.state.afterSignature = () => {
+      if (scenario === "expired") now = t;
+      if (scenario === "changed")
+        verify.mockImplementation(() => {
+          throw Error("route changed");
+        });
+    };
+    const run = execute(
+      d.wallet as unknown as LiveWallet,
+      order,
+      () => {},
+      "HK",
+      d.deps,
+      {
+        refresh: d.wallet.refresh,
+        dispatch: vi.fn(),
+        ...(scenario === "missing" ? {} : { verifyPreOpen: verify }),
+      },
+    );
+    if (scenario === "stable") {
+      await expect(run).resolves.toMatchObject({ status: "matched" });
+      expect(verify).toHaveBeenCalledTimes(3);
+      expect(d.buy.mock.calls[0][0]).toMatchObject({
+        preOpen: true,
+        preOpenT: t,
+      });
+      expect(d.sent).toHaveBeenCalledOnce();
+    } else {
+      await expect(run).rejects.toThrow();
+      expect(d.sent).not.toHaveBeenCalled();
+      if (scenario === "missing") {
+        expect(d.ledger).not.toHaveBeenCalled();
+      } else {
+        expect(d.ledger).toHaveBeenLastCalledWith({
+          op: "finish",
+          id: "hold",
+          status: "aborted",
+        });
+      }
+    }
   },
 );

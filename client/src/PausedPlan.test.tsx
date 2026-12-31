@@ -5,6 +5,7 @@ import type { LocalPlan, LocalState } from "@shared/background";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { PausedOrderReview, PausedPlan } from "./PausedPlan";
 import { CashInput } from "./TradingFields";
+import { defaultPreOpenPlan } from "@shared/live-order";
 import { samePlan } from "./lib/livePlan";
 
 const dollars: LocalPlan = {
@@ -369,8 +370,14 @@ it("resumes untouched plans without sending editor defaults and reconfigures onl
     earlyCompare: true as const,
     evGate: { enabled: false, minNetEv: 320 },
   };
+  const preOpenPlan: LocalPlan = {
+    ...dollars,
+    hybrid: true,
+    preOpen: defaultPreOpenPlan("route3b"),
+  };
   for (const [original, revised, op] of [
     [entry, entry, "resume"],
+    [preOpenPlan, preOpenPlan, "resume"],
     [shares, shares, "resume"],
     [entry, dollars, "reconfigure"],
   ] as const) {
@@ -386,6 +393,8 @@ it("resumes untouched plans without sending editor defaults and reconfigures onl
         state: {
           ...paused,
           plan: original,
+          supportsHybrid: true,
+          supportsPreOpen: true,
           planHold: op === "resume" ? hold : undefined,
         },
         failed: false,
@@ -413,7 +422,9 @@ it("resumes untouched plans without sending editor defaults and reconfigures onl
         ? { plan: revised }
         : original.shareSteps
           ? { shareSteps: original.shareSteps }
-          : {}),
+          : original.preOpen
+            ? { preOpen: original.preOpen }
+            : {}),
     });
     expect(refresh).toHaveBeenCalledOnce();
     mock.mockClear();
@@ -502,5 +513,47 @@ it("keeps the confirmed hybrid plan and custom gate, and blocks an incompatible 
   expect(result).toContain("智能混合路由");
   expect(result).toContain("卖一价减 3¢");
   expect(result).toContain("35 秒后请求撤单");
+  expect(submit).toHaveBeenCalledExactlyOnceWith(original);
+});
+
+it("compares all pre-open settings and restores the exact approved preset on resume", () => {
+  const preOpen = {
+    ...defaultPreOpenPlan("route3b"),
+    makerCancelAfterOpenSec: 30,
+  };
+  const original: LocalPlan = { ...dollars, hybrid: true, preOpen };
+  for (const changed of [
+    undefined,
+    defaultPreOpenPlan("route1a"),
+    defaultPreOpenPlan("route3b"),
+    { ...preOpen, fokSweepCap: 7200 },
+    { ...preOpen, minFokEdge: -50 },
+    { ...preOpen, enabled: false },
+    { ...preOpen, spotCancelTenthsBp: 10 },
+  ])
+    expect(samePlan(original, { ...original, preOpen: changed })).toBe(false);
+  expect(form(original).view).toContain("请先确认后台支持盘前策略");
+  const submit = vi.fn();
+  let step = 0;
+  function Editor() {
+    const view = PausedPlan({
+      state: {
+        ...paused,
+        supportsHybrid: true,
+        supportsPreOpen: true,
+        plan: original,
+      },
+      original,
+      disabled: false,
+      cancel: vi.fn(),
+      submit,
+    });
+    if (step++ === 0) expect(click(view, "核对方案")).toBe(true);
+    else expect(click(view, "确认按原方案继续实盘")).toBe(true);
+    return view;
+  }
+  const result = renderToStaticMarkup(<Editor />);
+  expect(result).toContain("Route-3b");
+  expect(result).toContain("开盘后 30 秒请求撤单");
   expect(submit).toHaveBeenCalledExactlyOnceWith(original);
 });

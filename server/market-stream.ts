@@ -134,7 +134,13 @@ function apply(sides: Map<string, Side>, ids: Ids, frame: Frame) {
   if (reported.size) return "quote";
 }
 
-function subscribe(t: number, ids: Ids, onChange?: Change, onObserve?: Change) {
+function subscribe(
+  t: number,
+  ids: Ids,
+  onChange?: Change,
+  onObserve?: Change,
+  onPreOpenChange?: Change,
+) {
   const sides = new Map<string, Side>();
   let socket: WebSocket | undefined;
   let timeout: Timer | undefined,
@@ -254,11 +260,21 @@ function subscribe(t: number, ids: Ids, onChange?: Change, onObserve?: Change) {
         seen = Date.now();
         const at = now();
         lastPair = Math.floor(at);
-        if (!quoted || at < t || at >= t + latestEntryEnd) return;
+        if (!quoted || at >= t + latestEntryEnd) return;
         const up = sides.get(ids.upId)!,
           down = sides.get(ids.downId)!;
         const upAsk = best(up),
           downAsk = best(down);
+        if (at < t) {
+          if (changed && onPreOpenChange && at >= t - 15 && socket === ws) {
+            try {
+              onPreOpenChange(t, upAsk, downAsk);
+            } catch {
+              // Pre-open wake-up is optional.
+            }
+          }
+          return;
+        }
         const upAt = upAsk === undefined ? up.emptyAt : up.asks.get(upAsk)!,
           downAt =
             downAsk === undefined ? down.emptyAt : down.asks.get(downAsk)!;
@@ -303,7 +319,11 @@ function subscribe(t: number, ids: Ids, onChange?: Change, onObserve?: Change) {
 
 // One public subscription per slot. Never copy a quote between slots, never
 // subscribe with a wallet credential, and never wait for warmup on an order.
-export function createMarketStream(onChange?: Change, onObserve?: Change) {
+export function createMarketStream(
+  onChange?: Change,
+  onObserve?: Change,
+  onPreOpenChange?: Change,
+) {
   type Entry = {
     expiry: Timer;
     attempted: number;
@@ -354,7 +374,7 @@ export function createMarketStream(onChange?: Change, onObserve?: Change) {
     )
       return;
     entry.channel?.close();
-    entry.channel = subscribe(t, ids, onChange, onObserve);
+    entry.channel = subscribe(t, ids, onChange, onObserve, onPreOpenChange);
     entry.attempted = Date.now();
   }
 
@@ -380,11 +400,11 @@ export function createMarketStream(onChange?: Change, onObserve?: Change) {
     return task;
   }
 
-  async function book(at: number, signal?: AbortSignal) {
+  async function book(at: number, signal?: AbortSignal, targetT?: number) {
     if (closed) throw new MarketError("行情订阅已关闭");
     // The regular full HTTP validation supersedes any warmup in flight.
     // A cancelled speculative read leaves separate warmups undisturbed.
-    const t = slot(at);
+    const t = targetT ?? slot(at);
     const tracked = entries.get(t);
     if (!signal) tracked?.pending?.controller.abort();
     // Only slot-specific public identifiers can help start the HTTP reads.
@@ -395,6 +415,7 @@ export function createMarketStream(onChange?: Change, onObserve?: Change) {
       false,
       signal,
       ids ? { t, ...ids } : undefined,
+      targetT,
     );
     if (signal?.aborted) throw new DOMException("盘口请求已取消", "AbortError");
     const entry = track(market.t);

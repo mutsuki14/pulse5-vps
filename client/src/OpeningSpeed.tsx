@@ -93,7 +93,7 @@ export const EarlyComparison = memo(function EarlyComparison({
         {stale && " · 上次读取"}
       </summary>
       <p className="pm-meta">
-        仅对比最近 72 场中开启模拟的记录。实盘仍使用标准信号，模拟不会提交订单。
+        仅对比最近 72 场中开启模拟的记录。模拟结果不改变实盘策略，也不会提交订单。
       </p>
       {count ? (
         <>

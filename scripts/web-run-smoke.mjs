@@ -16,7 +16,7 @@ const mods = {
   "@tanstack/react-query":
     "export const useQuery=opt=>globalThis.s.query(opt),useQueryClient=()=>globalThis.s.queryClient",
   "./ui":
-    "export const Side='side',Panel='panel',aiLabel={},clock=String,dateTime=String,range=String,num=String,timer=String,signalVersion=r=>r?.version ?? '2.2.0'",
+    "export const Side='side',Panel='panel',aiLabel={},clock=String,dateTime=String,range=String,num=String,timer=String,signalVersion=r=>r?.version ?? '2.3.0'",
   "lucide-react":
     "export const ArrowUpRight='',ArrowDownRight='',CircleStop='',RefreshCw='',Package='',CloudDownload='',ExternalLink='',SlidersHorizontal='',LockKeyhole='',Wallet='',BookOpen='',Fingerprint='',Radio=''",
   "./BackgroundPanel": "export const BackgroundPanel='background'",

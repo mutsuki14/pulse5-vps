@@ -4,7 +4,13 @@ import { BackgroundPanel } from "./BackgroundPanel";
 import { SignalFields } from "./TradingFields";
 import { ModeSelect, signalVersion } from "./ui";
 import type { Round } from "@shared/pulse";
-import { EntryWindow, entryDraft, readEntry } from "./EntryWindow";
+import { defaultPreOpenPlan, type PreOpenPlan } from "@shared/live-order";
+import {
+  EntryWindow,
+  entryDraft,
+  readEntry,
+  entrySummary,
+} from "./EntryWindow";
 import { localCommand, useBackground } from "./lib/localBackground";
 import { pairKey } from "./lib/walletMemory";
 import { StatisticsReport } from "./ExecutionDashboard";
@@ -867,8 +873,8 @@ it("requests one opening and rejects mismatched or damaged execution timelines",
 });
 
 it("distinguishes the latest model from archived signals", () => {
-  expect(signalVersion(null)).toBe("V2.2");
-  for (const version of ["2.0.0", "2.1.0", "2.2.0"] as const)
+  expect(signalVersion(null)).toBe("V2.3");
+  for (const version of ["2.0.0", "2.1.0", "2.2.0", "2.3.0"] as const)
     expect(signalVersion({ version } as Round)).toBe("V" + version.slice(0, 3));
   expect(signalVersion({} as Round)).toBe("旧版 V3.2");
 });
@@ -919,4 +925,46 @@ it("labels an early cancellation request separately from the actual exchange exp
   for (const delay of [11, 180.5, 181])
     expect(panel(delay)).toContain("挂单状态异常");
   expect(panel(180)).toContain("设定到期");
+});
+
+it("requires an explicit pre-open choice on a compatible dollar plan and shows its separate risk limits", () => {
+  const draft = entryDraft({ min: 4500, until: 90 });
+  const view = (preOpen?: PreOpenPlan, supported = true, fixed = false) =>
+    renderToStaticMarkup(
+      <EntryWindow
+        draft={draft}
+        limit={7600}
+        disabled={false}
+        onChange={vi.fn()}
+        supportsGtd
+        supportsHybrid
+        supportsPreOpen={supported}
+        gtd={fixed}
+        hybrid={!!preOpen}
+        fixedShares={fixed}
+        preOpen={preOpen}
+        onGtdChange={vi.fn()}
+        onHybridChange={vi.fn()}
+        onPreOpenChange={vi.fn()}
+      />,
+    );
+  expect(view()).toContain('value="fok" selected');
+  expect(view(undefined, false)).not.toContain('value="preopen');
+  expect(view(undefined, true, true)).toContain('value="preopen3b" disabled');
+  const maker = defaultPreOpenPlan("route3b");
+  const pure = defaultPreOpenPlan("route1a");
+  expect(view(maker, false)).toContain("当前后台未确认支持盘前");
+  expect(view(maker)).toContain('value="preopen3b" selected');
+  expect(view(maker)).toContain("Coinbase BTC-USD");
+  expect(view(maker)).toContain("可能出现负净期望");
+  expect(view(maker)).toContain("-1.5¢");
+  expect(view(maker)).toContain("开盘后 20 秒请求撤单");
+  expect(view(maker)).not.toContain("延长下单时段");
+  expect(view(pure)).toContain('value="preopen1a" selected');
+  expect(view(pure)).toContain("不设扣费后净期望门槛");
+  expect(view(pure)).not.toContain("PostOnly");
+  expect(readEntry(draft, 7600, false, true, maker).late).toBeUndefined();
+  expect(entrySummary(undefined, 7600, false, true, undefined, pure)).toContain(
+    "开盘前 3 秒",
+  );
 });

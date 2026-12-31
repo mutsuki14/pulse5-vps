@@ -1,7 +1,7 @@
 import type { ReviewVenue, Source } from "./api";
 import type { Mode } from "./pulse";
 import type { LateEntry } from "./entry-window";
-import type { EvGate } from "./live-order";
+import type { EvGate, PreOpenPlan } from "./live-order";
 
 export type LocalPlan = {
   source: Source;
@@ -17,6 +17,8 @@ export type LocalPlan = {
   gtd?: true;
   /** Optional Pulse5 v2.2 Hybrid FOK / short-TTL GTD Maker router (mutually exclusive with gtd/late/shareSteps). */
   hybrid?: true;
+  /** Optional Pulse5 v2.3 Pre-Open Hybrid Router (Route-3b @ t=-2s / Route-1a @ t=-3s; falls back to V2.2_BayesRouter when skipped). */
+  preOpen?: PreOpenPlan;
   earlyCompare?: true;
   /** Optional post-fee Bayesian orderbook net-EV gate override. Defaults to enabled at -50 (-0.50¢, Bayes45). */
   evGate?: EvGate;
@@ -70,6 +72,7 @@ export type LocalCommand =
       late?: LateEntry | null;
       gtd?: boolean;
       hybrid?: boolean;
+      preOpen?: PreOpenPlan | null;
       // Echo the authorized ladder so an old amount-only tab cannot resume it.
       shareSteps?: number[];
       earlyCompare?: boolean;
@@ -166,9 +169,19 @@ export type LocalState = {
   boundary?: BoundarySummary;
   supportsGtd?: true;
   supportsHybrid?: true;
+  supportsPreOpen?: true;
   supportsFixedShares?: true;
   supportsReconfigure?: true;
   planHold?: PlanHold;
+  preOpenFeed?: {
+    running: boolean;
+    coinbaseConnected: boolean;
+    binanceConnected: boolean;
+    driftMs: number | null;
+    synced: boolean;
+    spotUsd: number | null;
+    basisBp: number | null;
+  };
   resting?: import("./gtd").Resting;
   health?: HealthItem[];
   reservationWarning?: string;

@@ -83,6 +83,7 @@ import {
   EntryWindow,
   GtdTerms,
   HybridTerms,
+  PreOpenTerms,
   entryDraft,
   entrySummary,
   readEntry,
@@ -394,6 +395,9 @@ export default function Trading({
   const [entry, setEntry] = useState(entryDraft);
   const [gtdSelected, setGtdSelected] = useState(false);
   const [hybridSelected, setHybridSelected] = useState(false);
+  const [preOpenSelected, setPreOpenSelected] = useState<
+    import("@shared/live-order").PreOpenPlan | undefined
+  >(undefined);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [shareSelected, setShareSelected] = useState(false);
   const [principalFields, setPrincipalFields] = useState(readDraft);
@@ -451,6 +455,7 @@ export default function Trading({
     const amount = (n: number) => (n / 100).toFixed(2);
     setShareSelected(p.shareSteps !== undefined);
     setHybridSelected(vps && p.hybrid === true);
+    setPreOpenSelected(vps && p.preOpen ? { ...p.preOpen } : undefined);
     if (p.shareSteps) setShareFields(p.shareSteps.map(amount));
     else {
       setPrincipalFields(p.stakes.map(amount));
@@ -552,22 +557,40 @@ export default function Trading({
   const supportsGtd = vps && background.data?.supportsGtd === true;
   const supportsHybrid =
     supportsGtd && background.data?.supportsHybrid === true;
+  const supportsPreOpen =
+    supportsHybrid && background.data?.supportsPreOpen === true;
   const supportsFixedShares =
     supportsGtd && background.data?.supportsFixedShares === true;
   const gtd = vps && local && automated && (gtdSelected || fixedShares);
+  const preOpen =
+    vps &&
+    local &&
+    automated &&
+    !fixedShares &&
+    !gtd &&
+    preOpenSelected?.enabled
+      ? preOpenSelected
+      : undefined;
   const hybrid =
-    vps && local && automated && !fixedShares && !gtd && hybridSelected;
+    vps &&
+    local &&
+    automated &&
+    !fixedShares &&
+    !gtd &&
+    (hybridSelected || !!preOpen);
   const shownGtd = localActive ? !!backendPlan?.gtd : gtd;
   const shownHybrid = localActive ? !!backendPlan?.hybrid : hybrid;
   const previewGate = resolveEvGate(
     evGate,
     hybrid ? undefined : round?.version,
   );
+  const shownPreOpen = localActive ? backendPlan?.preOpen : preOpen;
   const { late, error: entryError } = readEntry(
     entry,
     limits.limit,
     gtd,
     hybrid,
+    preOpen,
   );
   const plannedEntry = local && automated ? late : undefined;
   const compare = vps && local && automated && earlyCompare;
@@ -594,7 +617,7 @@ export default function Trading({
           plannedEntry,
           evGate,
           ...(vps && local && automated
-            ? [compare, gtd, hybrid, shareSteps]
+            ? [compare, gtd, hybrid, preOpen, shareSteps]
             : []),
           mode,
           source,
@@ -693,6 +716,9 @@ export default function Trading({
       : "") ||
     (hybrid && !supportsHybrid
       ? "后台未确认支持智能混合路由，请先检查 VPS 版本。"
+      : "") ||
+    (preOpen && !supportsPreOpen
+      ? "后台未确认支持盘前混合路由，请先检查 VPS 版本。"
       : "") ||
     (local && automated && entryError) ||
     (!logs.data || logs.isError ? "等待核验今日额度" : "");
@@ -1456,6 +1482,7 @@ export default function Trading({
               limit: limits.limit,
               ...(gtd ? { gtd: true as const } : {}),
               ...(hybrid ? { hybrid: true as const } : {}),
+              ...(preOpen ? { preOpen } : {}),
               ...(plannedEntry ? { late: plannedEntry } : {}),
               ...(compare ? { earlyCompare: true as const } : {}),
               ...(evGate ? { evGate } : {}),
@@ -1861,13 +1888,14 @@ export default function Trading({
                 ? "后台按已确认的开局信号执行，进度见开局诊断"
                 : signalIssue || "已取得本场实时方向"}
               。
-              {shownHybrid
+              {shownPreOpen?.enabled || shownHybrid
                 ? entrySummary(
                     undefined,
                     backendPlan?.limit ?? limits.limit,
                     false,
                     true,
                     shownGate,
+                    shownPreOpen,
                   ) + "。"
                 : shownGtd
                   ? "第 2 秒起至第 55 秒前提交限价挂单，余单设为第 180 秒到期。"
@@ -2174,11 +2202,13 @@ export default function Trading({
                   执行设置
                 </h2>
                 <span className="pm-meta">
-                  {hybrid
-                    ? "买入 · 混合路由"
-                    : gtd
-                      ? "买入 · GTD"
-                      : "买入 · FOK"}
+                  {preOpen
+                    ? "买入 · 盘前策略"
+                    : hybrid
+                      ? "买入 · 混合路由"
+                      : gtd
+                        ? "买入 · GTD"
+                        : "买入 · FOK"}
                 </span>
               </div>
               <div className="pm-tabs">
@@ -2207,8 +2237,9 @@ export default function Trading({
                     disabled={disabled}
                   />
                   <p className="pm-meta">
-                    与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用
-                    AI。
+                    {preOpen
+                      ? "以下行情源与模式用于常规开局。盘前使用独立的 Coinbase 模型，方向可能不同，不调用 AI。"
+                      : "与工作台设置同步。按所选实时开局方向买入，观望时跳过，不调用 AI。"}
                     {vps && background.data?.supportsReconfigure
                       ? "暂停新单后可调整信号、八档或最高买价，原会话有效时无需重新授权。"
                       : supportsGtd
@@ -2349,11 +2380,14 @@ export default function Trading({
                     gtd={gtd}
                     hybrid={hybrid}
                     evGate={shownGate}
+                    preOpen={preOpen}
                     fixedShares={fixedShares}
                     supportsGtd={supportsGtd}
                     supportsHybrid={supportsHybrid}
+                    supportsPreOpen={supportsPreOpen}
                     onGtdChange={vps ? setGtdSelected : undefined}
                     onHybridChange={vps ? setHybridSelected : undefined}
+                    onPreOpenChange={vps ? setPreOpenSelected : undefined}
                   />
                   {vps && (
                     <EarlyOption
@@ -2423,10 +2457,21 @@ export default function Trading({
                 </label>
               )}
               <Line
-                name={hybrid ? "本场 FOK 每份扣费净期望" : "本场每份扣费净期望"}
+                name={
+                  preOpen
+                    ? "常规开局 FOK 每份扣费净期望"
+                    : hybrid
+                      ? "本场 FOK 每份扣费净期望"
+                      : "本场每份扣费净期望"
+                }
               >
                 {evThreshold(previewGate)}
               </Line>
+              {preOpen && (
+                <p className="pm-meta">
+                  以下按本场常规开局盘口预览，下一场的盘前信号与报价将在开盘前单独核验。
+                </p>
+              )}
               <Line name="今日已预留">
                 {logs.data ? money(logs.data.today) : "—"}
               </Line>
@@ -2715,7 +2760,7 @@ export default function Trading({
             ) : (
               <>
                 <Line name="实盘账户">{abbr(client.wallet)}</Line>
-                <Line name="来源与模式">
+                <Line name={preOpen ? "常规开局来源与模式" : "来源与模式"}>
                   {!manual && source === "auto"
                     ? "自动选择"
                     : reviewLabel[actual]}{" "}
@@ -2731,6 +2776,8 @@ export default function Trading({
                 <Line name="方向">
                   {manual ? (
                     <Side value={manual.side} />
+                  ) : preOpen ? (
+                    "盘前按 Coinbase 独立模型，常规开局按所选信号，不用 AI"
                   ) : (
                     "跟随所选开局信号，不用 AI"
                   )}
@@ -2738,7 +2785,15 @@ export default function Trading({
                 <Line name="买价上限">
                   {fmtPrice(manual?.price ?? limits.limit / 10000)}
                 </Line>
-                <Line name={hybrid ? "FOK 每份扣费净期望" : "每份扣费净期望"}>
+                <Line
+                  name={
+                    preOpen
+                      ? "常规开局 FOK 每份扣费净期望"
+                      : hybrid
+                        ? "FOK 每份扣费净期望"
+                        : "每份扣费净期望"
+                  }
+                >
                   {evThreshold(manual ? previewGate : shownGate)}
                 </Line>
                 {manual ? (
@@ -2782,11 +2837,15 @@ export default function Trading({
                       <>
                         {supportsGtd && (
                           <Line name="下单模式">
-                            {hybrid
-                              ? "智能混合路由 · FOK/GTD"
-                              : gtd
-                                ? "限价挂单 · GTD"
-                                : "原有模式 · FOK"}
+                            {preOpen?.enabled
+                              ? preOpen.preset === "route1a"
+                                ? "盘前纯 FOK（Route-1a）+ 常规混合"
+                                : "盘前混合路由（Route-3b）+ 常规混合"
+                              : hybrid
+                                ? "智能混合路由 · FOK/GTD"
+                                : gtd
+                                  ? "限价挂单 · GTD"
+                                  : "原有模式 · FOK"}
                           </Line>
                         )}
                         <Line name={plannedEntry ? "延长时段" : "下单时段"}>
@@ -2796,14 +2855,16 @@ export default function Trading({
                             gtd,
                             hybrid,
                             shownGate,
+                            preOpen,
                           )}
                         </Line>
+                        {preOpen && <PreOpenTerms plan={preOpen} />}
                         {hybrid && <HybridTerms evGate={shownGate} />}
                         {gtd && <GtdTerms fixedShares={fixedShares} />}
                         {vps && (
                           <Line name="极速开局模拟">
                             {compare
-                              ? "开启 · 只读，实盘按标准信号执行"
+                              ? "开启 · 只读，不影响实盘"
                               : "关闭"}
                           </Line>
                         )}
@@ -2902,19 +2963,23 @@ export default function Trading({
                       ? sheet.previous
                         ? "核对旧授权并前往 OKX 签名"
                         : "前往 OKX 签名授权"
-                      : hybrid
+                      : preOpen
                         ? renewing
-                          ? "确认恢复混合路由实盘"
-                          : "确认启动混合路由实盘"
-                        : renewing
-                          ? gtd
-                            ? "确认恢复限价挂单实盘"
-                            : "确认恢复实盘"
-                          : gtd
-                            ? "确认启动限价挂单实盘"
-                            : local
-                              ? "启动持续后台实盘"
-                              : "启动自动实盘"}
+                          ? "确认恢复盘前实盘"
+                          : "确认启动盘前实盘"
+                        : hybrid
+                          ? renewing
+                            ? "确认恢复混合路由实盘"
+                            : "确认启动混合路由实盘"
+                          : renewing
+                            ? gtd
+                              ? "确认恢复限价挂单实盘"
+                              : "确认恢复实盘"
+                            : gtd
+                              ? "确认启动限价挂单实盘"
+                              : local
+                                ? "启动持续后台实盘"
+                                : "启动自动实盘"}
             </button>
             {manual && block && <p className="pm-hint">{block}</p>}
           </div>

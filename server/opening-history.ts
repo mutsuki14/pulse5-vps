@@ -22,7 +22,7 @@ function parse(row: OpeningCheck): OpeningCheck[] {
     t <= 0 ||
     t % 300 ||
     !Number.isSafeInteger(at) ||
-    at < t ||
+    at < t - 10 ||
     !Number.isSafeInteger(checks) ||
     checks < 1 ||
     !(source === "auto" || source === "coinbase" || isVenue(source)) ||
@@ -46,7 +46,7 @@ function parse(row: OpeningCheck): OpeningCheck[] {
     reason,
   };
   const timestamp = (n: unknown): n is number =>
-    typeof n === "number" && Number.isFinite(n) && n >= t && n < t + 86400;
+    typeof n === "number" && Number.isFinite(n) && n >= t - 10 && n < t + 86400;
   for (const k of [
     "firstInRange",
     "lastInRange",

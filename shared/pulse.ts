@@ -60,7 +60,7 @@ export type Opening = {
   features: number[];
   picks: ByMode<Pick>;
   /** Additive v2.x diagnostics (optional on Opening for legacy/archive compatibility). */
-  version?: "2.0.0" | "2.1.0" | "2.2.0";
+  version?: "2.0.0" | "2.1.0" | "2.2.0" | "2.3.0";
   prob?: number;
   logit?: number;
   logitOdd?: number;
@@ -74,7 +74,7 @@ export type Opening = {
 };
 
 export type OpeningV2 = Opening & {
-  version: "2.2.0";
+  version: "2.3.0";
   prob: number;
   logit: number;
   logitOdd: number;
@@ -88,6 +88,63 @@ export type OpeningV2 = Opening & {
 };
 
 export type RouterMode = "fok" | "gtd" | "hybrid";
+
+/** One-second OHLC bar inside [t-60, t) for pre-open running 60s-TWAP physics. */
+export type SecBar = {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v?: number;
+};
+
+export type PreOpenPreset = "route3b" | "route1a";
+
+export type PreOpenSignal = {
+  version: "2.3.0";
+  t: number;
+  dSec: number;
+  k: number;
+  twapKnown: number;
+  spotNow: number;
+  muTwap: number;
+  correction: number;
+  slow: number;
+  scaleHyb: number;
+  scalePhys: number;
+  varFactor: number;
+  denomPhys: number;
+  zPre: number;
+  zPreRaw: number;
+  azPre: number;
+  headAgree: Direction;
+  oppWickRatio: number;
+  flips15: number;
+  prob: number;
+  side: Direction;
+  pick: Pick;
+  streakMeta: StreakMeta;
+};
+
+export type PreOpenRouteDecision = {
+  route: "fok" | "gtd" | "skip";
+  reason: string;
+  side: Signal;
+  postOnly: boolean;
+  probSpot: number;
+  marketMid: number | null;
+  posteriorProb: number | null;
+  modelDivergence: number | null;
+  bestAsk: number | null;
+  vwapAsk: number | null;
+  depthUsd: number;
+  fokNetEdge: number | null;
+  recommendedLimitPrice: number | null;
+  recommendedCancelAt: number | null;
+  spotCancelAnchor: number | null;
+  spotCancelBp: number | null;
+};
 
 export type Decision = {
   status:

@@ -203,7 +203,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     );
   });
 
-  it.each(["2.1.0", "2.2.0"] as const)(
+  it.each(["2.1.0", "2.2.0", "2.3.0"] as const)(
     "supports %s ten-feature dual-head openings with the current feature specification",
     async (version) => {
       respond(answer());

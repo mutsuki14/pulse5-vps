@@ -3,13 +3,25 @@
 import { isAddress, zeroAddress, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { freshQuote, isVenue, type ReviewVenue } from "../shared/api";
-import { modes, slot, type Round } from "../shared/pulse";
+import {
+  modes,
+  slot,
+  type Bar,
+  type Direction,
+  type Round,
+} from "../shared/pulse";
+import {
+  preOpenOpening,
+  priorStateForOutcome,
+  shouldSpotCancel,
+} from "../shared/engine";
 import { openingEnd, validLateEntry } from "../shared/entry-window";
 import { runStats } from "./run-stats";
 import { RunHealth } from "./health";
 import { createEarlySignal } from "./early-signal";
 import { OpeningTrace } from "./opening-speed";
-import { fetchQuote, fetchReferenceQuote } from "./feed";
+import { fetchBars, fetchQuote, fetchReferenceQuote } from "./feed";
+import { createPreOpenFeed } from "./preopen-feed";
 export { runStats };
 import type {
   LocalCommand,
@@ -28,13 +40,16 @@ import {
   confirmsShareSteps,
   isUncertainReceipt,
   normalizeEvGate,
+  normalizePreOpenPlan,
   OrderCondition,
   planOrder,
   principalFor,
   routeLiveOrder,
+  routePreOpenLiveOrder,
   signalError,
   validateBook,
   validEvGate,
+  validPreOpenPlan,
   type Ledger,
   type OrderIntent,
 } from "../shared/live-order";
@@ -64,7 +79,7 @@ import { createMarketStream } from "./market-stream";
 import { warmSignalFeed } from "./prewarm";
 import { reconcile } from "./reconcile";
 import { watchReceipt } from "./watch-receipt";
-import { openGtd, recoverUnsignedGtd } from "./gtd";
+import { openGtd, recoverUnsignedGtd, type SpotCancelGuard } from "./gtd";
 import { gtdGrantThrough } from "../shared/gtd";
 import { createTimeMonitor } from "./time-monitor";
 import { priceCadence } from "./price-cadence";
@@ -91,6 +106,30 @@ const deps = {
   stream: createMarketStream,
   prime: warmSignalFeed,
   early: createEarlySignal,
+  preOpenFeed: createPreOpenFeed,
+  async preOpenContext(
+    db: D1,
+    t: number,
+  ): Promise<{ bars: Bar[]; prev: Round | null } | null> {
+    const [prevRow, bars] = await Promise.all([
+      db
+        .prepare("SELECT body FROM pulse_rounds WHERE t=?")
+        .bind(t - 300)
+        .first<{ body: string }>(),
+      fetchBars(t - 61 * 60, t - 60, "recent", Date.now() + 3000),
+    ]);
+    const grid = new Map(bars.map((b) => [b.t, b]));
+    const prior60: Bar[] = [];
+    for (let i = 0; i < 60; i++) {
+      const b = grid.get(t - (61 - i) * 60);
+      if (!b) return null;
+      prior60.push(b);
+    }
+    return {
+      bars: prior60,
+      prev: prevRow ? (JSON.parse(prevRow.body) as Round) : null,
+    };
+  },
   async ticker(venue: ReviewVenue) {
     const quote = await (isVenue(venue)
       ? fetchReferenceQuote(venue)
@@ -124,6 +163,9 @@ type Active = {
   expiresMono: number;
   client?: LiveWallet;
   stream?: ReturnType<typeof createMarketStream>;
+  preOpenFeed?: ReturnType<typeof createPreOpenFeed>;
+  preOpenCache?: { t: number; bars: Bar[]; prev: Round | null };
+  preOpenDone?: number;
   monitor?: ReturnType<typeof watchReceipt>;
   // Status display only. Mutations always read the account ledger afresh.
   latestLog?: Ledger;
@@ -167,6 +209,11 @@ function validPlan(p: LocalPlan) {
       (p.gtd === true && p.late === undefined && p.hybrid === undefined)) &&
     (p.hybrid === undefined ||
       (p.hybrid === true &&
+        p.gtd === undefined &&
+        p.late === undefined &&
+        p.shareSteps === undefined)) &&
+    (p.preOpen === undefined ||
+      (validPreOpenPlan(p.preOpen) &&
         p.gtd === undefined &&
         p.late === undefined &&
         p.shareSteps === undefined)) &&
@@ -249,6 +296,8 @@ type RunRecord = Identity & {
   gtdKey?: Hex;
   // Older programs must not silently trade FOK with a Hybrid FOK/GTD grant.
   hybridKey?: Hex;
+  // Older programs must not silently run a v2.3 Pre-Open Hybrid grant.
+  preOpenKey?: Hex;
 };
 
 function copyPlan(p: LocalPlan): LocalPlan {
@@ -262,6 +311,7 @@ function copyPlan(p: LocalPlan): LocalPlan {
     limit: p.limit,
     ...(p.gtd ? { gtd: true as const } : {}),
     ...(p.hybrid ? { hybrid: true as const } : {}),
+    ...(p.preOpen ? { preOpen: normalizePreOpenPlan(p.preOpen) } : {}),
     ...(p.earlyCompare ? { earlyCompare: true as const } : {}),
     ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
     ...(p.evGate ? { evGate: normalizeEvGate(p.evGate) } : {}),
@@ -292,7 +342,9 @@ function parseRun(value: unknown): RunRecord {
         ? p.spent === 0
         : Number.isSafeInteger(p.lastOrder) &&
           p.lastOrder > p.started &&
-          p.lastOrder <= p.previousClock + 2 &&
+          p.lastOrder <=
+            p.previousClock +
+              (p.plan.preOpen?.enabled ? p.plan.preOpen.leadSec : 2) &&
           p.lastOrder % 300 === 0 &&
           p.spent > 0) &&
       (p.pendingReservation === undefined ||
@@ -305,17 +357,25 @@ function parseRun(value: unknown): RunRecord {
         : Number.isSafeInteger(p.pausedAt) &&
           p.pausedAt > 0 &&
           p.sessionKey === undefined) &&
+      (p.plan.preOpen?.enabled
+        ? p.sessionKey === undefined &&
+          p.pausedKey === undefined &&
+          p.gtdKey === undefined &&
+          p.hybridKey === undefined
+        : p.preOpenKey === undefined) &&
       (p.plan.gtd
         ? p.sessionKey === undefined &&
           p.pausedKey === undefined &&
-          p.hybridKey === undefined
+          p.hybridKey === undefined &&
+          p.preOpenKey === undefined
         : p.gtdKey === undefined) &&
-      (p.plan.hybrid
+      (p.plan.hybrid && !p.plan.preOpen?.enabled
         ? p.sessionKey === undefined &&
           p.pausedKey === undefined &&
-          p.gtdKey === undefined
+          p.gtdKey === undefined &&
+          p.preOpenKey === undefined
         : p.hybridKey === undefined) &&
-      [p.sessionKey, p.pausedKey, p.gtdKey, p.hybridKey].every(
+      [p.sessionKey, p.pausedKey, p.gtdKey, p.hybridKey, p.preOpenKey].every(
         (k) =>
           k === undefined ||
           (typeof k === "string" && /^0x[a-fA-F0-9]{64}$/.test(k)),
@@ -336,8 +396,22 @@ export function createBackground(
   const clock = runtime?.clock ? createTimeMonitor(notify) : undefined;
   const supportsGtd = !!runtime?.prewarm && !!db.configureGtd;
   const supportsHybrid = supportsGtd && !!db.configureHybrid;
+  const supportsPreOpen = supportsHybrid && !!db.configurePreOpen;
   const supportsReconfigure = !!runtime?.prewarm;
   function prepareWindow(plan: LocalPlan, confirmed: boolean) {
+    if (plan.preOpen?.enabled) {
+      ensure(
+        supportsPreOpen &&
+          !plan.gtd &&
+          !plan.late &&
+          !plan.shareSteps &&
+          db.configureGtd?.(confirmed) &&
+          db.configureHybrid?.(confirmed) &&
+          db.configurePreOpen?.(confirmed),
+        "VPS 盘前混合路由账本未就绪，请检查存储及版本",
+      );
+      return;
+    }
     if (plan.gtd || plan.hybrid) {
       ensure(
         supportsGtd &&
@@ -449,13 +523,15 @@ export function createBackground(
         : undefined,
       ...(progress.paused ? { pausedAt: progress.pausedAt } : {}),
       ...(runtime.allowSigner && key
-        ? progress.plan?.gtd
-          ? { gtdKey: key }
-          : progress.plan?.hybrid
-            ? { hybridKey: key }
-            : progress.paused
-              ? { pausedKey: key }
-              : { sessionKey: key }
+        ? progress.plan?.preOpen?.enabled
+          ? { preOpenKey: key }
+          : progress.plan?.gtd
+            ? { gtdKey: key }
+            : progress.plan?.hybrid
+              ? { hybridKey: key }
+              : progress.paused
+                ? { pausedKey: key }
+                : { sessionKey: key }
         : {}),
     };
     try {
@@ -524,12 +600,29 @@ export function createBackground(
             supportsFixedShares: true,
           } as const)
         : {}),
+      ...(supportsPreOpen ? { supportsPreOpen: true as const } : {}),
       ...(supportsReconfigure ? { supportsReconfigure: true as const } : {}),
       ...(supportsReconfigure &&
       session &&
       state.paused &&
       state.phase === "running"
         ? { planHold: planHold(session, session.latestLog) }
+        : {}),
+      ...(session?.preOpenFeed
+        ? (() => {
+            const st = session.preOpenFeed.status();
+            return {
+              preOpenFeed: {
+                running: st.running,
+                coinbaseConnected: st.coinbaseConnected,
+                binanceConnected: st.binanceConnected,
+                driftMs: st.clock.driftMs,
+                synced: st.clock.synced,
+                spotUsd: st.spotUsd,
+                basisBp: st.basisBp,
+              },
+            };
+          })()
         : {}),
       stream,
       userStream: session?.userStream,
@@ -600,6 +693,7 @@ export function createBackground(
           "自动对账已停止，请在 Polymarket 核对成交和档位。";
       old.monitor?.();
       old.stream?.close();
+      old.preOpenFeed?.stop();
     }
   }
   function stop(reason?: string) {
@@ -890,9 +984,15 @@ export function createBackground(
       "此版本仅在 Linux VPS 支持限价挂单或混合路由",
     );
     ensure(
+      !p.preOpen?.enabled || supportsPreOpen,
+      "此版本仅在支持盘前账本的 Linux VPS 启用盘前混合路由",
+    );
+    ensure(
       Number.isSafeInteger(validUntil) &&
         validUntil >
-          slot(seconds()) + 300 + (p.gtd || p.hybrid ? gtdGrantThrough : 15),
+          slot(seconds()) +
+            300 +
+            (p.gtd || p.hybrid || p.preOpen?.enabled ? gtdGrantThrough : 15),
       "授权有效期不足以覆盖下一场开局",
     );
     ensure(
@@ -919,7 +1019,8 @@ export function createBackground(
       const client = await s.signer.connect(validUntil);
       check(s);
       ensure(
-        (!plan.gtd && !plan.hybrid) || (client.cancelGtd && client.readGtd),
+        (!plan.gtd && !plan.hybrid && !plan.preOpen?.enabled) ||
+          (client.cancelGtd && client.readGtd),
         "当前交易会话不支持限价挂单",
       );
       ensure(validGrant(s, client, validUntil), "交易账户或会话不匹配");
@@ -947,7 +1048,11 @@ export function createBackground(
       const started = seconds(),
         first = slot(started) + 300;
       ensure(
-        validUntil > first + (plan.gtd || plan.hybrid ? gtdGrantThrough : 15),
+        validUntil >
+          first +
+            (plan.gtd || plan.hybrid || plan.preOpen?.enabled
+              ? gtdGrantThrough
+              : 15),
         "授权有效期不足以覆盖下一场开局",
       );
       s.expires = validUntil;
@@ -982,7 +1087,12 @@ export function createBackground(
       );
       renewal = undefined;
       setExpiry(remaining, expiryMessage);
-      if (!state.paused && log.today > 0 && log.today + cost > plan.daily)
+      if (
+        !state.paused &&
+        log.today > 0 &&
+        log.today + cost > plan.daily &&
+        (!plan.preOpen?.enabled || first < midnightAfter(started))
+      )
         waitForBudget(started);
       schedule(s);
     } catch (e) {
@@ -1072,8 +1182,21 @@ export function createBackground(
     );
     priceTimer.unref?.();
   }
+  function syncPreOpenFeed(s: Active) {
+    if (state.plan?.preOpen?.enabled && runtime?.prewarm) {
+      if (!s.preOpenFeed) {
+        s.preOpenFeed = io.preOpenFeed();
+        s.preOpenFeed.start();
+      }
+    } else if (s.preOpenFeed) {
+      s.preOpenFeed.stop();
+      s.preOpenFeed = undefined;
+      s.preOpenCache = undefined;
+    }
+  }
   function activate(s: Active) {
     clock?.start();
+    syncPreOpenFeed(s);
     if (runtime?.prewarm && s.client?.watchUser) {
       const channel: NonNullable<LocalState["userStream"]> = {
         status: "connecting",
@@ -1143,6 +1266,7 @@ export function createBackground(
     t: number,
     signing?: { id: string; candidate: string },
     untilSec?: number,
+    spotCancel?: SpotCancelGuard,
   ) {
     return openGtd(
       db,
@@ -1215,6 +1339,7 @@ export function createBackground(
       },
       signing,
       untilSec,
+      spotCancel,
     );
   }
   function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
@@ -1424,6 +1549,12 @@ export function createBackground(
       confirmsShareSteps(plan.shareSteps, input.shareSteps),
       "下单单位或八档份额与原任务不符，请刷新页面后重新确认",
     );
+    // Older tabs cannot see pre-open authorization. An explicit null
+    // opts out, while a full plan is validated below before resuming.
+    ensure(
+      !plan.preOpen?.enabled || input.preOpen !== undefined,
+      "继续执行须明确确认或关闭盘前下单，请刷新页面后重新确认",
+    );
     if (input.gtd !== undefined) {
       ensure(
         !plan.shareSteps || input.gtd,
@@ -1470,9 +1601,18 @@ export function createBackground(
       ensure(validEvGate(input.evGate), "请核对 EV-Gate 净期望门槛设置");
       plan.evGate = normalizeEvGate(input.evGate);
     }
+    if (input.preOpen === null) delete plan.preOpen;
+    else if (input.preOpen !== undefined) {
+      ensure(
+        validPreOpenPlan(input.preOpen) &&
+          (!input.preOpen.enabled || supportsPreOpen),
+        "请核对盘前混合路由设置",
+      );
+      plan.preOpen = normalizePreOpenPlan(input.preOpen);
+    }
     ensure(
       validPlan(plan),
-      "限价挂单、混合路由与延长下单不能同时启用，请核对设置",
+      "限价挂单、混合路由、盘前路由与延长下单设置冲突，请核对",
     );
     // Canonical key order keeps renewed plans identical to their checkpoint.
     return copyPlan(plan);
@@ -1564,7 +1704,8 @@ export function createBackground(
     const { s, w, guard } = pausedSession(input);
     const plan = confirmedPlan(input);
     ensure(
-      (!plan.gtd && !plan.hybrid) || (w.cancelGtd && w.readGtd),
+      (!plan.gtd && !plan.hybrid && !plan.preOpen?.enabled) ||
+        (w.cancelGtd && w.readGtd),
       "当前交易会话不支持限价挂单",
     );
     clearTimeout(timer);
@@ -1592,7 +1733,11 @@ export function createBackground(
       const now = seconds(),
         first = Math.max(slot(now) + 300, (state.lastOrder ?? 0) + 300);
       ensure(
-        s.expires > first + (plan.gtd || plan.hybrid ? gtdGrantThrough : 15),
+        s.expires >
+          first +
+            (plan.gtd || plan.hybrid || plan.preOpen?.enabled
+              ? gtdGrantThrough
+              : 15),
         "授权有效期不足以覆盖下一场开局",
       );
       const cost = seq.status === "ready" ? principalFor(plan, seq.step) : 0;
@@ -1628,13 +1773,18 @@ export function createBackground(
       s.faults?.clear();
       s.failures = 0;
       set(next);
+      syncPreOpenFeed(s);
       notify(
         "service",
         input.op === "reconfigure"
           ? "已确认新方案，从下一场执行"
           : "已确认继续，从下一场执行",
       );
-      if (log.today + cost > plan.daily) waitForBudget(now);
+      if (
+        log.today + cost > plan.daily &&
+        (!plan.preOpen?.enabled || first < midnightAfter(now))
+      )
+        waitForBudget(now);
     } catch (e) {
       if (
         session === s &&
@@ -1863,6 +2013,24 @@ export function createBackground(
       t + 310 < s.expires
     )
       delay = Math.min(delay, (t + 240) * 1000 + 100 - ms);
+    const preOpen = state.plan?.preOpen;
+    if (
+      runtime?.prewarm &&
+      preOpen?.enabled &&
+      !state.waiting &&
+      (!s.gtd || s.gtd.done) &&
+      !state.paused &&
+      !state.resumeAt &&
+      now >= s.previousClock - 2 &&
+      t + 300 >= state.first! &&
+      t + 300 + gtdGrantThrough < s.expires &&
+      s.preOpenDone !== t + 300 &&
+      s.attempted !== t + 300 &&
+      s.completed !== t + 300
+    ) {
+      const targetMs = (t + 300 - preOpen.leadSec) * 1000;
+      delay = Math.min(delay, Math.max(50, targetMs - ms));
+    }
     delay = Math.max(100, delay);
     expectProgress(delay);
     timer = setTimeout(() => void tick(s), delay);
@@ -1894,6 +2062,21 @@ export function createBackground(
       s.warmed = t;
       set({ warmAt: now });
       void io.prime(db, state.plan!.source, t).catch(() => {});
+    }
+    if (
+      state.plan?.preOpen?.enabled &&
+      s.preOpenCache?.t !== t &&
+      now >= t - 55 &&
+      now < t - 4
+    ) {
+      void io
+        .preOpenContext(db, t)
+        .then((ctx) => {
+          if (session === s && ctx && ctx.bars.length === 60) {
+            s.preOpenCache = { t, bars: ctx.bars, prev: ctx.prev };
+          }
+        })
+        .catch(() => {});
     }
     void s.stream?.warm(t).catch(() => {});
     if (t - now < 25 || (s.refreshAfter ?? 0) > now) return;
@@ -1943,6 +2126,631 @@ export function createBackground(
           ? "新单已暂停，继续同步余额与账本。"
           : "新单已暂停，余额或账本暂时无法同步。",
     });
+  }
+  async function attemptPreOpen(
+    s: Active,
+    nextT: number,
+    now: number,
+  ): Promise<boolean> {
+    const p = state.plan!;
+    const prePlan = p.preOpen!;
+    const w = s.client!;
+    s.preOpenDone = nextT;
+
+    const dSec = -(nextT - now);
+    const secRes = s.preOpenFeed?.buildSecBars(nextT, dSec);
+    if (!secRes || !secRes.ok) {
+      const why = secRes ? secRes.reason : "preopen_feed_unavailable";
+      set({
+        message: "盘前腿已降级（" + why + "），等待常规 V2.2 开局回落。",
+      });
+      return false;
+    }
+
+    const ctx =
+      s.preOpenCache?.t === nextT
+        ? s.preOpenCache
+        : await io.preOpenContext(db, nextT).catch(() => null);
+    check(s);
+    if (state.paused || !ctx || ctx.bars.length !== 60 || seconds() >= nextT)
+      return false;
+
+    // Missing data is not evidence of zero losses. When the previous slot
+    // is still open, require the signal to survive its losing branch. With
+    // no pick, both branches preserve the prior and the last missed side.
+    const prev = ctx.prev;
+    if (
+      !prev ||
+      prev.t !== nextT - 300 ||
+      (prev.source !== "live" && prev.source !== "backfill") ||
+      !Number.isFinite(prev.anchor) ||
+      prev.anchor <= 0 ||
+      !modes.every((mode) => {
+        const pick = prev.picks?.[mode];
+        return (
+          pick &&
+          [0, 1, -1].includes(pick.side) &&
+          Number.isSafeInteger(pick.prior) &&
+          pick.prior >= 0
+        );
+      })
+    )
+      return false;
+    const official = prev.official?.side;
+    const previousSide = prev.picks[p.mode].side;
+    const outcome =
+      official === 1 || official === -1
+        ? official
+        : previousSide === 1
+          ? -1
+          : 1;
+    const branch = priorStateForOutcome(prev, outcome);
+    const preSignal = preOpenOpening(
+      nextT,
+      ctx.bars,
+      secRes.secBars,
+      branch.prior[p.mode],
+      branch.context[p.mode],
+    );
+    if (!preSignal || preSignal.pick.side === 0) return false;
+    const side = preSignal.pick.side as Direction;
+
+    const log = await list(s).catch(() => null);
+    check(s);
+    if (state.paused || !log || seconds() >= nextT) return false;
+    healthy(s, "ledger");
+    if (!updateProgress(log)) return false;
+    const seq = log.sequence!;
+    if (log.rows.some((row) => row.t === nextT)) {
+      s.completed = nextT;
+      return true;
+    }
+
+    const principal = principalFor(p, seq.step);
+    if (principal > prePlan.maxNotionalCents) {
+      set({
+        message:
+          "盘前本金超出浅深度上限（$" +
+          (prePlan.maxNotionalCents / 100).toFixed(0) +
+          "），等待常规开局回落。",
+      });
+      return false;
+    }
+
+    const readPreBook = async () => {
+      const readAt = seconds();
+      const left = nextT * 1000 - Date.now();
+      if (left <= 0) throw new OrderCondition("盘前提交时段已结束");
+      const signal = AbortSignal.timeout(left);
+      const b = await (
+        s.stream
+          ? s.stream.book(readAt, signal, nextT)
+          : io.book(readAt, false, signal, undefined, nextT)
+      ).catch((error) => {
+        throw unavailable(error);
+      });
+      const err = validateBook(b, seconds(), nextT);
+      if (err) throw new QuoteUnavailable(err);
+      return b;
+    };
+
+    let book: Awaited<ReturnType<typeof loadLiveMarket>>;
+    try {
+      book = await readPreBook();
+      healthy(s, "book");
+    } catch (e) {
+      if (session !== s || state.paused) return true;
+      if (e instanceof QuoteUnavailable && e.skipSlot) {
+        s.completed = nextT;
+        set({ message: e.message + "，跳过本场。" });
+        return true;
+      }
+      return false;
+    }
+    check(s);
+    if (state.paused || seconds() >= nextT) return false;
+
+    const cost = autoCost(principal, book);
+    if (cost > p.daily) {
+      stop(
+        "第 " +
+          seq.step +
+          " 笔含费预留 " +
+          money(cost) +
+          " 高于每日上限 " +
+          money(p.daily) +
+          "，后台已停止。",
+      );
+      return true;
+    }
+    if (p.total !== undefined && state.spent + cost > p.total) {
+      stop(totalMessage);
+      return true;
+    }
+    // The ledger checks the day of the target market atomically. At
+    // midnight the list returned the previous day, not the new budget.
+    const today = nextT >= midnightAfter(now) ? 0 : log.today;
+    if (today + cost > p.daily) {
+      s.completed = nextT;
+      waitForBudget(seconds());
+      return true;
+    }
+
+    const evaluatedAt = seconds();
+    const routed = routePreOpenLiveOrder(
+      preSignal,
+      book,
+      evaluatedAt,
+      principal / 100,
+      p.limit,
+      prePlan,
+    );
+    if (!routed.decision || routed.reason) {
+      if (routed.reason) set({ message: routed.reason });
+      return false;
+    }
+
+    const decision = routed.decision;
+    const isGtd = decision.route === "gtd";
+    if (
+      (!isGtd && decision.route !== "fok") ||
+      decision.side !== side ||
+      decision.postOnly !== isGtd ||
+      !decision.recommendedLimitPrice ||
+      !(
+        decision.recommendedLimitPrice > 0 && decision.recommendedLimitPrice < 1
+      ) ||
+      (isGtd &&
+        decision.recommendedCancelAt !==
+          nextT + prePlan.makerCancelAfterOpenSec)
+    )
+      return false;
+    const effLimit = Math.min(
+      p.limit,
+      Math.round(decision.recommendedLimitPrice * 10000),
+    );
+    const gtdUntil = isGtd
+      ? nextT + prePlan.makerCancelAfterOpenSec
+      : undefined;
+
+    let plan: ReturnType<typeof planOrder>;
+    try {
+      plan = planOrder(
+        book,
+        evaluatedAt,
+        side,
+        {
+          cost,
+          daily: p.daily,
+          limit: effLimit,
+          preOpen: true,
+          ...(isGtd ? { gtd: true as const } : {}),
+        },
+        principal,
+      );
+    } catch {
+      return false;
+    }
+
+    const entry = history.begin(nextT, now, p);
+    entry.venue = "coinbase";
+    entry.side = side;
+    history.event(
+      nextT,
+      "盘前信号（" +
+        prePlan.preset +
+        " · " +
+        (isGtd ? "PostOnly GTD" : "FOK") +
+        " · z=" +
+        preSignal.zPre.toFixed(2) +
+        "）",
+    );
+
+    const order: OrderIntent = {
+      cost,
+      daily: p.daily,
+      limit: p.limit,
+      preOpen: true,
+      preOpenPlan: prePlan,
+      ...(isGtd ? { gtd: true as const, postOnly: true as const } : {}),
+      ...(gtdUntil !== undefined ? { gtdUntil } : {}),
+      ...(p.evGate ? { evGate: p.evGate } : {}),
+      t: nextT,
+      venue: "coinbase",
+      side,
+      mode: p.mode,
+      automated: true,
+      cycleAfterEight: true,
+      requireAI: false,
+      account: s.account,
+      step: seq.step,
+      revision: seq.revision,
+      stakes: p.stakes,
+      price: plan.price,
+      amount: plan.amount,
+      shares: plan.shares,
+      assetId: plan.assetId,
+      conditionId: plan.conditionId,
+      version: plan.version,
+      negRisk: plan.negRisk,
+    };
+
+    let claiming = false;
+    let reserved = false;
+    let aborted = false;
+    let latestBook = book;
+    let countryFailure: unknown;
+    let walletFailure: unknown;
+    const preGuard = () => {
+      check(s);
+      if (claiming) {
+        const issue = openingIssue(s.country, w);
+        requirePermission(!issue, issue);
+      }
+      ensure(
+        state.phase === "running" &&
+          !state.paused &&
+          state.plan === p &&
+          w.validUntil &&
+          w.validUntil > nextT + gtdGrantThrough,
+        "盘前交易授权已变化",
+      );
+      const cur = seconds();
+      if (cur < nextT - prePlan.leadSec || cur >= nextT)
+        throw new OrderCondition("盘前提交时段已结束");
+      if (s.gtd?.t === nextT && s.gtd.cancelRequested)
+        throw new OrderCondition("盘前挂单已触发撤单保护");
+    };
+    // This callback is invoked after the concurrent wallet/region reads
+    // and on each signing/dispatch guard, not just at the first reservation.
+    const verifyLatestPreOpen = (current = latestBook, cur = seconds()) => {
+      preGuard();
+      const feed = s.preOpenFeed;
+      const snap = feed?.buildSecBars(nextT, dSec);
+      const liveSpot = feed?.latestSpot()?.price;
+      if (!snap?.ok || !liveSpot)
+        throw new OrderCondition("盘前行情或时钟已失效");
+      const recheck = routePreOpenLiveOrder(
+        preSignal,
+        current,
+        cur,
+        plan.amount,
+        p.limit,
+        prePlan,
+      );
+      const latest = recheck.decision;
+      if (
+        !latest ||
+        recheck.reason ||
+        latest.route !== decision.route ||
+        latest.side !== side ||
+        latest.postOnly !== isGtd ||
+        latest.recommendedLimitPrice === null ||
+        !(
+          plan.price <= latest.recommendedLimitPrice &&
+          plan.price <= p.limit / 10000
+        ) ||
+        (isGtd && latest.recommendedCancelAt !== gtdUntil)
+      )
+        throw new OrderCondition(recheck.reason || "盘前路由或限价已变化");
+      if (isGtd) {
+        const latestAsk = (side === 1 ? current.up : current.down).asks[0]
+          ?.price;
+        if (!(latestAsk > plan.price))
+          throw new OrderCondition("盘前卖一已触及被动限价，拦截以防跨盘");
+        if (
+          decision.spotCancelAnchor !== null &&
+          decision.spotCancelBp !== null &&
+          shouldSpotCancel(
+            side,
+            decision.spotCancelAnchor,
+            liveSpot,
+            decision.spotCancelBp,
+          )
+        )
+          throw new OrderCondition("盘前现货已反向异动，取消提交");
+      }
+    };
+
+    const spotCancelGuard: SpotCancelGuard | undefined =
+      isGtd &&
+      s.preOpenFeed &&
+      decision.spotCancelAnchor !== null &&
+      decision.spotCancelBp !== null
+        ? {
+            anchorSpot: decision.spotCancelAnchor,
+            thresholdBp: decision.spotCancelBp,
+            subscribe: (cb) => s.preOpenFeed!.onSpot((px) => cb(px)),
+            onTrigger: () => history.event(nextT, "触发现货反向保护，立即撤单"),
+          }
+        : undefined;
+
+    try {
+      verifyLatestPreOpen();
+      checkIntent(order, book, seconds());
+      set({ message: "正在盘前复核第 " + seq.step + " 笔订单" });
+      const result = await execute(
+        w,
+        order,
+        preGuard,
+        s.country,
+        {
+          region: async () => {
+            try {
+              const actual = await verifyCountry(s.country);
+              healthy(s, "country");
+              return actual;
+            } catch (e) {
+              countryFailure = e;
+              throw e;
+            }
+          },
+          deskMarket: async () => {
+            latestBook = await readPreBook();
+            healthy(s, "book");
+            return latestBook;
+          },
+          ledger: async <T = Ledger>(body: unknown): Promise<T> => {
+            const op = (body as { op: string }).op;
+            if (op === "reserve") {
+              verifyLatestPreOpen();
+              ensure(
+                p.total === undefined || state.spent + cost <= p.total,
+                totalMessage,
+              );
+              const issue = openingIssue(s.country, w);
+              requirePermission(!issue, issue);
+              s.attempted = nextT;
+              entry.status = "attempted";
+              entry.reason = "已进入盘前预留流程";
+              set(balanceOf(w));
+              let hold: PendingReservation | undefined;
+              if (runtime) {
+                const nonce = await witnessReservation(db).catch((error) => {
+                  health.result("storage", false);
+                  throw error;
+                });
+                verifyLatestPreOpen();
+                hold = {
+                  nonce,
+                  account: s.account,
+                  t: nextT,
+                  step: seq.step,
+                  side,
+                  cost,
+                  before: state.spent,
+                  previous: state.lastOrder,
+                };
+              }
+              const before = state;
+              const charged = {
+                ...state,
+                waiting: undefined,
+                spent: state.spent + cost,
+                today: today + cost,
+                lastOrder: nextT,
+                step: undefined,
+              };
+              checkpoint(s, s.sessionKey, charged, hold);
+              set(charged);
+              try {
+                verifyLatestPreOpen();
+                claiming = true;
+                const res = await ledger<T>(body, p);
+                reserved = true;
+                history.claimed(nextT);
+                if (session === s && runtime)
+                  checkpoint(s, s.sessionKey, state, null);
+                return res;
+              } catch (error) {
+                if (session !== s || reserved) throw error;
+                const denied =
+                  !claiming || error instanceof ReservationDeclined;
+                let verdict: "absent" | "charged" | "review" | undefined;
+                if (!denied && hold) {
+                  // A lost response is NOT a denial. Read once, never repeat
+                  // the INSERT or continue into the exchange submission.
+                  verdict = await readReservation(
+                    db,
+                    OWNER,
+                    s.account,
+                    before.started!,
+                    hold,
+                  ).catch(() => "review" as const);
+                  if (session !== s) throw error;
+                  if (verdict === "charged") history.claimed(nextT);
+                  else notify("alert", reservationAlert);
+                  if (verdict === "review")
+                    set({ reservationWarning: reservationAlert });
+                  if (verdict !== "absent")
+                    checkpoint(s, s.sessionKey, state, null);
+                }
+                if (denied || verdict === "absent") {
+                  claiming = false;
+                  // Never credit the in-memory budget until the rollback is durable.
+                  const reverted = {
+                    ...before,
+                    paused: state.paused,
+                    pausedAt: state.pausedAt,
+                    reservationWarning:
+                      state.reservationWarning ??
+                      (verdict === "absent" ? correctedHold : undefined),
+                  };
+                  checkpoint(s, s.sessionKey, reverted, null);
+                  set(reverted);
+                }
+                throw error;
+              }
+            }
+            ensure(op === "finish", "交易记录操作无效");
+            const receipt = body as {
+              status: import("../shared/live-order").OrderRow["status"];
+              orderId?: string;
+            };
+            aborted = receipt.status === "aborted";
+            try {
+              return await ledger<T>(body);
+            } finally {
+              if (isGtd && s.gtd?.t === nextT)
+                s.gtd.response(receipt.status, receipt.orderId);
+            }
+          },
+        },
+        {
+          verifyPreOpen: verifyLatestPreOpen,
+          refresh: async () => {
+            try {
+              await refresh(w);
+              healthy(s, "wallet");
+            } catch (e) {
+              walletFailure = e;
+              throw e;
+            }
+          },
+          dispatch: () => {
+            history.dispatched(nextT);
+            if (s.stopUser) s.earlyReceipts = new Set();
+          },
+          beforeGtdPost: async (id, candidate) => {
+            verifyLatestPreOpen();
+            ensure(
+              isGtd && reserved && (!s.gtd || s.gtd.done),
+              "上笔挂单尚待核实",
+            );
+            const tracker = await trackGtd(
+              s,
+              nextT,
+              { id, candidate },
+              gtdUntil,
+              spotCancelGuard,
+            );
+            try {
+              verifyLatestPreOpen();
+            } catch (error) {
+              tracker.close();
+              throw error;
+            }
+            s.gtd = tracker;
+            set({
+              resting: {
+                t: nextT,
+                until: gtdUntil ?? nextT + prePlan.makerCancelAfterOpenSec,
+                price: order.price,
+                shares: order.shares,
+                filled: 0,
+                paid: 0,
+                state: "sending",
+              },
+            });
+          },
+        },
+      );
+      check(s);
+      s.completed = nextT;
+      const assumed = isUncertainReceipt(result.status);
+      if (isGtd && assumed) {
+        entry.reason =
+          "盘前被动挂单已发出，" +
+          (spotCancelGuard ? "启用反向撤单保护，" : "") +
+          "计划开盘后 " +
+          prePlan.makerCancelAfterOpenSec +
+          "s 撤单";
+        history.event(nextT, entry.reason);
+        if (!state.paused) set({ message: entry.reason });
+        return true;
+      }
+      if (assumed) observeReceipt(s, nextT, result.orderId);
+      entry.reason = assumed
+        ? "盘前回执未确认，按已成交计算，本场不重发"
+        : "盘前" + receiptLabels[result.status];
+      history.event(nextT, entry.reason);
+      if (result.status === "matched" || assumed) {
+        notify(
+          "trade",
+          assumed
+            ? "盘前订单回执未确认，按已成交计算"
+            : "盘前订单已成交，等待结算",
+        );
+      }
+      set({ message: entry.reason });
+      return true;
+    } catch (error) {
+      if (session !== s) return true;
+      const attempted = s.attempted === nextT || reserved;
+      if (attempted) {
+        s.completed = nextT;
+        if (claiming && !aborted && !isGtd) observeReceipt(s, nextT);
+        if (claiming && !reserved) notify("alert", reservationAlert);
+      }
+      if (
+        error instanceof InvalidSession ||
+        walletFailure instanceof InvalidSession ||
+        expired(s) ||
+        invalidGrant(s)
+      ) {
+        releaseGrant("交易会话已失效，等待原账户重新授权。");
+        return true;
+      }
+      if (state.paused) return true;
+      const denial = openingIssue(s.country, w);
+      const permission =
+        countryFailure instanceof PermissionFailure ||
+        countryFailure instanceof RegionError ||
+        error instanceof PermissionFailure ||
+        error instanceof RegionError ||
+        !!denial;
+      const limited =
+        error instanceof WalletRateLimit ||
+        walletFailure instanceof WalletRateLimit ||
+        (countryFailure instanceof NetworkPause && countryFailure.rateLimited);
+      if (permission || limited) {
+        s.completed = nextT;
+        if (permission) {
+          entry.reason = message(
+            countryFailure ?? error,
+            denial || "盘前交易权限核验未通过",
+          );
+          set({ waiting: "permission", message: entry.reason });
+        } else {
+          entry.reason = "盘前账户或地区接口请求受限，跳过本场";
+          const stage = countryFailure ? "country" : "wallet";
+          failedRead(s, stage, entry.reason);
+          fault(s, stage, nextT + 355);
+        }
+        history.finish(entry.reason);
+        return true;
+      }
+      if (error instanceof InsufficientFunds) {
+        stop("可用余额不足，后台已停止。");
+        return true;
+      }
+      if (attempted) {
+        entry.reason = aborted
+          ? "盘前已预留但未发送，保留额度，本场不重发"
+          : error instanceof ReservationDeclined
+            ? "盘前预留未获准，本场不重试"
+            : "盘前预留或回执待核对，本场不重发";
+        history.event(nextT, entry.reason);
+        set({ message: entry.reason });
+        return true;
+      }
+      if (
+        error instanceof OrderCondition ||
+        error instanceof QuoteExpired ||
+        (error instanceof QuoteUnavailable && !error.skipSlot)
+      ) {
+        entry.reason = "盘前提交前撤回：" + error.message + "，回落常规开局";
+        history.finish(entry.reason);
+        set({ message: entry.reason });
+        return false;
+      }
+      // Unknown failures, including SDK errors, are not a second entry window.
+      s.completed = nextT;
+      entry.reason = "盘前账户或交易核验未通过，跳过本场";
+      history.finish(entry.reason);
+      failedRead(s, countryFailure ? "country" : "wallet", entry.reason);
+      return true;
+    }
   }
   async function tick(s: Active) {
     if (session !== s || busy) return;
@@ -2011,6 +2819,26 @@ export function createBackground(
       }
       if (now - t >= 240 && runtime?.prewarm) {
         await prewarm(s, t + 300, now);
+        check(s);
+        if (state.paused) return;
+      }
+      const prePlan = p.preOpen;
+      const nextT = t + 300;
+      if (
+        runtime?.prewarm &&
+        prePlan?.enabled &&
+        !state.waiting &&
+        (!s.gtd || s.gtd.done) &&
+        now >= nextT - prePlan.leadSec &&
+        now < nextT &&
+        nextT >= state.first! &&
+        nextT + gtdGrantThrough < s.expires &&
+        s.preOpenDone !== nextT &&
+        s.attempted !== nextT &&
+        s.completed !== nextT
+      ) {
+        const preHandled = await attemptPreOpen(s, nextT, now);
+        if (preHandled) return;
         check(s);
         if (state.paused) return;
       }
@@ -2982,13 +3810,15 @@ export function createBackground(
       walletLabel: wallet.slice(0, 6) + "…" + wallet.slice(-5),
       message: "正在核验上次运行的任务和平台授权。",
     });
-    const key = plan.gtd
-      ? saved.gtdKey
-      : plan.hybrid
-        ? saved.hybridKey
-        : saved.pausedAt
-          ? saved.pausedKey
-          : saved.sessionKey;
+    const key = plan.preOpen?.enabled
+      ? saved.preOpenKey
+      : plan.gtd
+        ? saved.gtdKey
+        : plan.hybrid
+          ? saved.hybridKey
+          : saved.pausedAt
+            ? saved.pausedKey
+            : saved.sessionKey;
     const hold = saved.pendingReservation;
     if (hold) {
       // Resolve before testing the cap or allowing renewal. A precharge
@@ -3050,7 +3880,11 @@ export function createBackground(
     if (
       plan.total !== undefined &&
       spent >= plan.total &&
-      !((plan.gtd || plan.hybrid) && lastOrder && seconds() < lastOrder + 300)
+      !(
+        (plan.gtd || plan.hybrid || plan.preOpen?.enabled) &&
+        lastOrder &&
+        seconds() < lastOrder + 300
+      )
     )
       return stop(totalMessage);
     if (end <= seconds() + 10) return releaseGrant(expiryMessage);
@@ -3120,7 +3954,8 @@ export function createBackground(
         candidate.client = client;
         check(candidate);
         ensure(
-          (!plan.gtd && !plan.hybrid) || (client.readGtd && client.cancelGtd),
+          (!plan.gtd && !plan.hybrid && !plan.preOpen?.enabled) ||
+            (client.readGtd && client.cancelGtd),
           "挂单会话未就绪",
         );
         await refresh(client);
@@ -3131,7 +3966,7 @@ export function createBackground(
           Number.isFinite(client.balance) && client.balance >= 0,
           "余额数据异常",
         );
-        if (lastOrder && (plan.gtd || plan.hybrid)) {
+        if (lastOrder && (plan.gtd || plan.hybrid || plan.preOpen?.enabled)) {
           await recoverUnsignedGtd(db, OWNER, candidate.account, lastOrder);
           check(candidate);
         }
@@ -3173,6 +4008,7 @@ export function createBackground(
         if (
           !state.paused &&
           seq.status === "ready" &&
+          (!plan.preOpen?.enabled || slot(now) + 300 < midnightAfter(now)) &&
           log.today + principalFor(plan, seq.step) > plan.daily
         )
           waitForBudget(now);

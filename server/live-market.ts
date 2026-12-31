@@ -429,6 +429,7 @@ function checkBooks(
   t: number,
   now: number,
   started: number,
+  allowPreOpen = false,
 ) {
   ensure(up.tick === down.tick, "两侧报价精度不一致，请刷新");
   const elapsed = (Date.now() - started) / 1000;
@@ -442,8 +443,7 @@ function checkBooks(
     "CLOB 盘口时间超前，请开启本机自动校时",
   );
   if (
-    a < t ||
-    b < t ||
+    (!allowPreOpen && (a < t || b < t)) ||
     received - a > 5 ||
     received - b > 5 ||
     Math.abs(a - b) > 2
@@ -465,6 +465,7 @@ async function currentBooks(
   deadline: number,
   stop?: AbortSignal,
   prepared?: RawBooks,
+  allowPreOpen = false,
 ) {
   const ids = [m.upId, m.downId];
   try {
@@ -477,7 +478,7 @@ async function currentBooks(
     );
     if (up instanceof MarketError) throw up;
     if (down instanceof MarketError) throw down;
-    return checkBooks(up, down, t, now, started);
+    return checkBooks(up, down, t, now, started, allowPreOpen);
   } catch (e) {
     checkReading(stop);
     if (!(e instanceof MarketError && e.retryable) || Date.now() >= deadline)
@@ -499,7 +500,7 @@ async function currentBooks(
         m,
       ),
     );
-    return checkBooks(up, down, t, now, started);
+    return checkBooks(up, down, t, now, started, allowPreOpen);
   }
 }
 export async function loadLiveMarket(
@@ -507,20 +508,38 @@ export async function loadLiveMarket(
   display = false,
   stop?: AbortSignal,
   hint?: Identifiers & { t: number },
+  targetT?: number,
 ): Promise<LiveMarket> {
   checkReading(stop);
   ensure(Number.isSafeInteger(now) && now >= 1e9 && now < 1e10, STALE);
   const started = Date.now(),
     deadline = started + 15000,
-    t = Math.floor(now / 300) * 300;
+    currentSlot = Math.floor(now / 300) * 300;
+  let t = currentSlot;
+  let allowPreOpen = false;
+  if (targetT !== undefined) {
+    ensure(
+      Number.isSafeInteger(targetT) && targetT > 0 && targetT % 300 === 0,
+      STALE,
+    );
+    if (targetT === currentSlot + 300 && targetT - now > 0 && targetT - now <= 15) {
+      t = targetT;
+      allowPreOpen = true;
+    } else {
+      ensure(targetT === currentSlot, STALE);
+      t = targetT;
+    }
+  }
   const slug = "btc-updown-5m-" + t;
   const parallel =
     !display &&
     hint?.t === t &&
-    now >= t + 2 &&
-    now < t + latestEntryEnd &&
-    started >= (t + 2) * 1000 &&
-    started < (t + latestEntryEnd) * 1000;
+    (allowPreOpen
+      ? now >= t - 15 && now < t && started >= (t - 15) * 1000 && started < t * 1000
+      : now >= t + 2 &&
+        now < t + latestEntryEnd &&
+        started >= (t + 2) * 1000 &&
+        started < (t + latestEntryEnd) * 1000);
   // A rejected leg cancels only siblings of this read, never the stream,
   // the caller's signal, or a separate read for the same slot.
   const group = new AbortController();
@@ -542,6 +561,7 @@ export async function loadLiveMarket(
       deadline,
       signal,
       prepared,
+      allowPreOpen,
     );
     checkReading(stop);
     return {

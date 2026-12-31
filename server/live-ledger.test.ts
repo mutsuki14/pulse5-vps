@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { openDatabase } from "../scripts/sqlite.mjs";
+import { defaultPreOpenPlan } from "../shared/live-order";
 import { liveLedger } from "./live-ledger";
 
 const t = Date.UTC(2026, 11, 27, 16) / 1000; // Midnight on Dec 28 in UTC+8.
@@ -26,6 +27,179 @@ const list = async (at = t + 2, owner = "alice") =>
   (await send({ op: "list" }, at, owner)).json();
 const reserveAt = (when: number, change: object = {}) =>
   send({ ...valid, t: when, ...change }, when + 2);
+
+const prePlan = {
+  hybrid: true as const,
+  preOpen: defaultPreOpenPlan(),
+  limit: 7600,
+  stakes: Array(8).fill(500),
+  daily: 526,
+};
+const preFok = {
+  ...valid,
+  venue: "coinbase",
+  preOpen: true,
+  preOpenPlan: prePlan.preOpen,
+  limit: prePlan.limit,
+  daily: prePlan.daily,
+  stakes: prePlan.stakes,
+  automated: true,
+  requireAI: false,
+  account: "b".repeat(64),
+  step: 1,
+  revision: "",
+  amount: 5,
+  price: 0.74,
+  shares: 6.756756,
+  cost: 526,
+};
+const preMaker = {
+  ...preFok,
+  gtd: true,
+  postOnly: true,
+  assetId: "123",
+  price: 0.71,
+  shares: 7.04,
+  gtdUntil: t + 20,
+};
+
+it("binds pre-open claims to separate consent, the actual stake and the strict lead window", async () => {
+  const post = (change: object = {}, at = t - 2) =>
+    liveLedger(db, "alice", { ...preFok, ...change }, at, prePlan);
+  expect((await post()).status).toBe(409);
+  db.configurePreOpen(true);
+  expect((await send(preFok, t - 2)).status).toBe(409);
+  expect(
+    (
+      await liveLedger(db, "alice", preFok, t - 2, {
+        ...prePlan,
+        preOpen: undefined,
+      })
+    ).status,
+  ).toBe(409);
+  for (const delta of [-4, -3, 0, 1, 2, 54])
+    expect((await post({}, t + delta)).status).toBe(409);
+  for (const bad of [
+    { preOpenPlan: undefined },
+    { preOpenPlan: { ...prePlan.preOpen, leadSec: 3 } },
+    { hybrid: true },
+    { postOnly: true },
+    { automated: false },
+    { requireAI: true },
+    { daily: 1000 },
+    { stakes: [500, 501, ...Array(6).fill(500)] },
+    { amount: 4.99 },
+    { shares: 6.75 },
+    { price: 0.75, shares: 6.666666 },
+    { gtdUntil: t + 20 },
+    { limit: 7800 },
+    { shareSteps: Array(8).fill(500) },
+  ])
+    expect((await post(bad)).ok).toBe(false);
+  const large = { stakes: Array(8).fill(20000), daily: 25000 };
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        {
+          ...preFok,
+          ...large,
+          amount: 200,
+          cost: 21001,
+          shares: 270.27027,
+        },
+        t - 2,
+        { ...prePlan, ...large },
+      )
+    ).status,
+  ).toBe(409);
+  expect(await list()).toEqual({ rows: [], today: 0 });
+  expect((await post({}, t - 1)).ok).toBe(true);
+});
+
+it("requires a passive pre-open GTD and persists its exact cancellation deadline", async () => {
+  db.configurePreOpen(true);
+  db.configureGtd(true);
+  const post = (change: object = {}) =>
+    liveLedger(db, "alice", { ...preMaker, ...change }, t - 2, prePlan);
+  expect((await post()).status).toBe(409);
+  db.configureHybrid(true);
+  for (const bad of [
+    { postOnly: undefined },
+    { postOnly: false },
+    { gtdUntil: undefined },
+    { gtdUntil: t + 19 },
+    { gtdUntil: t + 180 },
+    { price: 0.75, shares: 6.66 },
+    { price: 0.5, shares: 10 },
+    { shares: 7 },
+  ])
+    expect((await post(bad)).ok).toBe(false);
+  const noMaker = defaultPreOpenPlan("route1a");
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        {
+          ...preMaker,
+          preOpenPlan: noMaker,
+        },
+        t - 2,
+        { ...prePlan, preOpen: noMaker },
+      )
+    ).status,
+  ).toBe(409);
+  expect((await post()).ok).toBe(true);
+  expect((await list()).rows[0].resting).toMatchObject({
+    until: t + 20,
+    state: "sending",
+  });
+  expect((await list(t + 20)).rows[0].resting.state).toBe("review");
+  expect((await send({ ...valid, daily: 5000 })).status).toBe(409);
+  expect((await list()).rows).toHaveLength(1);
+});
+
+it("charges the midnight pre-open order to its market day and keeps the previous daily total intact", async () => {
+  db.configurePreOpen(true);
+  expect((await reserveAt(t - 300, { daily: 215 })).ok).toBe(true);
+  expect((await liveLedger(db, "alice", preFok, t - 2, prePlan)).ok).toBe(true);
+  expect((await list(t - 1)).today).toBe(215);
+  expect((await list(t)).today).toBe(526);
+  expect((await reserveAt(t + 300, { daily: 740 })).status).toBe(409);
+  expect((await reserveAt(t + 300, { daily: 741 })).ok).toBe(true);
+});
+
+it("keeps one owner/slot claim across pre-open routes, accounts and the regular opening", async () => {
+  db.configurePreOpen(true);
+  db.configureGtd(true);
+  db.configureHybrid(true);
+  const route1a = defaultPreOpenPlan("route1a");
+  const [first, duplicate] = await Promise.all([
+    liveLedger(db, "alice", { ...preFok, preOpenPlan: route1a }, t - 3, {
+      ...prePlan,
+      preOpen: route1a,
+    }),
+    liveLedger(
+      db,
+      "alice",
+      { ...preMaker, account: "a".repeat(64), daily: 2000 },
+      t - 2,
+      {
+        ...prePlan,
+        daily: 2000,
+      },
+    ),
+  ]);
+  expect(first.ok).toBe(true);
+  expect(duplicate.status).toBe(409);
+  expect((await send({ ...valid, daily: 2000 })).status).toBe(409);
+  expect(
+    (await db.prepare("SELECT claim_id FROM pulse_gtd").all()).results,
+  ).toEqual([]);
+  expect((await list()).rows).toHaveLength(1);
+});
 
 it("allows an EV override only when it matches the separately approved plan", async () => {
   const evGate = { enabled: true, minNetEv: 300 };

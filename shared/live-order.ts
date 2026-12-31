@@ -14,9 +14,23 @@ import {
   DEFAULT_MIN_FOK_EDGE,
   DEFAULT_MIN_MAKER_EDGE,
   DEFAULT_NO_MAKER_AFTER_LOSSES,
+  DEFAULT_PREOPEN_FOK_CAP,
+  DEFAULT_PREOPEN_FOK_SWEEP_CAP,
+  DEFAULT_PREOPEN_LEAD_SEC,
+  DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
+  DEFAULT_PREOPEN_MAKER_CAP,
+  DEFAULT_PREOPEN_MAKER_FLOOR,
+  DEFAULT_PREOPEN_MAKER_OFFSET,
+  DEFAULT_PREOPEN_MAX_DIVERGENCE,
+  DEFAULT_PREOPEN_MAX_NOTIONAL_USD,
+  DEFAULT_PREOPEN_MIN_FOK_EDGE,
+  DEFAULT_PREOPEN_MIN_MARKET_PROB,
+  DEFAULT_PREOPEN_SPOT_CANCEL_BP,
+  MAX_PREOPEN_LEAD_SEC,
   evaluateGtdLimit,
   evaluateOrderbook,
   routeOrder,
+  routePreOpenOrder,
   type OrderbookEvaluation,
   type OrderRouteDecision,
 } from "./engine";
@@ -24,6 +38,9 @@ import {
   slot,
   type Mode,
   type Opening,
+  type PreOpenPreset,
+  type PreOpenRouteDecision,
+  type PreOpenSignal,
   type Round,
   type Direction,
 } from "./pulse";
@@ -225,6 +242,130 @@ export function validMakerDeadline(
   );
 }
 
+/** Integer-unit serializable pre-open plan (Pulse5 v2.3 Route-3b / Route-1a). */
+export type PreOpenPlan = {
+  enabled: boolean;
+  preset: PreOpenPreset;
+  /** Seconds before slot start t to evaluate & fire (1..3; Route-3b=2, Route-1a=3). */
+  leadSec: number;
+  /** Max best ask for FOK leg in 1/10000 USD units (Route-3b=7000, Route-1a=7600). */
+  fokCap: number;
+  /** Max sweep VWAP for FOK leg in 1/10000 USD units (Route-3b=7400, Route-1a=7800). */
+  fokSweepCap: number;
+  /** Min Bayes45 FOK net edge in 1/10000 USD units (Route-3b=-150; Route-1a=-500). */
+  minFokEdge: number;
+  /** Enable passive PostOnly GTD Maker leg when ask > fokCap and prior < 2. */
+  enableMaker: boolean;
+  /** Passive Maker offset below bestAsk in 1/10000 USD units (default 200 = 2.00c). */
+  makerOffset: number;
+  /** Active Maker cancel time in seconds after open t (default 20 -> t+20s; range 15..60). */
+  makerCancelAfterOpenSec: number;
+  /** SpotCancel adverse move threshold in tenths of 1 bp (default 20 = 2.0 bp; 0 disables). */
+  spotCancelTenthsBp: number;
+  /** Max single-order notional in USD cents for shallow pre-open books (default 15000 = $150; range 1000..20000). */
+  maxNotionalCents: number;
+  /** Min live pre-open market mid in 1/10000 units (default 5600 = 56c). */
+  minMarketProb: number;
+  /** Max pSpot - pmMid divergence in 1/10000 units (default 1000 = 10c). */
+  maxDivergence: number;
+};
+
+export function defaultPreOpenPlan(
+  preset: PreOpenPreset = "route3b",
+): PreOpenPlan {
+  if (preset === "route1a") {
+    return {
+      enabled: true,
+      preset: "route1a",
+      leadSec: MAX_PREOPEN_LEAD_SEC,
+      fokCap: 7600,
+      fokSweepCap: 7800,
+      minFokEdge: -500,
+      enableMaker: false,
+      makerOffset: Math.round(DEFAULT_PREOPEN_MAKER_OFFSET * 10000),
+      makerCancelAfterOpenSec: DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
+      spotCancelTenthsBp: Math.round(DEFAULT_PREOPEN_SPOT_CANCEL_BP * 10),
+      maxNotionalCents: Math.round(DEFAULT_PREOPEN_MAX_NOTIONAL_USD * 100),
+      minMarketProb: Math.round(DEFAULT_PREOPEN_MIN_MARKET_PROB * 10000),
+      maxDivergence: Math.round(DEFAULT_PREOPEN_MAX_DIVERGENCE * 10000),
+    };
+  }
+  return {
+    enabled: true,
+    preset: "route3b",
+    leadSec: DEFAULT_PREOPEN_LEAD_SEC,
+    fokCap: Math.round(DEFAULT_PREOPEN_FOK_CAP * 10000),
+    fokSweepCap: Math.round(DEFAULT_PREOPEN_FOK_SWEEP_CAP * 10000),
+    minFokEdge: Math.round(DEFAULT_PREOPEN_MIN_FOK_EDGE * 10000),
+    enableMaker: true,
+    makerOffset: Math.round(DEFAULT_PREOPEN_MAKER_OFFSET * 10000),
+    makerCancelAfterOpenSec: DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
+    spotCancelTenthsBp: Math.round(DEFAULT_PREOPEN_SPOT_CANCEL_BP * 10),
+    maxNotionalCents: Math.round(DEFAULT_PREOPEN_MAX_NOTIONAL_USD * 100),
+    minMarketProb: Math.round(DEFAULT_PREOPEN_MIN_MARKET_PROB * 10000),
+    maxDivergence: Math.round(DEFAULT_PREOPEN_MAX_DIVERGENCE * 10000),
+  };
+}
+
+export function validPreOpenPlan(value: unknown): value is PreOpenPlan {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const p = value as Record<string, unknown>;
+  const intIn = (v: unknown, lo: number, hi: number): v is number =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi;
+  return (
+    typeof p.enabled === "boolean" &&
+    (p.preset === "route3b" || p.preset === "route1a") &&
+    intIn(p.leadSec, 1, MAX_PREOPEN_LEAD_SEC) &&
+    intIn(p.fokCap, 5000, 9000) &&
+    intIn(p.fokSweepCap, p.fokCap as number, 9500) &&
+    intIn(p.minFokEdge, MIN_NET_EV, MAX_MIN_NET_EV) &&
+    typeof p.enableMaker === "boolean" &&
+    (p.preset !== "route1a" || !p.enableMaker) &&
+    intIn(p.makerOffset, 100, 1000) &&
+    intIn(p.makerCancelAfterOpenSec, 15, 60) &&
+    intIn(p.spotCancelTenthsBp, 0, 200) &&
+    intIn(p.maxNotionalCents, 1000, 20000) &&
+    intIn(p.minMarketProb, 5000, 9000) &&
+    intIn(p.maxDivergence, 200, 3000)
+  );
+}
+
+export function normalizePreOpenPlan(p: PreOpenPlan): PreOpenPlan {
+  return {
+    enabled: p.enabled,
+    preset: p.preset,
+    leadSec: p.leadSec,
+    fokCap: p.fokCap,
+    fokSweepCap: p.fokSweepCap,
+    minFokEdge: p.minFokEdge,
+    enableMaker: p.enableMaker,
+    makerOffset: p.makerOffset,
+    makerCancelAfterOpenSec: p.makerCancelAfterOpenSec,
+    spotCancelTenthsBp: p.spotCancelTenthsBp,
+    maxNotionalCents: p.maxNotionalCents,
+    minMarketProb: p.minMarketProb,
+    maxDivergence: p.maxDivergence,
+  };
+}
+
+export function samePreOpenPlan(a: PreOpenPlan, b: PreOpenPlan): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.preset === b.preset &&
+    a.leadSec === b.leadSec &&
+    a.fokCap === b.fokCap &&
+    a.fokSweepCap === b.fokSweepCap &&
+    a.minFokEdge === b.minFokEdge &&
+    a.enableMaker === b.enableMaker &&
+    a.makerOffset === b.makerOffset &&
+    a.makerCancelAfterOpenSec === b.makerCancelAfterOpenSec &&
+    a.spotCancelTenthsBp === b.spotCancelTenthsBp &&
+    a.maxNotionalCents === b.maxNotionalCents &&
+    a.minMarketProb === b.minMarketProb &&
+    a.maxDivergence === b.maxDivergence
+  );
+}
+
 // Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
 export type Limits = { cost: number; daily: number; limit: number };
 export type Sequence = {
@@ -242,6 +383,9 @@ export type Sequence = {
 export type OrderIntent = Limits & {
   gtd?: true;
   hybrid?: true;
+  preOpen?: true;
+  preOpenPlan?: PreOpenPlan;
+  postOnly?: true;
   gtdUntil?: number;
   late?: LateEntry;
   evGate?: EvGate;
@@ -433,11 +577,25 @@ export function signalError(
   if (r.ai?.status !== "support") return "等待同一来源的 Gemini 复核通过";
   return "";
 }
-export function validateBook(m: LiveMarket | undefined, now: number) {
+export function validateBook(
+  m: LiveMarket | undefined,
+  now: number,
+  targetT?: number,
+) {
+  const expectedT =
+    targetT !== undefined &&
+    Number.isSafeInteger(targetT) &&
+    targetT % 300 === 0 &&
+    ((targetT === slot(now) + 300 &&
+      targetT - now >= 0 &&
+      targetT - now <= MAX_PREOPEN_LEAD_SEC + 3) ||
+      targetT === slot(now))
+      ? targetT
+      : slot(now);
   if (
     !m ||
     !Number.isFinite(now) ||
-    m.t !== slot(now) ||
+    m.t !== expectedT ||
     m.closesAt !== m.t + 300 ||
     m.slug !== "btc-updown-5m-" + m.t
   )
@@ -496,6 +654,7 @@ export function evGateError(
     round?.version === "2.0.0" ||
     round?.version === "2.1.0" ||
     round?.version === "2.2.0" ||
+    round?.version === "2.3.0" ||
     round?.prob !== undefined;
   if (!hasCalibration(round)) {
     if (options.evGate?.enabled === true || isV2) {
@@ -865,6 +1024,102 @@ export function checkOrderEv(
     throw new OrderCondition("原挂单价格已高于最新被动限价，暂停挂单");
 }
 
+export type PreOpenLiveRouteCheck = {
+  decision: PreOpenRouteDecision | null;
+  reason: string;
+  retryable: boolean;
+};
+
+/**
+ * Evaluate Pulse5 v2.3.0 Pre-Open Hybrid Router (Route-3b / Route-1a) against live
+ * pre-open orderbook depth with shallow-book notional cap and dual toxic guards.
+ */
+export function routePreOpenLiveOrder(
+  preSignal: PreOpenSignal | null,
+  book: LiveMarket,
+  now: number,
+  stakeUsd: number,
+  limit: number,
+  plan: PreOpenPlan,
+): PreOpenLiveRouteCheck {
+  if (!plan.enabled || !validPreOpenPlan(plan)) {
+    return {
+      decision: null,
+      reason: "盘前混合路由未启用或参数无效",
+      retryable: false,
+    };
+  }
+  const step = Math.round(Number(book.tick) * 10000);
+  const roundedLimit = step > 0 ? Math.floor(limit / step) * step : limit;
+  const maxBuyPrice = roundedLimit / 10000;
+  const decision = routePreOpenOrder(
+    preSignal,
+    { ...book, now },
+    {
+      preset: plan.preset,
+      stakeUsd,
+      maxNotionalUsd: plan.maxNotionalCents / 100,
+      maxBuyPrice,
+      fokCap: plan.fokCap / 10000,
+      fokSweepCap: plan.fokSweepCap / 10000,
+      minFokEdge: plan.preset === "route1a" ? null : plan.minFokEdge / 10000,
+      enableMaker: plan.enableMaker,
+      makerOffset: plan.makerOffset / 10000,
+      makerFloor: DEFAULT_PREOPEN_MAKER_FLOOR,
+      makerCap: Math.min(maxBuyPrice, DEFAULT_PREOPEN_MAKER_CAP),
+      makerCancelAfterOpenSec: plan.makerCancelAfterOpenSec,
+      spotCancelBp: plan.spotCancelTenthsBp / 10,
+      minMarketProb: plan.minMarketProb / 10000,
+      maxModelDivergence: plan.maxDivergence / 10000,
+      bayesianMktWeight: DEFAULT_BAYESIAN_MKT_WEIGHT,
+      maxBookAgeSec: 5,
+    },
+  );
+  if (decision.route !== "skip") {
+    return { decision, reason: "", retryable: false };
+  }
+  switch (decision.reason) {
+    case "notional_above_preopen_cap":
+      return {
+        decision,
+        reason:
+          "本档金额超过盘前浅深度上限（$" +
+          (plan.maxNotionalCents / 100).toFixed(0) +
+          "），盘前跳过并回落常规开局",
+        retryable: false,
+      };
+    case "market_disagrees":
+      return {
+        decision,
+        reason: "盘前实时盘口隐含概率低于逆向选择下限，盘前拦截",
+        retryable: true,
+      };
+    case "toxic_divergence":
+      return {
+        decision,
+        reason: "盘前模型与盘口偏离超限，防毒单拦截",
+        retryable: true,
+      };
+    case "streak_no_maker":
+      return {
+        decision,
+        reason: "盘前处于连错保护期，禁止被动挂单接飞刀",
+        retryable: false,
+      };
+    case "insufficient_depth":
+      return {
+        decision,
+        reason: "盘前卖盘深度不足，跳过盘前 FOK 并回落常规开局",
+        retryable: true,
+      };
+    default:
+      return {
+        decision,
+        reason: "盘前路由未达标（" + decision.reason + "），等待常规开局回落",
+        retryable: false,
+      };
+  }
+}
 export function gtdSize(
   m: LiveMarket,
   limit: number,
@@ -906,13 +1161,24 @@ export function planOrder(
   m: LiveMarket,
   now: number,
   side: Direction,
-  l: Limits & { late?: LateEntry; gtd?: true },
+  l: Limits & { late?: LateEntry; gtd?: true; preOpen?: true },
   principalCents?: number,
   shareUnits?: number,
 ) {
-  const error = badLimits(l) || validateBook(m, now);
+  const error =
+    badLimits(l) || validateBook(m, now, l.preOpen ? m.t : undefined);
   if (error) throw Error(error);
   if (side !== 1 && side !== -1) throw Error("交易方向无效");
+  if (
+    l.preOpen &&
+    (![now, m.now].every(
+      (n) => n >= m.t - MAX_PREOPEN_LEAD_SEC - 2 && n < m.t,
+    ) ||
+      l.late !== undefined ||
+      shareUnits !== undefined ||
+      principalCents === undefined)
+  )
+    throw Error("盘前订单必须在开盘前的授权窗口提交");
   if (shareUnits !== undefined && l.gtd !== true)
     throw Error("固定份额仅适用于限价挂单");
   if (principalCents !== undefined && autoCost(principalCents, m) !== l.cost)
@@ -924,13 +1190,18 @@ export function planOrder(
   if (!limit || limit >= 10000) throw Error("最高买价低于本场最小报价单位");
   const price = limit / 10000;
   if (l.gtd !== undefined) {
+    const earliest = l.preOpen ? m.t - (MAX_PREOPEN_LEAD_SEC + 2) : m.t + 2;
     if (
       l.gtd !== true ||
       l.late !== undefined ||
       principalCents === undefined ||
-      ![now, m.now].every((n) => n >= m.t + 2 && n < m.t + openingEnd)
+      ![now, m.now].every((n) => n >= earliest && n < m.t + openingEnd)
     )
-      throw Error("限价挂单须在开局第 2 秒起至第 55 秒前提交");
+      throw Error(
+        l.preOpen
+          ? "盘前限价挂单须在开盘前提交"
+          : "限价挂单须在开局第 2 秒起至第 55 秒前提交",
+      );
     const { shares } = gtdSize(m, l.limit, principalCents, shareUnits);
     return {
       price,
@@ -1009,14 +1280,53 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
   )
     throw Error("混合路由仅适用于已确认的自动本金任务");
   if (
+    i.preOpen !== undefined &&
+    (i.preOpen !== true ||
+      i.hybrid !== undefined ||
+      !i.automated ||
+      i.late !== undefined ||
+      i.shareSteps !== undefined ||
+      !i.preOpenPlan?.enabled ||
+      !validPreOpenPlan(i.preOpenPlan))
+  )
+    throw Error("盘前混合路由仅适用于已确认的自动本金任务");
+  if (i.preOpenPlan !== undefined && !i.preOpen)
+    throw Error("盘前配置与下单方式不匹配");
+  if (i.preOpen) {
+    const plan = i.preOpenPlan!;
+    if (
+      badLimits(i) ||
+      !(i.amount > 0 && i.amount <= plan.maxNotionalCents / 100)
+    )
+      throw Error("盘前限价或本档金额超限");
+    if (
+      i.gtd &&
+      (!plan.enableMaker ||
+        plan.preset !== "route3b" ||
+        i.postOnly !== true ||
+        !(
+          i.price >= DEFAULT_PREOPEN_MAKER_FLOOR &&
+          i.price <= DEFAULT_PREOPEN_MAKER_CAP
+        ))
+    )
+      throw Error("盘前被动限价或只挂单保护无效");
+  }
+  if (
+    i.postOnly !== undefined &&
+    (i.postOnly !== true || i.gtd !== true || !i.preOpen)
+  )
+    throw Error("postOnly 仅适用于被动限价挂单");
+  if (
     i.gtd !== undefined &&
     (i.gtd !== true || !i.automated || i.late !== undefined)
   )
     throw Error("限价挂单仅适用于已确认的后台任务");
   if (
-    i.hybrid && i.gtd
-      ? !validMakerDeadline(i.gtdUntil, m.t, now, i.evGate)
-      : i.gtdUntil !== undefined
+    i.preOpen && i.gtd
+      ? i.gtdUntil !== m.t + i.preOpenPlan!.makerCancelAfterOpenSec
+      : i.hybrid && i.gtd
+        ? !validMakerDeadline(i.gtdUntil, m.t, now, i.evGate)
+        : i.gtdUntil !== undefined
   )
     throw Error("限价挂单有效期设置无效");
   if (
@@ -1026,12 +1336,18 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
     throw Error("延长时段仅适用于已确认的自动任务");
   if (i.evGate !== undefined && !validEvGate(i.evGate))
     throw Error("EV-Gate 净期望门槛设置无效");
-  const until = i.late?.until ?? openingEnd;
+  const until = i.preOpen ? 0 : (i.late?.until ?? openingEnd);
+  const earliestOffset = i.preOpen
+    ? -((i.preOpenPlan?.leadSec ?? MAX_PREOPEN_LEAD_SEC) + 2)
+    : 2;
   if (
     i.t !== m.t ||
+    (i.preOpen && now < i.t - i.preOpenPlan!.leadSec) ||
     [now, m.now].some(
       (clock) =>
-        !Number.isFinite(clock) || clock - i.t < 2 || clock - i.t >= until,
+        !Number.isFinite(clock) ||
+        clock - i.t < earliestOffset ||
+        clock - i.t >= until,
     )
   )
     throw Error("场次或交易时间窗口已变化");
@@ -1077,8 +1393,16 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
     throw Error("交易模式或档位参数不匹配");
   }
   const effectiveLimits =
-    i.hybrid && i.gtd ? { ...i, limit: Math.round(i.price * 10000) } : i;
-  if (i.hybrid && i.gtd && (badLimits(i) || effectiveLimits.limit > i.limit)) {
+    (i.hybrid || i.preOpen) && i.gtd
+      ? { ...i, limit: Math.round(i.price * 10000) }
+      : i.preOpen
+        ? { ...i, limit: Math.min(i.limit, i.preOpenPlan!.fokSweepCap) }
+        : i;
+  if (
+    (i.hybrid || i.preOpen) &&
+    i.gtd &&
+    (badLimits(i) || effectiveLimits.limit > i.limit)
+  ) {
     throw Error("混合路由被动限价高于最高买价上限");
   }
   const next = planOrder(

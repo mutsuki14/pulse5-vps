@@ -19,7 +19,7 @@ import {
 export type { Board } from "@shared/calculations";
 export type Modal = "bell" | "settings" | "ai" | "about" | Round | null;
 export function signalVersion(r?: Round | null) {
-  if (!r) return "V2.2";
+  if (!r) return "V2.3";
   return r.version ? "V" + r.version.split(".").slice(0, 2).join(".") : "旧版 V3.2";
 }
 export const num = (n: number | null | undefined, d = 2) =>
