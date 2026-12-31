@@ -260,6 +260,7 @@ it("passes the exact GTD target and signed notional separately from its fee-incl
     shareSteps: order.shareSteps,
     cost: 559,
   });
+  expect(d.buy.mock.calls[0][0]).not.toHaveProperty("gtd.postOnly");
   expect(d.buy.mock.calls[0][0]).toMatchObject({
     amount: 5.3053,
     maxPrice: 0.53,
@@ -506,5 +507,73 @@ it.each([NaN, Infinity, -1, 0, 4.99])(
     );
     expect(d.ledger).not.toHaveBeenCalled();
     expect(d.buy).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["stable", "lower ask", "crossed", "expired"])(
+  "rechecks the original passive GTD price and maker deadline after signing (%s)",
+  async (scenario) => {
+    const d = desk();
+    const m = d.state.market;
+    m.up.asks = [{ price: 0.74, size: 100 }];
+    m.up.bids = [{ price: 0.72, size: 100 }];
+    const opening = {
+      t,
+      version: "2.2.0",
+      prob: 0.75,
+      picks: { base: { side: 1, prior: 0 } },
+    } as unknown as Round;
+    const order: OrderIntent = {
+      ...intent(),
+      mode: "base",
+      ...planOrder(m, now, 1, { ...limits, limit: 7200, gtd: true }, 475),
+      hybrid: true,
+      gtd: true,
+      gtdUntil: now + 45,
+      limit: 7600,
+    };
+    const wallet = {
+      ...d.wallet,
+      readGtd: vi.fn(),
+      cancelGtd: vi.fn(),
+    } as unknown as LiveWallet;
+    const hooks = {
+      refresh: d.wallet.refresh,
+      dispatch: vi.fn(),
+      beforeGtdPost: vi.fn(),
+    };
+    d.state.afterSignature = () => {
+      if (scenario === "lower ask") m.up.asks[0].price = 0.73;
+      if (scenario === "crossed") {
+        m.up.asks[0].price = 0.72;
+        m.up.bids[0].price = 0.71;
+      }
+      if (scenario === "expired") {
+        now += 10;
+        m.up.timestamp = m.down.timestamp = m.now = now;
+      }
+    };
+    if (scenario === "expired") {
+      order.evGate = { enabled: true, minNetEv: -50, makerTtlSec: 10 };
+      order.gtdUntil = now + 10;
+    }
+    const run = execute(wallet, order, () => {}, "HK", d.deps, hooks, opening);
+    if (scenario === "stable") {
+      await expect(run).resolves.toMatchObject({ status: "matched" });
+      expect(d.sent).toHaveBeenCalledOnce();
+    } else {
+      await expect(run).rejects.toThrow();
+      expect(d.sent).not.toHaveBeenCalled();
+      expect(d.ledger).toHaveBeenLastCalledWith({
+        op: "finish",
+        id: "hold",
+        status: "aborted",
+      });
+    }
+    expect(d.buy).toHaveBeenCalledOnce();
+    expect(d.buy.mock.calls[0][0]).toMatchObject({
+      maxPrice: 0.72,
+      gtd: { postOnly: true },
+    });
   },
 );

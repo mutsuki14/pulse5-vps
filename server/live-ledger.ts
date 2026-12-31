@@ -3,7 +3,9 @@ import {
   badSizing,
   confirmsShareSteps,
   principalFor,
+  sameEvGate,
   validEvGate,
+  validMakerDeadline,
   type EvGate,
   type OrderRow,
 } from "../shared/live-order";
@@ -64,6 +66,7 @@ export async function liveLedger(
     limit: number;
     late?: LateEntry;
     gtd?: true;
+    hybrid?: true;
     stakes?: number[];
     shareSteps?: number[];
     daily?: number;
@@ -94,8 +97,10 @@ export async function liveLedger(
       // Read totals and the latest rows from one snapshot. The daily total
       // covers all attempts, not just the visible rows.
       const withGtd = db.configureGtd?.(false);
+      const withDeadline = withGtd && db.configureHybrid?.(false);
       const select = `SELECT id,t,side,price,shares,cost,status,order_id AS orderId,venue,mode,step,COALESCE(winner,assumed_winner) AS winner,
           ${withGtd ? "g.phase,g.filled,g.paid," : ""}
+          ${withDeadline ? "g.cancel_at AS cancelAt," : ""}
           (SELECT COALESCE(SUM(cost),0) FROM pulse_live_orders
             WHERE owner=? AND t>=? AND t<?) AS today
         FROM pulse_live_orders ${withGtd ? "LEFT JOIN pulse_gtd g ON g.claim_id=id" : ""}
@@ -111,6 +116,7 @@ export async function liveLedger(
             phase?: NonNullable<OrderRow["resting"]>["state"];
             filled?: number;
             paid?: number;
+            cancelAt?: number | null;
           } & Omit<OrderRow, "step" | "winner">
         >();
       // A previous wallet's orders can fill the entire visible history.
@@ -130,7 +136,7 @@ export async function liveLedger(
       }
       return respond({
         rows: results.map(
-          ({ today, step, winner, phase, filled, paid, ...row }) =>
+          ({ today, step, winner, phase, filled, paid, cancelAt, ...row }) =>
             step === null
               ? row
               : {
@@ -143,12 +149,13 @@ export async function liveLedger(
                           t: row.t,
                           price: row.price,
                           shares: row.shares,
-                          until: row.t + 180,
+                          until: cancelAt ?? row.t + 180,
                           state: ["aborted", "rejected", "matched"].includes(
                             row.status,
                           )
                             ? "closed"
-                            : now >= row.t + 180 && phase !== "canceling"
+                            : now >= (cancelAt ?? row.t + 180) &&
+                                phase !== "canceling"
                               ? "review"
                               : phase,
                           filled,
@@ -224,8 +231,7 @@ export async function liveLedger(
       if (
         !approved?.evGate ||
         !validEvGate(request.evGate) ||
-        request.evGate.enabled !== approved.evGate.enabled ||
-        request.evGate.minNetEv !== approved.evGate.minNetEv
+        !sameEvGate(request.evGate, approved.evGate)
       )
         return fail("EV-Gate 设置与已确认任务不符", 409);
     }
@@ -283,18 +289,55 @@ export async function liveLedger(
     if (cost > daily) return fail("单笔金额超过每日预算", 409);
 
     const { automated, step, revision, stakes, cycleAfterEight } = request;
-    const { gtd, shareSteps } = request;
+    const { gtd, hybrid, shareSteps, gtdUntil } = request;
+    let cancelAt: number | undefined;
     const fixed =
       shareSteps !== undefined || approved?.shareSteps !== undefined;
+    if (hybrid !== undefined || approved?.hybrid !== undefined) {
+      if (
+        hybrid !== true ||
+        approved?.hybrid !== true ||
+        approved.gtd !== undefined ||
+        approved.late !== undefined ||
+        fixed ||
+        request.automated !== true ||
+        request.requireAI !== false ||
+        request.limit !== approved.limit ||
+        daily !== approved.daily ||
+        !approved.stakes ||
+        badSizing({ ...approved, stakes: approved.stakes }, daily) ||
+        !Array.isArray(stakes) ||
+        stakes.length !== approved.stakes.length ||
+        !approved.stakes.every((n, i) => stakes[i] === n) ||
+        !positive(step) ||
+        step > 8 ||
+        request.amount !== approved.stakes[step - 1] / 100 ||
+        cost <= approved.stakes[step - 1] ||
+        price > approved.limit / 10000
+      )
+        return fail("混合路由设置与确认的后台任务不符", 409);
+    }
+    if (hybrid === true && gtd === true) {
+      if (
+        !db.configureHybrid?.(false) ||
+        !validMakerDeadline(gtdUntil, t, now, approved?.evGate)
+      )
+        return fail("混合路由挂单的撤单时间或存储无效", 409);
+      cancelAt = gtdUntil;
+    } else if (gtdUntil !== undefined) {
+      return fail("仅混合路由的被动挂单可指定撤单时间", 409);
+    }
     if (gtd !== undefined || approved?.gtd !== undefined || fixed) {
+      const hybridGtd =
+        hybrid === true && approved?.hybrid === true && gtd === true;
       if (
         gtd !== true ||
-        approved?.gtd !== true ||
+        (approved?.gtd !== true && !hybridGtd) ||
         !db.configureGtd?.(false) ||
         request.automated !== true ||
         request.requireAI !== false ||
-        approved.late !== undefined ||
-        request.limit !== approved.limit ||
+        approved?.late !== undefined ||
+        request.limit !== approved?.limit ||
         price > approved.limit / 10000 ||
         typeof request.assetId !== "string" ||
         !/^[1-9]\d{0,77}$/.test(request.assetId) ||
@@ -402,9 +445,17 @@ export async function liveLedger(
             insert,
             db
               .prepare(
-                "INSERT INTO pulse_gtd(claim_id,token) SELECT id,? FROM pulse_live_orders WHERE id=? AND owner=? AND t=?",
+                cancelAt === undefined
+                  ? "INSERT INTO pulse_gtd(claim_id,token) SELECT id,? FROM pulse_live_orders WHERE id=? AND owner=? AND t=?"
+                  : "INSERT INTO pulse_gtd(claim_id,token,cancel_at) SELECT id,?,? FROM pulse_live_orders WHERE id=? AND owner=? AND t=?",
               )
-              .bind(request.assetId as string, id, owner, t),
+              .bind(
+                request.assetId as string,
+                ...(cancelAt === undefined ? [] : [cancelAt]),
+                id,
+                owner,
+                t,
+              ),
           ])
         )[0]
       : await insert.run();

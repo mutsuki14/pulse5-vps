@@ -6,6 +6,7 @@ export type Statement = {
 };
 export interface D1 {
   configureGtd?(confirmed:boolean):boolean;
+  configureHybrid?(confirmed:boolean):boolean;
   prepare(sql: string): Statement;
   batch(statements: Statement[]): Promise<{ meta: { changes: number } }[]>;
 }

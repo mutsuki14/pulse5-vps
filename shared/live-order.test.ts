@@ -9,13 +9,17 @@ import {
   badStakes,
   checkEvGate,
   checkIntent,
+  checkOrderEv,
   DEFAULT_MIN_NET_EV,
   defaultEvGate,
   evGateError,
   gtdSize,
+  normalizeEvGate,
   OrderCondition,
   planOrder,
   principalFor,
+  routeLiveOrder,
+  sameEvGate,
   signalError,
   validEvGate,
   type OrderIntent,
@@ -502,7 +506,7 @@ describe("GTD buy limit and slot guards", () => {
   );
 });
 
-describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
+describe("v2.2 default base mode & EV-Gate orderbook filter", () => {
   function v2Round(probOverride?: number): Round {
     const bars = Array.from({ length: 61 }, (_, i) => {
       const o = 50_000 + (i % 7);
@@ -534,42 +538,164 @@ describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
     };
   }
 
-  it("defaults to base mode and enabled 2¢ (200 bps) EV-Gate", () => {
+  it("defaults to base+ mode and enabled Bayes45 (-0.5¢) Adverse-Selection Guarded EV-Gate", () => {
     expect(defaultMode).toBe("base");
-    expect(DEFAULT_MIN_NET_EV).toBe(200);
-    expect(defaultEvGate()).toEqual({ enabled: true, minNetEv: 200 });
-    expect(validEvGate({ enabled: true, minNetEv: 200 })).toBe(true);
+    expect(DEFAULT_MIN_NET_EV).toBe(-50);
+    expect(defaultEvGate()).toEqual({
+      enabled: true,
+      minNetEv: -50,
+      minMarketProb: 5400,
+      maxDivergence: 1200,
+      bayesianMktWeight: 4500,
+      makerOffset: 200,
+      makerTtlSec: 45,
+      minMakerEv: 0,
+    });
+    expect(validEvGate({ enabled: true, minNetEv: -50 })).toBe(true);
+    expect(validEvGate({ enabled: true, minNetEv: -500 })).toBe(true);
+    expect(
+      validEvGate({
+        enabled: true,
+        minNetEv: 200,
+        minMarketProb: 5400,
+        maxDivergence: 1200,
+        bayesianMktWeight: 4500,
+        makerOffset: 200,
+        makerTtlSec: 45,
+        minMakerEv: 0,
+      }),
+    ).toBe(true);
     expect(validEvGate({ enabled: false, minNetEv: 0 })).toBe(true);
     expect(validEvGate({ enabled: true, minNetEv: 2500 })).toBe(true);
+    expect(
+      sameEvGate(
+        { enabled: true, minNetEv: -50 },
+        {
+          enabled: true,
+          minNetEv: -50,
+          minMarketProb: 5400,
+          maxDivergence: 1200,
+          bayesianMktWeight: 4500,
+          makerOffset: 200,
+          makerTtlSec: 45,
+          minMakerEv: 0,
+        },
+      ),
+    ).toBe(true);
+    expect(
+      sameEvGate(
+        { enabled: true, minNetEv: 200, minMarketProb: 5000 },
+        { enabled: true, minNetEv: 200, minMarketProb: 5400 },
+      ),
+    ).toBe(false);
+    expect(normalizeEvGate({ enabled: true, minNetEv: 200 })).toEqual({
+      enabled: true,
+      minNetEv: 200,
+    });
     for (const bad of [
       null,
       undefined,
       [],
       {},
       { enabled: "true", minNetEv: 200 },
-      { enabled: true, minNetEv: -1 },
+      { enabled: true, minNetEv: -501 },
       { enabled: true, minNetEv: 2501 },
       { enabled: true, minNetEv: 1.5 },
       { enabled: true, minNetEv: NaN },
+      { enabled: true, minNetEv: 200, minMarketProb: -1 },
+      { enabled: true, minNetEv: 200, minMarketProb: 9600 },
+      { enabled: true, minNetEv: 200, maxDivergence: 50 },
+      { enabled: true, minNetEv: 200, maxDivergence: 10001 },
+      { enabled: true, minNetEv: 0, bayesianMktWeight: -1 },
+      { enabled: true, minNetEv: 0, bayesianMktWeight: 10001 },
+      { enabled: true, minNetEv: 0, makerOffset: 50 },
+      { enabled: true, minNetEv: 0, makerTtlSec: 5 },
+      { enabled: true, minNetEv: 0, makerTtlSec: 181 },
     ]) {
       expect(validEvGate(bad)).toBe(false);
     }
   });
 
-  it("passes positive post-fee EV and rejects overpriced or shallow books as retryable OrderCondition", () => {
+  it("keeps a frozen 2.0.0 spot floor and never treats a missing hybrid opening as legacy", () => {
+    const current = v2Round(0.64);
+    const frozen = { ...current, version: "2.0.0" as const };
+    const m = market();
+    m.up.bids = [{ price: 0.61, size: 100 }];
+    m.up.asks = [{ price: 0.62, size: 100 }];
+    expect(() => checkEvGate(frozen, "base", m, now, 5, 7000)).toThrow(
+      OrderCondition,
+    );
+    expect(checkEvGate(current, "base", m, now, 5, 7000)?.allowed).toBe(true);
+    const fok = {
+      ...automatic(1),
+      hybrid: true as const,
+      mode: "base" as const,
+      limit: 7000,
+    };
+    for (const missing of [null, undefined, { ...current, prob: undefined }]) {
+      expect(() => checkOrderEv(missing, fok, m, now)).toThrow(/校准/);
+      expect(() =>
+        checkOrderEv(
+          missing,
+          { ...fok, evGate: { enabled: false, minNetEv: 0 } },
+          m,
+          now,
+        ),
+      ).toThrow(/校准/);
+    }
+  });
+
+  it("passes Bayes45 post-fee EV, blocks adverse-selection traps (market_disagrees <54¢ / toxic_divergence >12¢), and rejects overpriced/shallow books", () => {
     const round = v2Round(0.65);
     const m = market();
-    // Best ask 0.51 (4 shares = $2.04) + 0.52 (50 shares = $26) => VWAP ~ 0.517, fee ~ 0.0125 => edge ~ +12.0¢ >= 2¢
+    m.up.bids = [{ price: 0.56, size: 100 }];
+    m.up.asks = [
+      { price: 0.57, size: 4 },
+      { price: 0.58, size: 50 },
+    ];
+    // Bayes45 posterior ~ 0.6126 vs VWAP ~ 0.578 + fee 0.0122 => edge ~ +2.27¢ >= -0.5¢
     const pass = checkEvGate(round, "base", m, now, 10, 7000);
     expect(pass?.allowed).toBe(true);
-    expect(pass?.netEdgeTaker).toBeGreaterThan(0.1);
+    expect(pass?.netEdgeTaker).toBeGreaterThan(0.02);
+    expect(pass?.posteriorProb).toBeLessThan(0.65);
+    expect(pass?.posteriorProb).toBeGreaterThan(0.565);
 
-    // Ask at 0.625 + parabolic fee 0.0117 = 0.6367 => edge +1.33¢ < 2.00¢ => retryable OrderCondition
+    // Pure spot mode (bayesianMktWeight=0) recovers full >5¢ raw spot edge
+    const pureSpot = checkEvGate(round, "base", m, now, 10, 7000, {
+      evGate: { enabled: true, minNetEv: 200, bayesianMktWeight: 0 },
+    });
+    expect(pureSpot?.allowed).toBe(true);
+    expect(pureSpot?.netEdgeTaker).toBeGreaterThan(0.05);
+
+    // Market flipped below 54¢ -> rejected as retryable market_disagrees (blocks toxic reversal!)
+    const flipped = market();
+    flipped.up.bids = [{ price: 0.51, size: 100 }];
+    flipped.up.asks = [{ price: 0.53, size: 100 }];
+    expect(() => checkEvGate(round, "base", flipped, now, 10, 7000)).toThrow(
+      OrderCondition,
+    );
+    const flipDiag = evGateError(round, "base", flipped, now, 10, 7000);
+    expect(flipDiag.retryable).toBe(true);
+    expect(flipDiag.evaluation?.reason).toBe("market_disagrees");
+    expect(flipDiag.reason).toContain("逆向选择下限");
+
+    // Market >= 54¢ but model-vs-market divergence > 12¢ -> rejected as retryable toxic_divergence!
+    const highProbRound = v2Round(0.74);
+    expect(() => checkEvGate(highProbRound, "base", m, now, 10, 7000)).toThrow(
+      OrderCondition,
+    );
+    const divDiag = evGateError(highProbRound, "base", m, now, 10, 7000);
+    expect(divDiag.retryable).toBe(true);
+    expect(divDiag.evaluation?.reason).toBe("toxic_divergence");
+    expect(divDiag.reason).toContain("逆向选择上限");
+
+    // Ask at 0.65 + fee 0.0114 = 0.6614 vs Bayes45(0.65, 0.645)=0.6478 => edge -1.36¢ < -0.50¢ => retryable OrderCondition
     const overpriced = market();
-    overpriced.up.asks = [{ price: 0.625, size: 100 }];
-    expect(() =>
-      checkEvGate(round, "base", overpriced, now, 10, 7000),
-    ).toThrow(OrderCondition);
+    overpriced.up.bids = [{ price: 0.64, size: 100 }];
+    overpriced.up.asks = [{ price: 0.65, size: 100 }];
+    expect(() => checkEvGate(round, "base", overpriced, now, 10, 7000)).toThrow(
+      OrderCondition,
+    );
     const diag = evGateError(round, "base", overpriced, now, 10, 7000);
     expect(diag.retryable).toBe(true);
     expect(diag.reason).toContain("EV-Gate");
@@ -577,12 +703,13 @@ describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
 
     // Shallow depth cannot cover $100 stake inside limit
     const shallow = market();
-    shallow.up.asks = [{ price: 0.52, size: 20 }]; // $10.40 depth
+    shallow.up.bids = [{ price: 0.56, size: 100 }];
+    shallow.up.asks = [{ price: 0.57, size: 20 }]; // $11.40 depth
     expect(() => checkEvGate(round, "base", shallow, now, 100, 7000)).toThrow(
       OrderCondition,
     );
 
-    // Explicit opt-out bypasses EV-Gate; custom 15¢ threshold rejects even 0.52 ask
+    // Explicit opt-out bypasses EV-Gate; custom 15¢ threshold rejects even 0.57 ask
     expect(
       checkEvGate(round, "base", overpriced, now, 10, 7000, {
         evGate: { enabled: false, minNetEv: 0 },
@@ -602,7 +729,15 @@ describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
       { price: 0.6, size: 30 },
     ];
     // $5 buys 5 shares from each level. Each costs 1.2¢ in fees.
-    const ev = checkEvGate(v2Round(0.65), "base", m, now, 5, 7000);
+    const ev = checkEvGate(v2Round(0.65), "base", m, now, 5, 7000, {
+      evGate: {
+        enabled: true,
+        minNetEv: 200,
+        minMarketProb: 0,
+        maxDivergence: 10000,
+        bayesianMktWeight: 0,
+      },
+    });
     expect(ev?.vwapAsk).toBeCloseTo(0.5, 12);
     expect(ev?.takerFeePerShare).toBeCloseTo(0.012, 12);
     expect(ev?.netEdgeTaker).toBeCloseTo(0.138, 12);
@@ -625,12 +760,12 @@ describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
     const round = v2Round(0.65);
     const empty = market();
     empty.up.asks = [];
-    // Limit 58¢ + fee 1.218¢ = 59.22¢ => edge +5.78¢ >= 2¢ => allowed
+    // Limit 58¢ + fee 1.218¢ = 59.22¢ => edge +5.78¢ >= -0.5¢ => allowed
     const ok = checkEvGate(round, "base", empty, now, 10, 5800, { gtd: true });
     expect(ok?.allowed).toBe(true);
-    // Limit 63¢ + fee 1.166¢ = 64.17¢ => edge +0.83¢ < 2¢ => rejected
+    // Limit 65¢ + fee 1.1375¢ = 66.14¢ => edge -1.14¢ < -0.5¢ => rejected
     expect(() =>
-      checkEvGate(round, "base", empty, now, 10, 6300, { gtd: true }),
+      checkEvGate(round, "base", empty, now, 10, 6500, { gtd: true }),
     ).toThrow(OrderCondition);
 
     // Stale book, unknown fee, and corrupted v2 prob fail closed (non-retryable Error)
@@ -660,5 +795,126 @@ describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
         evGate: { enabled: true, minNetEv: 200 },
       }),
     ).toThrow(/校准胜率/);
+  });
+
+  it("routes Hybrid FOK / passive short-TTL GTD Maker orders and validates hybrid checkIntent", () => {
+    const round = v2Round(0.74);
+    const makerBook = market();
+    makerBook.up.bids = [{ price: 0.72, size: 100 }];
+    makerBook.up.asks = [{ price: 0.74, size: 100 }];
+    // Bayes45(0.75, 0.73) = 0.7411, ask 0.74 + fee 0.0096 = 0.7496 => FOK edge -0.85¢ < -0.5¢
+    // Passive GTD Maker at 0.72 (0% fee, post-haircut prob ~0.7215) => Maker edge +0.15¢ >= 0¢ -> routes to GTD!
+    const strongRound = v2Round(0.75);
+    const routed = routeLiveOrder(
+      strongRound,
+      "base",
+      makerBook,
+      now,
+      10,
+      7600,
+    );
+    expect(routed.reason).toBe("");
+    expect(routed.decision?.route).toBe("gtd");
+    expect(routed.decision?.recommendedLimitPrice).toBe(0.72);
+    expect(routed.decision?.recommendedTtlSec).toBe(45);
+
+    // checkIntent accepts hybrid passive GTD limit (0.72) strictly under user cap (0.76) with valid gtdUntil
+    const plan = planOrder(
+      makerBook,
+      now,
+      1,
+      { cost: autoCost(1000, makerBook), daily: 5000, limit: 7200, gtd: true },
+      1000,
+    );
+    const hybridIntent: OrderIntent = {
+      t,
+      venue: "coinbase",
+      mode: "base",
+      side: 1,
+      automated: true,
+      requireAI: false,
+      account: "a".repeat(64),
+      step: 1,
+      revision: "",
+      stakes: Array(8).fill(1000),
+      cycleAfterEight: true,
+      cost: autoCost(1000, makerBook),
+      daily: 5000,
+      limit: 7600,
+      hybrid: true,
+      gtd: true,
+      gtdUntil: now + 45,
+      price: plan.price,
+      shares: plan.shares,
+      amount: plan.amount,
+      assetId: plan.assetId,
+      conditionId: plan.conditionId,
+      version: plan.version,
+      negRisk: plan.negRisk,
+    };
+    expect(() => checkIntent(hybridIntent, makerBook, now)).not.toThrow();
+    expect(() =>
+      checkOrderEv(strongRound, hybridIntent, makerBook, now),
+    ).not.toThrow();
+    for (const gtdUntil of [undefined, now, now + 46, now + 3.5]) {
+      expect(() =>
+        checkIntent({ ...hybridIntent, gtdUntil }, makerBook, now),
+      ).toThrow(/有效期/);
+    }
+    expect(() =>
+      checkIntent({ ...hybridIntent, hybrid: undefined }, makerBook, now),
+    ).toThrow(/有效期/);
+    expect(() =>
+      checkIntent({ ...hybridIntent, gtd: undefined }, makerBook, now),
+    ).toThrow(/有效期/);
+    expect(() =>
+      checkOrderEv(strongRound, hybridIntent, makerBook, now + 45),
+    ).toThrow(/撤单时间/);
+    // Still passive at 72¢, but a new recommended cap at 71¢ must not
+    // validate the original 72¢ order. A crossed ask is unsafe as well.
+    const cheaper = structuredClone(makerBook);
+    cheaper.up.asks[0].price = 0.73;
+    expect(
+      routeLiveOrder(strongRound, "base", cheaper, now, 10, 7600, {
+        routerMode: "gtd",
+      }).decision?.recommendedLimitPrice,
+    ).toBe(0.71);
+    expect(() => checkOrderEv(strongRound, hybridIntent, cheaper, now)).toThrow(
+      OrderCondition,
+    );
+    cheaper.up.asks[0].price = 0.72;
+    expect(() =>
+      checkOrderEv(strongRound, hybridIntent, cheaper, now),
+    ).toThrow();
+    expect(() =>
+      checkOrderEv(
+        strongRound,
+        hybridIntent,
+        { ...makerBook, now: now - 6 },
+        now,
+      ),
+    ).toThrow(/5 秒/);
+    expect(() =>
+      checkOrderEv(strongRound, hybridIntent, { ...makerBook, fee: null }, now),
+    ).toThrow(/费率/);
+    expect(() =>
+      checkOrderEv({ ...strongRound, prob: NaN }, hybridIntent, makerBook, now),
+    ).toThrow(/校准/);
+    // Invalid gtdUntil or price above cap is rejected
+    expect(() =>
+      checkIntent({ ...hybridIntent, gtdUntil: t + 10 }, makerBook, now),
+    ).toThrow(/有效期/);
+    expect(() =>
+      checkIntent({ ...hybridIntent, limit: 7000 }, makerBook, now),
+    ).toThrow(/高于最高买价/);
+
+    // Toxic flipped book (<54¢) blocks BOTH FOK and GTD channels
+    const flipped = market();
+    flipped.up.bids = [{ price: 0.49, size: 100 }];
+    flipped.up.asks = [{ price: 0.51, size: 100 }];
+    const blocked = routeLiveOrder(round, "base", flipped, now, 10, 7600);
+    expect(blocked.decision?.route).toBe("skip");
+    expect(blocked.decision?.reason).toBe("market_disagrees");
+    expect(blocked.retryable).toBe(true);
   });
 });

@@ -7,6 +7,7 @@ import { CashInput, LadderFields, SignalFields } from "./TradingFields";
 import {
   EarlyOption,
   EntryWindow,
+  HybridTerms,
   entryDraft,
   entrySummary,
   readEntry,
@@ -148,11 +149,13 @@ export function PausedPlan({
   const [cap, setCap] = useState(field(original.limit));
   const [entry, setEntry] = useState(() => entryDraft(original.late));
   const [useGtd, setGtd] = useState(!!original.gtd);
+  const [useHybrid, setHybrid] = useState(!!original.hybrid);
   const [early, setEarly] = useState(!!original.earlyCompare);
   const [review, setReview] = useState(false);
   const gtd = fixed || useGtd;
+  const hybrid = !fixed && !gtd && useHybrid;
   const limit = cents(cap);
-  const { late, error } = readEntry(entry, limit, gtd);
+  const { late, error } = readEntry(entry, limit, gtd, hybrid);
   const { daily, total } = original;
   const fields = fixed ? shares : stakes;
   const plan: LocalPlan = {
@@ -165,11 +168,15 @@ export function PausedPlan({
     ...(total !== undefined ? { total } : {}),
     ...(late ? { late } : {}),
     ...(gtd ? { gtd: true } : {}),
+    ...(hybrid ? { hybrid: true } : {}),
     ...(early ? { earlyCompare: true } : {}),
     ...(original.evGate ? { evGate: { ...original.evGate } } : {}),
   };
   const issue =
     (fixed && !state.supportsFixedShares && "请先确认后台支持固定份额") ||
+    (hybrid &&
+      (!state.supportsGtd || !state.supportsHybrid) &&
+      "请先确认后台支持智能混合路由") ||
     badSizing(plan, daily) ||
     badLimits({ cost: principalFor(plan, 1), daily, limit }) ||
     (total !== undefined &&
@@ -207,10 +214,16 @@ export function PausedPlan({
           <p>
             {source === "auto" ? "自动选择" : reviewLabel[source]} ·{" "}
             {labels[mode]} · 最高买价 {field(limit)}¢ ·{" "}
-            {gtd ? "限价挂单（GTD）" : "即时全额成交（FOK）"}。
-            {entrySummary(late, limit, gtd)}。极速开局模拟{early ? "开" : "关"}
-            。
+            {hybrid
+              ? "智能混合路由（FOK/GTD）"
+              : gtd
+                ? "限价挂单（GTD）"
+                : "即时全额成交（FOK）"}
+            。{entrySummary(late, limit, gtd, hybrid, original.evGate)}
+            。极速开局模拟
+            {early ? "开" : "关"}。
           </p>
+          {hybrid && <HybridTerms evGate={original.evGate} />}
           <b>{fixed ? "八档固定份额" : "八档固定本金"} · 另计费用</b>
           <div className="pm-ladder pm-confirm-stakes">
             {fields.map((v, i) => (
@@ -257,9 +270,13 @@ export function PausedPlan({
             limit={limit}
             disabled={disabled}
             gtd={gtd}
+            hybrid={hybrid}
+            evGate={original.evGate}
             fixedShares={fixed}
             supportsGtd={state.supportsGtd}
+            supportsHybrid={state.supportsGtd && state.supportsHybrid}
             onGtdChange={setGtd}
+            onHybridChange={setHybrid}
           />
           <EarlyOption
             checked={early}

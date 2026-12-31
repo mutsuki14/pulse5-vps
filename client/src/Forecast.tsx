@@ -20,6 +20,7 @@ import {
   type Board,
   type Modal,
   ModeSelect,
+  signalVersion,
   Side,
   num,
   pct,
@@ -148,7 +149,7 @@ export function Forecast({
   const p = r?.picks[mode];
   const ai = r?.ai;
   const used = b?.review?.t === t ? b.review.venue : null;
-  const isV2 = r?.version === "2.0.0";
+  const isV2 = !!r?.version;
   const value = isV2
     ? (r?.prob ?? r?.score)
     : mode === "base"
@@ -246,13 +247,7 @@ export function Forecast({
         >
           <span>
             <Activity />
-            {!r || isV2
-              ? r?.source === "backfill"
-                ? "V2.0 补录开局"
-                : "V2.0 开局"
-              : r?.source === "backfill"
-                ? "V3.2 补录开局"
-                : "V3.2 开局"}
+            {signalVersion(r)} {r?.source === "backfill" ? "补录开局" : "开局"}
           </span>
           <Side value={p?.side} />
         </button>

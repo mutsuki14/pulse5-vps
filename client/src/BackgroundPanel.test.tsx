@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BackgroundPanel } from "./BackgroundPanel";
 import { SignalFields } from "./TradingFields";
-import { ModeSelect } from "./ui";
+import { ModeSelect, signalVersion } from "./ui";
+import type { Round } from "@shared/pulse";
 import { EntryWindow, entryDraft, readEntry } from "./EntryWindow";
 import { localCommand, useBackground } from "./lib/localBackground";
 import { pairKey } from "./lib/walletMemory";
@@ -863,4 +864,59 @@ it("requests one opening and rejects mismatched or damaged execution timelines",
   );
   await expect(localCommand(command)).rejects.toThrow("执行时间线不可用");
   await expect(localCommand(command)).rejects.toThrow("执行时间线不可用");
+});
+
+it("distinguishes the latest model from archived signals", () => {
+  expect(signalVersion(null)).toBe("V2.2");
+  for (const version of ["2.0.0", "2.1.0", "2.2.0"] as const)
+    expect(signalVersion({ version } as Round)).toBe("V" + version.slice(0, 3));
+  expect(signalVersion({} as Round)).toBe("旧版 V3.2");
+});
+it("only offers hybrid on supported VPS dollar plans and suppresses late entry", () => {
+  const draft = entryDraft({ min: 4800, until: 120 });
+  const view = (supportsHybrid: boolean, hybrid = false, fixed = false) =>
+    renderToStaticMarkup(
+      <EntryWindow
+        draft={draft}
+        limit={6000}
+        disabled={false}
+        onChange={vi.fn()}
+        supportsGtd
+        supportsHybrid={supportsHybrid}
+        gtd={fixed}
+        fixedShares={fixed}
+        hybrid={hybrid}
+        onGtdChange={vi.fn()}
+        onHybridChange={vi.fn()}
+      />,
+    );
+  expect(view(false)).not.toContain('value="hybrid"');
+  expect(view(true)).toContain('value="fok" selected');
+  expect(view(true, true)).toContain('value="hybrid" selected');
+  expect(view(true, true)).toContain("45 秒后");
+  expect(view(true, true)).not.toContain("延长下单时段");
+  expect(view(true, false, true)).toContain('value="hybrid" disabled');
+  expect(view(false, true)).toContain("当前后台未确认支持智能混合路由");
+  expect(readEntry(draft, 6000, false, true)).toMatchObject({
+    late: undefined,
+    error: "",
+  });
+});
+it("labels an early cancellation request separately from the actual exchange expiry", () => {
+  vpsDocument();
+  const panel = (delay: number) =>
+    html({
+      ...running,
+      supportsGtd: true,
+      supportsHybrid: true,
+      plan: { ...running.plan!, hybrid: true },
+      resting: { ...resting, until: ten + delay },
+    });
+  for (const delay of [12, 47, 179]) {
+    expect(panel(delay)).toContain("计划请求撤单");
+    expect(panel(delay)).not.toContain("设定到期");
+  }
+  for (const delay of [11, 180.5, 181])
+    expect(panel(delay)).toContain("挂单状态异常");
+  expect(panel(180)).toContain("设定到期");
 });

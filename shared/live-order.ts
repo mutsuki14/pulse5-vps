@@ -7,9 +7,18 @@ import {
   type LateEntry,
 } from "./entry-window";
 import {
+  DEFAULT_BAYESIAN_MKT_WEIGHT,
+  DEFAULT_MAKER_ADVERSE_HAIRCUT,
+  DEFAULT_MAKER_OFFSET,
+  DEFAULT_MAKER_TTL_SEC,
+  DEFAULT_MIN_FOK_EDGE,
+  DEFAULT_MIN_MAKER_EDGE,
+  DEFAULT_NO_MAKER_AFTER_LOSSES,
   evaluateGtdLimit,
   evaluateOrderbook,
+  routeOrder,
   type OrderbookEvaluation,
+  type OrderRouteDecision,
 } from "./engine";
 import {
   slot,
@@ -19,31 +28,201 @@ import {
   type Direction,
 } from "./pulse";
 
-/** Default minimum post-fee net EV in ten-thousandths of $1 (200 = 2.00¢ = 0.02). */
-export const DEFAULT_MIN_NET_EV = 200;
+/** Minimum allowed post-fee net EV in ten-thousandths of $1 (-500 = -5.00¢; allows consensus-only mode while keeping toxic guards). */
+export const MIN_NET_EV = -500;
+/** Default minimum post-fee Bayesian net EV in ten-thousandths of $1 (-50 = -0.50¢ on Bayes45 posterior; V2.2 balanced ~13-16/d sweet spot). */
+export const DEFAULT_MIN_NET_EV = Math.round(DEFAULT_MIN_FOK_EDGE * 10000);
 export const MAX_MIN_NET_EV = 2500;
+/** Default minimum live Polymarket implied probability (5400 = 54.00¢) to block market-flipped reversals. */
+export const DEFAULT_MIN_MARKET_PROB_UNITS = 5400;
+/** Default maximum model-vs-market divergence (1200 = 12.00¢) to block stale-quote adverse selection. */
+export const DEFAULT_MAX_DIVERGENCE_UNITS = 1200;
+/** Default convex Bayesian weight on live Polymarket mid (4500 = 0.45, pre-registered Dev frozen; 0 = spot-only). */
+export const DEFAULT_BAYESIAN_MKT_WEIGHT_UNITS = Math.round(
+  DEFAULT_BAYESIAN_MKT_WEIGHT * 10000,
+);
+/** Default non-marketable Maker passive offset below bestAsk (200 = 2.00¢, 0% Maker fee). */
+export const DEFAULT_MAKER_OFFSET_UNITS = Math.round(
+  DEFAULT_MAKER_OFFSET * 10000,
+);
+/** Default short GTD Maker TTL in seconds (45s cuts late-slot adverse selection vs 180s). */
+export const DEFAULT_MAKER_TTL_SEC_VALUE = DEFAULT_MAKER_TTL_SEC;
+/** Default minimum post-haircut Maker net EV in 1/10000 units (0 = 0.00¢). */
+export const DEFAULT_MIN_MAKER_EV_UNITS = Math.round(
+  DEFAULT_MIN_MAKER_EDGE * 10000,
+);
+
 export type EvGate = {
   enabled: boolean;
-  /** Minimum post-fee net edge in ten-thousandths of $1 (e.g. 200 = 2.00¢). */
+  /** Minimum post-fee net edge in ten-thousandths of $1 (e.g. -50 = -0.50¢, 0 = 0.00¢, 200 = +2.00¢). */
   minNetEv: number;
+  /** Optional minimum market implied probability in 1/10000 units (default 5400 = 54¢; 0 disables). */
+  minMarketProb?: number;
+  /** Optional maximum model-minus-market divergence in 1/10000 units (default 1200 = 12¢; 10000 disables). */
+  maxDivergence?: number;
+  /** Optional Bayesian log-odds weight on market mid in 1/10000 units (default 4500 = 0.45; 0 = pure spot). */
+  bayesianMktWeight?: number;
+  /** Optional passive Maker offset below bestAsk in 1/10000 units (default 200 = 2.00¢). */
+  makerOffset?: number;
+  /** Optional short GTD Maker TTL in seconds (default 45, range 10..180). */
+  makerTtlSec?: number;
+  /** Optional minimum post-haircut Maker net EV in 1/10000 units (default 0 = 0.00¢). */
+  minMakerEv?: number;
 };
-export const defaultEvGate = (): EvGate => ({
+export const defaultEvGate = (): Required<EvGate> => ({
   enabled: true,
   minNetEv: DEFAULT_MIN_NET_EV,
+  minMarketProb: DEFAULT_MIN_MARKET_PROB_UNITS,
+  maxDivergence: DEFAULT_MAX_DIVERGENCE_UNITS,
+  bayesianMktWeight: DEFAULT_BAYESIAN_MKT_WEIGHT_UNITS,
+  makerOffset: DEFAULT_MAKER_OFFSET_UNITS,
+  makerTtlSec: DEFAULT_MAKER_TTL_SEC_VALUE,
+  minMakerEv: DEFAULT_MIN_MAKER_EV_UNITS,
 });
 export function validEvGate(value: unknown): value is EvGate {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const g = value as Record<string, unknown>;
+  if (
+    typeof g.enabled !== "boolean" ||
+    typeof g.minNetEv !== "number" ||
+    !Number.isSafeInteger(g.minNetEv) ||
+    g.minNetEv < MIN_NET_EV ||
+    g.minNetEv > MAX_MIN_NET_EV
+  )
+    return false;
+  if (
+    g.minMarketProb !== undefined &&
+    (typeof g.minMarketProb !== "number" ||
+      !Number.isSafeInteger(g.minMarketProb) ||
+      g.minMarketProb < 0 ||
+      g.minMarketProb > 9500)
+  )
+    return false;
+  if (
+    g.maxDivergence !== undefined &&
+    (typeof g.maxDivergence !== "number" ||
+      !Number.isSafeInteger(g.maxDivergence) ||
+      g.maxDivergence < 100 ||
+      g.maxDivergence > 10000)
+  )
+    return false;
+  if (
+    g.bayesianMktWeight !== undefined &&
+    (typeof g.bayesianMktWeight !== "number" ||
+      !Number.isSafeInteger(g.bayesianMktWeight) ||
+      g.bayesianMktWeight < 0 ||
+      g.bayesianMktWeight > 10000)
+  )
+    return false;
+  if (
+    g.makerOffset !== undefined &&
+    (typeof g.makerOffset !== "number" ||
+      !Number.isSafeInteger(g.makerOffset) ||
+      g.makerOffset < 100 ||
+      g.makerOffset > 1000)
+  )
+    return false;
+  if (
+    g.makerTtlSec !== undefined &&
+    (typeof g.makerTtlSec !== "number" ||
+      !Number.isSafeInteger(g.makerTtlSec) ||
+      g.makerTtlSec < 10 ||
+      g.makerTtlSec > 180)
+  )
+    return false;
+  if (
+    g.minMakerEv !== undefined &&
+    (typeof g.minMakerEv !== "number" ||
+      !Number.isSafeInteger(g.minMakerEv) ||
+      g.minMakerEv < MIN_NET_EV ||
+      g.minMakerEv > MAX_MIN_NET_EV)
+  )
+    return false;
+  return true;
+}
+export function normalizeEvGate(gate: EvGate): EvGate {
+  return {
+    enabled: gate.enabled,
+    minNetEv: gate.minNetEv,
+    ...(gate.minMarketProb !== undefined
+      ? { minMarketProb: gate.minMarketProb }
+      : {}),
+    ...(gate.maxDivergence !== undefined
+      ? { maxDivergence: gate.maxDivergence }
+      : {}),
+    ...(gate.bayesianMktWeight !== undefined
+      ? { bayesianMktWeight: gate.bayesianMktWeight }
+      : {}),
+    ...(gate.makerOffset !== undefined
+      ? { makerOffset: gate.makerOffset }
+      : {}),
+    ...(gate.makerTtlSec !== undefined
+      ? { makerTtlSec: gate.makerTtlSec }
+      : {}),
+    ...(gate.minMakerEv !== undefined ? { minMakerEv: gate.minMakerEv } : {}),
+  };
+}
+export function sameEvGate(a: EvGate, b: EvGate): boolean {
   return (
-    typeof g.enabled === "boolean" &&
-    typeof g.minNetEv === "number" &&
-    Number.isSafeInteger(g.minNetEv) &&
-    g.minNetEv >= 0 &&
-    g.minNetEv <= MAX_MIN_NET_EV
+    a.enabled === b.enabled &&
+    a.minNetEv === b.minNetEv &&
+    (a.minMarketProb ?? DEFAULT_MIN_MARKET_PROB_UNITS) ===
+      (b.minMarketProb ?? DEFAULT_MIN_MARKET_PROB_UNITS) &&
+    (a.maxDivergence ?? DEFAULT_MAX_DIVERGENCE_UNITS) ===
+      (b.maxDivergence ?? DEFAULT_MAX_DIVERGENCE_UNITS) &&
+    (a.bayesianMktWeight ?? DEFAULT_BAYESIAN_MKT_WEIGHT_UNITS) ===
+      (b.bayesianMktWeight ?? DEFAULT_BAYESIAN_MKT_WEIGHT_UNITS) &&
+    (a.makerOffset ?? DEFAULT_MAKER_OFFSET_UNITS) ===
+      (b.makerOffset ?? DEFAULT_MAKER_OFFSET_UNITS) &&
+    (a.makerTtlSec ?? DEFAULT_MAKER_TTL_SEC_VALUE) ===
+      (b.makerTtlSec ?? DEFAULT_MAKER_TTL_SEC_VALUE) &&
+    (a.minMakerEv ?? DEFAULT_MIN_MAKER_EV_UNITS) ===
+      (b.minMakerEv ?? DEFAULT_MIN_MAKER_EV_UNITS)
   );
 }
-export function resolveEvGate(gate?: EvGate): EvGate {
-  return gate ?? defaultEvGate();
+export function resolveEvGate(
+  gate?: EvGate,
+  version?: Opening["version"],
+): Required<EvGate> {
+  // An opening frozen under v2.0.0 retains its default 2¢ spot-only floor.
+  if (!gate && version === "2.0.0")
+    return {
+      ...defaultEvGate(),
+      minNetEv: 200,
+      minMarketProb: 0,
+      maxDivergence: 10000,
+      bayesianMktWeight: 0,
+    };
+  if (!gate) return defaultEvGate();
+  return {
+    enabled: gate.enabled,
+    minNetEv: gate.minNetEv,
+    minMarketProb: gate.minMarketProb ?? DEFAULT_MIN_MARKET_PROB_UNITS,
+    maxDivergence: gate.maxDivergence ?? DEFAULT_MAX_DIVERGENCE_UNITS,
+    bayesianMktWeight:
+      gate.bayesianMktWeight ?? DEFAULT_BAYESIAN_MKT_WEIGHT_UNITS,
+    makerOffset: gate.makerOffset ?? DEFAULT_MAKER_OFFSET_UNITS,
+    makerTtlSec: gate.makerTtlSec ?? DEFAULT_MAKER_TTL_SEC_VALUE,
+    minMakerEv: gate.minMakerEv ?? DEFAULT_MIN_MAKER_EV_UNITS,
+  };
+}
+
+// Absolute controller cancellation deadline (not the exchange expiration).
+// The earliest claim is at t+2 and the shortest permitted TTL is 10 seconds.
+export function validMakerDeadline(
+  until: unknown,
+  t: number,
+  now: number,
+  gate?: EvGate,
+): until is number {
+  const ttl = gate?.makerTtlSec ?? DEFAULT_MAKER_TTL_SEC_VALUE;
+  return (
+    typeof until === "number" &&
+    Number.isSafeInteger(until) &&
+    until >= t + 12 &&
+    until > now &&
+    until <= Math.min(t + 180, Math.floor(now) + ttl)
+  );
 }
 
 // Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
@@ -62,6 +241,8 @@ export type Sequence = {
 };
 export type OrderIntent = Limits & {
   gtd?: true;
+  hybrid?: true;
+  gtdUntil?: number;
   late?: LateEntry;
   evGate?: EvGate;
   account?: string;
@@ -279,6 +460,18 @@ const fmtCents = (dollars: number) =>
 const fmtSignedCents = (dollars: number) =>
   (dollars >= 0 ? "+" : "") + fmtCents(dollars);
 
+function hasCalibration(
+  round: Opening | Round | null | undefined,
+): round is Opening & { prob: number } {
+  return (
+    !!round &&
+    typeof round.prob === "number" &&
+    Number.isFinite(round.prob) &&
+    round.prob > 0 &&
+    round.prob < 1
+  );
+}
+
 export type EvGateCheck = {
   evaluation: OrderbookEvaluation | null;
   reason: string;
@@ -286,11 +479,8 @@ export type EvGateCheck = {
 };
 
 /**
- * Evaluate Polymarket post-fee net EV & sweep depth against a v2.0.0 calibrated opening.
- * - Enabled by default at minNetEv = 200 (2.00¢) for all v2.0.0 rounds.
- * - Preserves backward compatibility with pre-v2 legacy rounds/fixtures only when
- *   evGate is omitted AND the round has neither version "2.0.0" nor prob.
- * - Fails closed when evGate is explicitly enabled or when a v2.0.0 round lacks valid prob.
+ * Evaluate post-fee net EV and sweep depth against the frozen opening.
+ * Only legacy openings without a calibrated probability can omit the gate.
  */
 export function evGateError(
   round: Opening | Round | null | undefined,
@@ -301,16 +491,13 @@ export function evGateError(
   limit: number,
   options: { evGate?: EvGate; gtd?: boolean } = {},
 ): EvGateCheck {
-  const gate = resolveEvGate(options.evGate);
-  if (!gate.enabled) return { evaluation: null, reason: "", retryable: false };
-  const hasV2Prob =
-    !!round &&
-    typeof round.prob === "number" &&
-    Number.isFinite(round.prob) &&
-    round.prob > 0 &&
-    round.prob < 1;
-  const isV2 = round?.version === "2.0.0" || round?.prob !== undefined;
-  if (!hasV2Prob) {
+  const gate = resolveEvGate(options.evGate, round?.version);
+  const isV2 =
+    round?.version === "2.0.0" ||
+    round?.version === "2.1.0" ||
+    round?.version === "2.2.0" ||
+    round?.prob !== undefined;
+  if (!hasCalibration(round)) {
     if (options.evGate?.enabled === true || isV2) {
       return {
         evaluation: null,
@@ -320,27 +507,72 @@ export function evGateError(
     }
     return { evaluation: null, reason: "", retryable: false };
   }
+  const issue = validateBook(book, now);
+  if (issue) return { evaluation: null, reason: issue, retryable: false };
+  if (!gate.enabled) return { evaluation: null, reason: "", retryable: false };
   const step = Math.round(Number(book.tick) * 10000);
   const roundedLimit = step > 0 ? Math.floor(limit / step) * step : limit;
   const maxBuyPrice = roundedLimit / 10000;
   const minEdge = gate.minNetEv / 10000;
+  const minMarketProb = gate.minMarketProb / 10000;
+  const maxModelDivergence = gate.maxDivergence / 10000;
+  const bayesianMktWeight = gate.bayesianMktWeight / 10000;
   const market = { ...book, now };
   const evaluation = options.gtd
     ? evaluateGtdLimit(round, mode, market, maxBuyPrice, {
         stakeUsd,
         minEdge,
         maxBookAgeSec: 5,
+        minMarketProb,
+        maxModelDivergence,
+        bayesianMktWeight,
       })
     : evaluateOrderbook(round, mode, market, {
         stakeUsd,
         minEdge,
         maxBuyPrice,
         maxBookAgeSec: 5,
+        minMarketProb,
+        maxModelDivergence,
+        bayesianMktWeight,
       });
   if (evaluation.allowed) {
     return { evaluation, reason: "", retryable: false };
   }
   switch (evaluation.reason) {
+    case "market_disagrees": {
+      const mktText =
+        evaluation.marketMid !== null
+          ? (evaluation.marketMid * 100).toFixed(1) + "%"
+          : "—";
+      const minText = (minMarketProb * 100).toFixed(1) + "%";
+      return {
+        evaluation,
+        reason:
+          "实时盘口隐含概率 " +
+          mktText +
+          " 低于逆向选择下限 " +
+          minText +
+          "（盘口已反向，EV-Gate 拦截）",
+        retryable: true,
+      };
+    }
+    case "toxic_divergence": {
+      const divText =
+        evaluation.modelDivergence !== null
+          ? fmtSignedCents(evaluation.modelDivergence)
+          : "—";
+      return {
+        evaluation,
+        reason:
+          "模型胜率与盘口偏离 " +
+          divText +
+          " 超过逆向选择上限 " +
+          fmtCents(maxModelDivergence) +
+          "（防过期毒单，EV-Gate 拦截）",
+        retryable: true,
+      };
+    }
     case "insufficient_ev": {
       const evText =
         evaluation.netEdgeTaker !== null
@@ -429,21 +661,210 @@ export function checkEvGate(
   limit: number,
   options: { evGate?: EvGate; gtd?: boolean } = {},
 ): OrderbookEvaluation | null {
-  const checked = evGateError(
-    round,
-    mode,
-    book,
-    now,
-    stakeUsd,
-    limit,
-    options,
-  );
+  const checked = evGateError(round, mode, book, now, stakeUsd, limit, options);
   if (checked.reason) {
     if (checked.retryable) throw new OrderCondition(checked.reason);
     throw Error(checked.reason);
   }
   return checked.evaluation;
 }
+
+export type LiveRouteCheck = {
+  decision: OrderRouteDecision | null;
+  reason: string;
+  retryable: boolean;
+};
+
+/**
+ * Evaluate Pulse5 v2.2.0 Hybrid FOK / GTD Maker Router for a live opening slot.
+ * Selects FOK when Bayes45 posterior clears ask VWAP + taker fee, falls back to
+ * non-marketable short-TTL (45s) 0%-fee GTD Maker when FOK is fee/price blocked
+ * (and prior < 2), or blocks both channels on toxic market disagreement / divergence.
+ */
+export function routeLiveOrder(
+  round: Opening | Round | null | undefined,
+  mode: Mode,
+  book: LiveMarket,
+  now: number,
+  stakeUsd: number,
+  limit: number,
+  options: { evGate?: EvGate; routerMode?: "fok" | "gtd" | "hybrid" } = {},
+): LiveRouteCheck {
+  const issue = validateBook(book, now);
+  if (issue) return { decision: null, reason: issue, retryable: false };
+  const gate = resolveEvGate(options.evGate);
+  if (!hasCalibration(round)) {
+    return {
+      decision: null,
+      reason: "当前信号缺少校准胜率，无法执行混合路由核验",
+      retryable: false,
+    };
+  }
+  const step = Math.round(Number(book.tick) * 10000);
+  const roundedLimit = step > 0 ? Math.floor(limit / step) * step : limit;
+  const maxBuyPrice = roundedLimit / 10000;
+  const minEdgeFok = gate.enabled ? gate.minNetEv / 10000 : -1;
+  const minEdgeMaker = gate.enabled ? gate.minMakerEv / 10000 : -1;
+  const minMarketProb = gate.enabled ? gate.minMarketProb / 10000 : 0;
+  const maxModelDivergence = gate.enabled ? gate.maxDivergence / 10000 : 1;
+  const bayesianMktWeight = gate.bayesianMktWeight / 10000;
+  const makerOffset = gate.makerOffset / 10000;
+  const makerTtlSec = gate.makerTtlSec;
+
+  const decision = routeOrder(
+    round,
+    mode,
+    { ...book, now },
+    {
+      routerMode: options.routerMode ?? "hybrid",
+      stakeUsd,
+      maxBuyPrice,
+      maxBookAgeSec: 5,
+      minEdgeFok,
+      minEdgeMaker,
+      makerOffset,
+      makerTtlSec,
+      makerAdverseHaircut: DEFAULT_MAKER_ADVERSE_HAIRCUT,
+      noMakerAfterLosses: DEFAULT_NO_MAKER_AFTER_LOSSES,
+      minMarketProb,
+      maxModelDivergence,
+      bayesianMktWeight,
+    },
+  );
+
+  if (decision.route !== "skip") {
+    return { decision, reason: "", retryable: false };
+  }
+  switch (decision.reason) {
+    case "market_disagrees": {
+      const mktText =
+        decision.marketMid !== null
+          ? (decision.marketMid * 100).toFixed(1) + "%"
+          : "—";
+      const minText = (minMarketProb * 100).toFixed(1) + "%";
+      return {
+        decision,
+        reason:
+          "实时盘口隐含概率 " +
+          mktText +
+          " 低于逆向选择下限 " +
+          minText +
+          "（盘口已反向，混合路由拦截）",
+        retryable: true,
+      };
+    }
+    case "toxic_divergence": {
+      const divText =
+        decision.modelDivergence !== null
+          ? fmtSignedCents(decision.modelDivergence)
+          : "—";
+      return {
+        decision,
+        reason:
+          "模型胜率与盘口偏离 " +
+          divText +
+          " 超过上限 " +
+          fmtCents(maxModelDivergence) +
+          "（防过期毒单，混合路由拦截）",
+        retryable: true,
+      };
+    }
+    case "streak_no_maker":
+      return {
+        decision,
+        reason: "FOK 净期望不足且处于连错保护期（禁止被动挂单接飞刀）",
+        retryable: true,
+      };
+    case "insufficient_ev":
+    case "maker_limit_out_of_range":
+    case "price_above_max":
+    case "insufficient_depth":
+    case "empty_book":
+      return {
+        decision,
+        reason:
+          "FOK 与被动 GTD Maker 双通道均未达标（" + decision.reason + "）",
+        retryable: true,
+      };
+    case "stale_book":
+      return {
+        decision,
+        reason: "盘口超过 5 秒或时钟不同步，暂停下单（混合路由）",
+        retryable: false,
+      };
+    case "unknown_fee":
+      return {
+        decision,
+        reason: "未能核验当前场次费率，暂停下单（混合路由）",
+        retryable: false,
+      };
+    default:
+      return {
+        decision,
+        reason: "混合路由核验未通过（" + decision.reason + "）",
+        retryable: false,
+      };
+  }
+}
+// Recheck the original order at each dispatch guard. A better price computed
+// for a different Maker order must never authorize the already signed price.
+export function checkOrderEv(
+  round: Opening | Round | null | undefined,
+  order: OrderIntent,
+  book: LiveMarket,
+  now: number,
+): void {
+  const { mode, amount, limit, evGate, gtd, hybrid } = order;
+  if (
+    round &&
+    (round.t !== order.t || round.picks[mode]?.side !== order.side)
+  ) {
+    throw Error("场次或信号方向已变化，停止提交");
+  }
+  if (hybrid && !hasCalibration(round))
+    throw Error("混合路由缺少校准胜率，停止提交");
+  if (!hybrid || !gtd) {
+    checkEvGate(round, mode, book, now, amount, limit, {
+      evGate: hybrid ? resolveEvGate(evGate) : evGate,
+      gtd,
+    });
+    return;
+  }
+  if (!validMakerDeadline(order.gtdUntil, order.t, now, evGate))
+    throw Error("混合路由挂单已到撤单时间或有效期无效");
+  if ((round?.picks[mode]?.prior ?? 0) >= DEFAULT_NO_MAKER_AFTER_LOSSES)
+    throw new OrderCondition("连错保护期间不能提交被动挂单");
+  const { decision, reason, retryable } = routeLiveOrder(
+    round,
+    mode,
+    book,
+    now,
+    amount,
+    limit,
+    {
+      evGate,
+      routerMode: "gtd",
+    },
+  );
+  if (reason || decision?.route !== "gtd") {
+    if (retryable) throw new OrderCondition(reason);
+    throw Error(reason || "混合路由被动挂单复查未通过");
+  }
+  const ask = (order.side === 1 ? book.up : book.down).asks[0]?.price;
+  if (!(ask > order.price))
+    throw new OrderCondition(
+      "盘口最低卖价已触及或低于被动限价，暂停挂单以防跨盘吃单",
+    );
+  if (
+    decision.recommendedLimitPrice === null ||
+    !(
+      order.price <= decision.recommendedLimitPrice &&
+      order.price <= limit / 10000
+    )
+  )
+    throw new OrderCondition("原挂单价格已高于最新被动限价，暂停挂单");
+}
+
 export function gtdSize(
   m: LiveMarket,
   limit: number,
@@ -580,10 +1001,24 @@ export function planOrder(
 }
 export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
   if (
+    i.hybrid !== undefined &&
+    (i.hybrid !== true ||
+      !i.automated ||
+      i.late !== undefined ||
+      i.shareSteps !== undefined)
+  )
+    throw Error("混合路由仅适用于已确认的自动本金任务");
+  if (
     i.gtd !== undefined &&
     (i.gtd !== true || !i.automated || i.late !== undefined)
   )
     throw Error("限价挂单仅适用于已确认的后台任务");
+  if (
+    i.hybrid && i.gtd
+      ? !validMakerDeadline(i.gtdUntil, m.t, now, i.evGate)
+      : i.gtdUntil !== undefined
+  )
+    throw Error("限价挂单有效期设置无效");
   if (
     i.late !== undefined &&
     (i.automated !== true || !validLateEntry(i.late, i.limit))
@@ -641,7 +1076,19 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
   ) {
     throw Error("交易模式或档位参数不匹配");
   }
-  const next = planOrder(m, now, i.side, i, principalCents, shareUnits);
+  const effectiveLimits =
+    i.hybrid && i.gtd ? { ...i, limit: Math.round(i.price * 10000) } : i;
+  if (i.hybrid && i.gtd && (badLimits(i) || effectiveLimits.limit > i.limit)) {
+    throw Error("混合路由被动限价高于最高买价上限");
+  }
+  const next = planOrder(
+    m,
+    now,
+    i.side,
+    effectiveLimits,
+    principalCents,
+    shareUnits,
+  );
   for (const k of [
     "price",
     "shares",

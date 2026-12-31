@@ -59,6 +59,7 @@ type Buy = {
     t: number;
     shares: number;
     fixedShares?: true;
+    postOnly?: true;
     beforePost(expectedOrderId: string): Promise<void>;
   };
 };
@@ -854,7 +855,7 @@ async function openWallet(
             session &&
             body.owner === session.credentials.key &&
             body.orderType === OrderType.GTD &&
-            !body.postOnly &&
+            (body.postOnly ?? false) === (order.req.gtd.postOnly === true) &&
             body.order.expiration === String(expiration(order.req.gtd.t)) &&
             body.order.signature === signed.signature &&
             body.order.signatureType === signed.signatureType &&
@@ -1442,6 +1443,9 @@ async function openWallet(
           // microdollars. Only a dollar target is rounded down to whole lots.
           check(
             typeof req.gtd.beforePost === "function" &&
+              (req.gtd.postOnly === undefined ||
+                (req.gtd.postOnly === true &&
+                  req.gtd.fixedShares === undefined)) &&
               price % 100n === 0n &&
               shares % 10000n === 0n &&
               (req.gtd.fixedShares === true
@@ -1476,6 +1480,8 @@ async function openWallet(
                 price: req.maxPrice,
                 size: req.gtd.shares,
                 expiration: expiration(req.gtd.t),
+                // Keep the maker leg passive even if the book moves in transit.
+                postOnly: req.gtd.postOnly === true,
               })
             : await client.createMarketOrder({
                 assetId: req.assetId,
@@ -1491,7 +1497,7 @@ async function openWallet(
               (req.gtd
                 ? order.orderType === OrderType.GTD &&
                   order.expiration === expiration(req.gtd.t) &&
-                  !order.postOnly
+                  (order.postOnly ?? false) === (req.gtd.postOnly === true)
                 : order.orderType === OrderType.FOK) &&
               order.side === OrderSide.BUY &&
               order.signatureType === SignatureType.POLY_1271 &&

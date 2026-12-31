@@ -40,7 +40,7 @@ function candles(venue) {
   const movement = { kraken: 2, bitstamp: -2, gate: -2.5 }[venue];
   return Array.from({ length: 90 }, (_, i) => {
     const at = Math.floor(now / 60) * 60 - (89 - i) * 60;
-    const c = price + ((at / 60) % 2);
+    const c = price + (Math.floor(at / 120) % 2);
     const sig = at === t - 60 && !neutral;
     const o = c - (sig ? movement : 0);
     const h = Math.max(o, c) + (sig && movement > 0 ? 0 : 1),

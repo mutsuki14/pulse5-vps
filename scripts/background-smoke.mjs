@@ -35,7 +35,7 @@ const plan = {
   mode: "base",
   stakes: [500, 350, 400, 500, 600, 700, 800, 900],
   daily: 8000,
-  limit: 5000,
+  limit: 7000,
 };
 const prepare = { op: "prepare", owner, wallet, country: "JP" };
 const permissionUrl = "https://clob.polymarket.com/auth/ban-status/closed-only";
@@ -174,8 +174,8 @@ async function fixture(input, init) {
         tick_size: "0.01",
         min_order_size: "5",
         neg_risk: false,
-        bids: [],
-        asks: [{ price: now < t + 55 ? "0.61" : "0.5", size: "100" }],
+        bids: [{ price: now < t + 55 ? "0.73" : "0.68", size: "100" }],
+        asks: [{ price: now < t + 55 ? "0.75" : "0.69", size: "100" }],
       });
     }
   }
@@ -328,7 +328,7 @@ try {
   const resume = { op: "resume", session: address, pausedAt: paused.pausedAt };
   await command(resume, 409);
   assert.equal((await command(status)).paused, true);
-  const late = { min: 4000, until: 180 };
+  const late = { min: 6500, until: 180 };
   assert.equal(db.configureLateEntry(false), false);
   const runningAgain = await command({ ...resume, confirmed: true, late });
   assert.equal(db.configureLateEntry(false), true);
@@ -406,7 +406,7 @@ try {
     assert.equal(quote.conditionId, conditionId);
     assert.equal(quote.up.assetId, "11");
     assert.equal(quote.down.assetId, "22");
-    assert.deepEqual(quote.up.asks, [{ price: 0.5, size: 100 }]);
+    assert.deepEqual(quote.up.asks, [{ price: 0.69, size: 100 }]);
     assert.equal(reads.gamma, baseline.gamma + (suffix ? 1 : 2));
   }
   assert.equal(reads.books, baseline.books + 6);

@@ -23,12 +23,15 @@ import {
   badLimits,
   badSizing,
   checkEvGate,
+  checkOrderEv,
   checkIntent,
   confirmsShareSteps,
   isUncertainReceipt,
+  normalizeEvGate,
   OrderCondition,
   planOrder,
   principalFor,
+  routeLiveOrder,
   signalError,
   validateBook,
   validEvGate,
@@ -160,7 +163,13 @@ function validPlan(p: LocalPlan) {
     modes.includes(p.mode) &&
     !badSizing(p, p.daily) &&
     (p.late === undefined || validLateEntry(p.late, p.limit)) &&
-    (p.gtd === undefined || (p.gtd === true && p.late === undefined)) &&
+    (p.gtd === undefined ||
+      (p.gtd === true && p.late === undefined && p.hybrid === undefined)) &&
+    (p.hybrid === undefined ||
+      (p.hybrid === true &&
+        p.gtd === undefined &&
+        p.late === undefined &&
+        p.shareSteps === undefined)) &&
     (p.earlyCompare === undefined || p.earlyCompare === true) &&
     (p.evGate === undefined || validEvGate(p.evGate)) &&
     (p.total === undefined || !badSizing(p, p.total)) &&
@@ -238,6 +247,8 @@ type RunRecord = Identity & {
   pausedKey?: Hex;
   // Older programs must not silently trade FOK with a GTD-only grant.
   gtdKey?: Hex;
+  // Older programs must not silently trade FOK with a Hybrid FOK/GTD grant.
+  hybridKey?: Hex;
 };
 
 function copyPlan(p: LocalPlan): LocalPlan {
@@ -250,11 +261,10 @@ function copyPlan(p: LocalPlan): LocalPlan {
     ...(p.total === undefined ? {} : { total: p.total }),
     limit: p.limit,
     ...(p.gtd ? { gtd: true as const } : {}),
+    ...(p.hybrid ? { hybrid: true as const } : {}),
     ...(p.earlyCompare ? { earlyCompare: true as const } : {}),
     ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
-    ...(p.evGate
-      ? { evGate: { enabled: p.evGate.enabled, minNetEv: p.evGate.minNetEv } }
-      : {}),
+    ...(p.evGate ? { evGate: normalizeEvGate(p.evGate) } : {}),
   };
 }
 
@@ -296,9 +306,16 @@ function parseRun(value: unknown): RunRecord {
           p.pausedAt > 0 &&
           p.sessionKey === undefined) &&
       (p.plan.gtd
-        ? p.sessionKey === undefined && p.pausedKey === undefined
+        ? p.sessionKey === undefined &&
+          p.pausedKey === undefined &&
+          p.hybridKey === undefined
         : p.gtdKey === undefined) &&
-      [p.sessionKey, p.pausedKey, p.gtdKey].every(
+      (p.plan.hybrid
+        ? p.sessionKey === undefined &&
+          p.pausedKey === undefined &&
+          p.gtdKey === undefined
+        : p.hybridKey === undefined) &&
+      [p.sessionKey, p.pausedKey, p.gtdKey, p.hybridKey].every(
         (k) =>
           k === undefined ||
           (typeof k === "string" && /^0x[a-fA-F0-9]{64}$/.test(k)),
@@ -318,11 +335,15 @@ export function createBackground(
   const history = new OpeningHistory(runtime?.history);
   const clock = runtime?.clock ? createTimeMonitor(notify) : undefined;
   const supportsGtd = !!runtime?.prewarm && !!db.configureGtd;
+  const supportsHybrid = supportsGtd && !!db.configureHybrid;
   const supportsReconfigure = !!runtime?.prewarm;
   function prepareWindow(plan: LocalPlan, confirmed: boolean) {
-    if (plan.gtd) {
+    if (plan.gtd || plan.hybrid) {
       ensure(
-        supportsGtd && !plan.late && db.configureGtd?.(confirmed),
+        supportsGtd &&
+          !plan.late &&
+          db.configureGtd?.(confirmed) &&
+          (!plan.hybrid || db.configureHybrid?.(confirmed)),
         "VPS 限价挂单账本未就绪，请检查存储及版本",
       );
       return;
@@ -430,9 +451,11 @@ export function createBackground(
       ...(runtime.allowSigner && key
         ? progress.plan?.gtd
           ? { gtdKey: key }
-          : progress.paused
-            ? { pausedKey: key }
-            : { sessionKey: key }
+          : progress.plan?.hybrid
+            ? { hybridKey: key }
+            : progress.paused
+              ? { pausedKey: key }
+              : { sessionKey: key }
         : {}),
     };
     try {
@@ -495,7 +518,11 @@ export function createBackground(
       pending: busy,
       ...(boundary ? { boundary } : {}),
       ...(supportsGtd
-        ? ({ supportsGtd: true, supportsFixedShares: true } as const)
+        ? ({
+            supportsGtd: true,
+            ...(supportsHybrid ? { supportsHybrid: true } : {}),
+            supportsFixedShares: true,
+          } as const)
         : {}),
       ...(supportsReconfigure ? { supportsReconfigure: true as const } : {}),
       ...(supportsReconfigure &&
@@ -858,10 +885,14 @@ export function createBackground(
     check(s);
     const { plan: p, validUntil } = input;
     ensure(validPlan(p), "请核对来源、模式、八档本金或份额和上限");
-    ensure(!p.gtd || supportsGtd, "此版本仅在 Linux VPS 支持限价挂单");
+    ensure(
+      (!p.gtd || supportsGtd) && (!p.hybrid || supportsHybrid),
+      "此版本仅在 Linux VPS 支持限价挂单或混合路由",
+    );
     ensure(
       Number.isSafeInteger(validUntil) &&
-        validUntil > slot(seconds()) + 300 + (p.gtd ? gtdGrantThrough : 15),
+        validUntil >
+          slot(seconds()) + 300 + (p.gtd || p.hybrid ? gtdGrantThrough : 15),
       "授权有效期不足以覆盖下一场开局",
     );
     ensure(
@@ -888,7 +919,7 @@ export function createBackground(
       const client = await s.signer.connect(validUntil);
       check(s);
       ensure(
-        !plan.gtd || (client.cancelGtd && client.readGtd),
+        (!plan.gtd && !plan.hybrid) || (client.cancelGtd && client.readGtd),
         "当前交易会话不支持限价挂单",
       );
       ensure(validGrant(s, client, validUntil), "交易账户或会话不匹配");
@@ -916,7 +947,7 @@ export function createBackground(
       const started = seconds(),
         first = slot(started) + 300;
       ensure(
-        validUntil > first + (plan.gtd ? gtdGrantThrough : 15),
+        validUntil > first + (plan.gtd || plan.hybrid ? gtdGrantThrough : 15),
         "授权有效期不足以覆盖下一场开局",
       );
       s.expires = validUntil;
@@ -1111,6 +1142,7 @@ export function createBackground(
     s: Active,
     t: number,
     signing?: { id: string; candidate: string },
+    untilSec?: number,
   ) {
     return openGtd(
       db,
@@ -1182,6 +1214,7 @@ export function createBackground(
         }
       },
       signing,
+      untilSec,
     );
   }
   function observeReceipt(s: Active, t: number, acknowledgedId?: string) {
@@ -1403,6 +1436,18 @@ export function createBackground(
       if (input.gtd) plan.gtd = true;
       else delete plan.gtd;
     }
+    if (input.hybrid !== undefined) {
+      ensure(
+        !plan.shareSteps || !input.hybrid,
+        "固定份额不支持混合路由，请停止后重新设置",
+      );
+      ensure(
+        typeof input.hybrid === "boolean" && (!input.hybrid || supportsHybrid),
+        "请核对混合路由模式",
+      );
+      if (input.hybrid) plan.hybrid = true;
+      else delete plan.hybrid;
+    }
     if (input.earlyCompare !== undefined) {
       ensure(
         typeof input.earlyCompare === "boolean" &&
@@ -1423,13 +1468,13 @@ export function createBackground(
     if (input.evGate === null) delete plan.evGate;
     else if (input.evGate !== undefined) {
       ensure(validEvGate(input.evGate), "请核对 EV-Gate 净期望门槛设置");
-      plan.evGate = {
-        enabled: input.evGate.enabled,
-        minNetEv: input.evGate.minNetEv,
-      };
+      plan.evGate = normalizeEvGate(input.evGate);
     }
-    ensure(validPlan(plan), "限价挂单与延长下单不能同时启用，请核对设置");
-    // Re-establish the same key order as start() for exact renewal checks.
+    ensure(
+      validPlan(plan),
+      "限价挂单、混合路由与延长下单不能同时启用，请核对设置",
+    );
+    // Canonical key order keeps renewed plans identical to their checkpoint.
     return copyPlan(plan);
   }
   type ReviewCommand = Extract<LocalCommand, { op: "reviewPaused" }>;
@@ -1519,7 +1564,7 @@ export function createBackground(
     const { s, w, guard } = pausedSession(input);
     const plan = confirmedPlan(input);
     ensure(
-      !plan.gtd || (w.cancelGtd && w.readGtd),
+      (!plan.gtd && !plan.hybrid) || (w.cancelGtd && w.readGtd),
       "当前交易会话不支持限价挂单",
     );
     clearTimeout(timer);
@@ -1547,7 +1592,7 @@ export function createBackground(
       const now = seconds(),
         first = Math.max(slot(now) + 300, (state.lastOrder ?? 0) + 300);
       ensure(
-        s.expires > first + (plan.gtd ? gtdGrantThrough : 15),
+        s.expires > first + (plan.gtd || plan.hybrid ? gtdGrantThrough : 15),
         "授权有效期不足以覆盖下一场开局",
       );
       const cost = seq.status === "ready" ? principalFor(plan, seq.step) : 0;
@@ -1912,6 +1957,7 @@ export function createBackground(
       claiming = false,
       reserved = false,
       aborted = false,
+      orderGtd = false,
       walletFailure: unknown,
       countryFailure: unknown,
       quoteFailure: QuoteUnavailable | undefined;
@@ -1969,7 +2015,11 @@ export function createBackground(
         if (state.paused) return;
       }
       if (t < state.first! || now + 10 >= s.expires) return;
-      if (p.gtd && s.expires <= t + gtdGrantThrough && now < t + openingEnd)
+      if (
+        (p.gtd || p.hybrid) &&
+        s.expires <= t + gtdGrantThrough &&
+        now < t + openingEnd
+      )
         return releaseGrant("授权无法覆盖挂单有效期，请重新授权。");
       if (s.failureSlot !== t) {
         s.failureSlot = t;
@@ -2029,28 +2079,44 @@ export function createBackground(
           const { value, ms, at } = sample;
           try {
             const checkTime = seconds();
-            const quick = planOrder(
-              value,
-              checkTime,
-              prior.side,
-              {
-                cost: autoCost(prior.principal, value),
-                daily: p.daily,
-                limit: p.limit,
-                late: p.late,
-              },
-              prior.principal,
-            );
-            if (prior.round)
-              checkEvGate(
+            if (p.hybrid && prior.round) {
+              const routed = routeLiveOrder(
                 prior.round,
                 p.mode,
                 value,
                 checkTime,
-                quick.amount,
+                prior.principal / 100,
                 p.limit,
                 { evGate: p.evGate },
               );
+              if (routed.reason) {
+                if (routed.retryable) throw new OrderCondition(routed.reason);
+                throw Error(routed.reason);
+              }
+            } else {
+              const quick = planOrder(
+                value,
+                checkTime,
+                prior.side,
+                {
+                  cost: autoCost(prior.principal, value),
+                  daily: p.daily,
+                  limit: p.limit,
+                  late: p.late,
+                },
+                prior.principal,
+              );
+              if (prior.round)
+                checkEvGate(
+                  prior.round,
+                  p.mode,
+                  value,
+                  checkTime,
+                  quick.amount,
+                  p.limit,
+                  { evGate: p.evGate },
+                );
+            }
           } catch (error) {
             if (error instanceof OrderCondition) {
               prior.ask = (prior.side === 1 ? value.up : value.down).asks[0]
@@ -2278,28 +2344,80 @@ export function createBackground(
         waitForBudget(now);
         return;
       }
-      const limits = {
-        cost,
-        daily: p.daily,
-        limit: p.limit,
-        ...(p.gtd ? { gtd: true as const } : {}),
-        ...(p.late ? { late: p.late } : {}),
-      };
-      let plan;
+      let plan: ReturnType<typeof planOrder>;
+      let gtdUntil: number | undefined;
+      orderGtd = !!p.gtd;
       try {
         const evaluatedAt = seconds();
-        plan = planOrder(
-          book,
-          evaluatedAt,
-          side,
-          limits,
-          principal,
-          shareUnits,
-        );
-        checkEvGate(round, p.mode, book, evaluatedAt, plan.amount, p.limit, {
-          evGate: p.evGate,
-          gtd: p.gtd,
-        });
+        if (p.hybrid) {
+          const routed = routeLiveOrder(
+            round,
+            p.mode,
+            book,
+            evaluatedAt,
+            principal / 100,
+            p.limit,
+            { evGate: p.evGate },
+          );
+          const decision = routed.decision;
+          if (
+            routed.reason ||
+            (decision?.route !== "fok" && decision?.route !== "gtd")
+          ) {
+            if (routed.retryable) throw new OrderCondition(routed.reason);
+            throw Error(routed.reason || "混合路由核验未通过");
+          }
+          if (decision.route === "gtd") {
+            const price = decision.recommendedLimitPrice;
+            const ttl = decision.recommendedTtlSec;
+            if (
+              price === null ||
+              !(price > 0 && price < 1) ||
+              ttl === null ||
+              !Number.isInteger(ttl) ||
+              ttl <= 0
+            )
+              throw Error("混合路由缺少有效被动限价或撤单时间");
+            orderGtd = true;
+            const makerLimit = Math.min(p.limit, Math.round(price * 10000));
+            gtdUntil = Math.min(t + 180, evaluatedAt + ttl);
+            plan = planOrder(
+              book,
+              evaluatedAt,
+              side,
+              { cost, daily: p.daily, limit: makerLimit, gtd: true },
+              principal,
+            );
+          } else {
+            orderGtd = false;
+            plan = planOrder(
+              book,
+              evaluatedAt,
+              side,
+              { cost, daily: p.daily, limit: p.limit },
+              principal,
+            );
+          }
+        } else {
+          plan = planOrder(
+            book,
+            evaluatedAt,
+            side,
+            {
+              cost,
+              daily: p.daily,
+              limit: p.limit,
+              ...(p.gtd ? { gtd: true as const } : {}),
+              ...(p.late ? { late: p.late } : {}),
+            },
+            principal,
+            shareUnits,
+          );
+          checkEvGate(round, p.mode, book, evaluatedAt, plan.amount, p.limit, {
+            evGate: p.evGate,
+            gtd: p.gtd,
+          });
+        }
       } catch (error) {
         healthy(s, "book");
         missed = undefined;
@@ -2312,7 +2430,13 @@ export function createBackground(
         return;
       }
       const order: OrderIntent = {
-        ...limits,
+        cost,
+        daily: p.daily,
+        limit: p.limit,
+        ...(orderGtd ? { gtd: true as const } : {}),
+        ...(p.hybrid ? { hybrid: true as const } : {}),
+        ...(gtdUntil !== undefined ? { gtdUntil } : {}),
+        ...(p.late ? { late: p.late } : {}),
         ...(p.evGate ? { evGate: p.evGate } : {}),
         t,
         venue,
@@ -2347,6 +2471,7 @@ export function createBackground(
             w.validUntil > seconds() + 5 &&
             seconds() - t >= 2 &&
             seconds() < cutoff &&
+            (gtdUntil === undefined || seconds() < gtdUntil) &&
             !signalError(round, p.mode, seconds(), false, until) &&
             round.picks[p.mode].side === side,
           "交易时段、授权或信号已变化",
@@ -2393,15 +2518,7 @@ export function createBackground(
             if (op === "reserve") {
               guard();
               if (p.late) checkIntent(order, latestBook, seconds());
-              checkEvGate(
-                round,
-                p.mode,
-                latestBook,
-                seconds(),
-                plan.amount,
-                p.limit,
-                { evGate: p.evGate, gtd: p.gtd },
-              );
+              checkOrderEv(round, order, latestBook, seconds());
               ensure(
                 p.total === undefined || state.spent + cost <= p.total,
                 totalMessage,
@@ -2431,15 +2548,7 @@ export function createBackground(
                 });
                 guard();
                 if (p.late) checkIntent(order, latestBook, seconds());
-                checkEvGate(
-                  round,
-                  p.mode,
-                  latestBook,
-                  seconds(),
-                  plan.amount,
-                  p.limit,
-                  { evGate: p.evGate, gtd: p.gtd },
-                );
+                checkOrderEv(round, order, latestBook, seconds());
                 hold = {
                   nonce,
                   account: s.account,
@@ -2522,7 +2631,7 @@ export function createBackground(
             try {
               return await ledger<T>(body);
             } finally {
-              if (p.gtd && s.gtd?.t === t)
+              if (orderGtd && s.gtd?.t === t)
                 s.gtd.response(receipt.status, receipt.orderId);
             }
           },
@@ -2551,10 +2660,10 @@ export function createBackground(
           beforeGtdPost: async (id, candidate) => {
             guard();
             ensure(
-              p.gtd && reserved && (!s.gtd || s.gtd.done),
+              orderGtd && reserved && (!s.gtd || s.gtd.done),
               "上笔挂单尚待核实",
             );
-            const tracker = await trackGtd(s, t, { id, candidate });
+            const tracker = await trackGtd(s, t, { id, candidate }, gtdUntil);
             try {
               guard();
             } catch (error) {
@@ -2565,7 +2674,7 @@ export function createBackground(
             set({
               resting: {
                 t,
-                until: t + 180,
+                until: gtdUntil ?? t + 180,
                 price: order.price,
                 shares: order.shares,
                 filled: 0,
@@ -2580,8 +2689,10 @@ export function createBackground(
       check(s);
       s.completed = t;
       const assumed = isUncertainReceipt(result.status);
-      if (p.gtd && assumed) {
-        entry.reason = "限价挂单已发出，核对成交与剩余挂单";
+      if (orderGtd && assumed) {
+        entry.reason = p.hybrid
+          ? "混合路由被动限价单已发出，核对成交与短时撤单"
+          : "限价挂单已发出，核对成交与剩余挂单";
         history.event(t, entry.reason);
         if (!state.paused)
           set({ message: "已提交限价挂单，等待平台核验。本场不重发。" });
@@ -2620,7 +2731,7 @@ export function createBackground(
       set({ message: receipt + "，等待官方结果" });
     } catch (e) {
       if (session !== s) return;
-      if (claiming && !aborted && !state.plan?.gtd) observeReceipt(s, t);
+      if (claiming && !aborted && !orderGtd) observeReceipt(s, t);
       if (state.paused) {
         if (entry && aborted) entry.reason = "已暂停，本场未发送";
         if (e instanceof InvalidSession || invalidGrant(s) || expired(s))
@@ -2873,9 +2984,11 @@ export function createBackground(
     });
     const key = plan.gtd
       ? saved.gtdKey
-      : saved.pausedAt
-        ? saved.pausedKey
-        : saved.sessionKey;
+      : plan.hybrid
+        ? saved.hybridKey
+        : saved.pausedAt
+          ? saved.pausedKey
+          : saved.sessionKey;
     const hold = saved.pendingReservation;
     if (hold) {
       // Resolve before testing the cap or allowing renewal. A precharge
@@ -2937,7 +3050,7 @@ export function createBackground(
     if (
       plan.total !== undefined &&
       spent >= plan.total &&
-      !(plan.gtd && lastOrder && seconds() < lastOrder + 300)
+      !((plan.gtd || plan.hybrid) && lastOrder && seconds() < lastOrder + 300)
     )
       return stop(totalMessage);
     if (end <= seconds() + 10) return releaseGrant(expiryMessage);
@@ -3007,7 +3120,7 @@ export function createBackground(
         candidate.client = client;
         check(candidate);
         ensure(
-          !plan.gtd || (client.readGtd && client.cancelGtd),
+          (!plan.gtd && !plan.hybrid) || (client.readGtd && client.cancelGtd),
           "挂单会话未就绪",
         );
         await refresh(client);
@@ -3018,7 +3131,7 @@ export function createBackground(
           Number.isFinite(client.balance) && client.balance >= 0,
           "余额数据异常",
         );
-        if (lastOrder && plan.gtd) {
+        if (lastOrder && (plan.gtd || plan.hybrid)) {
           await recoverUnsignedGtd(db, OWNER, candidate.account, lastOrder);
           check(candidate);
         }

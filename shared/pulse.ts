@@ -55,29 +55,39 @@ export type Opening = {
   z: number;
   slow: number;
   correction: number;
-  /** In v2.0, score is the calibrated official win probability in (0, 1). */
+  /** In v2.x, score is the calibrated official win probability in (0, 1). */
   score: number;
   features: number[];
   picks: ByMode<Pick>;
-  /** Additive v2.0 diagnostics (optional on Opening for legacy/archive compatibility). */
-  version?: "2.0.0";
+  /** Additive v2.x diagnostics (optional on Opening for legacy/archive compatibility). */
+  version?: "2.0.0" | "2.1.0" | "2.2.0";
   prob?: number;
   logit?: number;
+  logitOdd?: number;
+  logitTrade?: number;
   zHyb?: number;
+  zPhys?: number;
   scaleHyb?: number;
   oppWickRatio?: number;
+  flips15?: number;
   streakMeta?: ByMode<StreakMeta>;
 };
 
 export type OpeningV2 = Opening & {
-  version: "2.0.0";
+  version: "2.2.0";
   prob: number;
   logit: number;
+  logitOdd: number;
+  logitTrade: number;
   zHyb: number;
+  zPhys: number;
   scaleHyb: number;
   oppWickRatio: number;
+  flips15: number;
   streakMeta: ByMode<StreakMeta>;
 };
+
+export type RouterMode = "fok" | "gtd" | "hybrid";
 
 export type Decision = {
   status:
@@ -128,6 +138,7 @@ export type ModeRule = {
   zLevels: readonly number[];
   maxOppWick: number;
   maxZ: number;
+  maxFlips: number;
   sameDirBump: number;
   cooldownAfter2: number;
 };
@@ -142,11 +153,43 @@ export const slot = (t: number) => Math.floor(t / 300) * 300;
 export const seconds = () => Math.floor(Date.now() / 1000);
 
 /**
- * Markov-calibrated 5-level escalating calibrated-probability thresholds
- * (prior = 0, 1, 2, 3, 4+) + dual physics |z| floors + microstructure vetoes.
- * Frozen strictly on Dev (2026-08-14 to 2026-11-22, 29,022 rounds).
+ * Pulse5 v2.2.0 (V2.2_BayesRouter) Markov-calibrated 5-level escalating thresholds
+ * + proactive 15m whipsaw-chop veto (maxFlips) + base cooldownAfter2 = 1.
+ * base uses expanded monotone base+ thresholds (paired with Bayes45 Guarded Hybrid Router);
+ * normal & strict preserve v2.1.0 high-purity thresholds.
  */
 export const modeRules: ByMode<ModeRule> = {
+  strict: {
+    pLevels: [0.722, 0.736, 0.748, 0.76, 0.77],
+    zLevels: [0.3, 0.34, 0.38, 0.42, 0.46],
+    maxOppWick: 0.32,
+    maxZ: 1.2,
+    maxFlips: 0.72,
+    sameDirBump: 0.01,
+    cooldownAfter2: 1,
+  },
+  normal: {
+    pLevels: [0.678, 0.696, 0.714, 0.73, 0.746],
+    zLevels: [0.24, 0.26, 0.3, 0.34, 0.38],
+    maxOppWick: 0.4,
+    maxZ: 1.2,
+    maxFlips: 0.78,
+    sameDirBump: 0.01,
+    cooldownAfter2: 1,
+  },
+  base: {
+    pLevels: [0.6, 0.638, 0.672, 0.7, 0.722],
+    zLevels: [0.18, 0.22, 0.26, 0.3, 0.35],
+    maxOppWick: 0.42,
+    maxZ: 1.2,
+    maxFlips: 0.78,
+    sameDirBump: 0.008,
+    cooldownAfter2: 1,
+  },
+};
+
+/** Frozen display rules for existing 2.0.0 records, never used for new signals. */
+export const v20ModeRules: ByMode<Omit<ModeRule, "maxFlips">> = {
   strict: {
     pLevels: [0.714, 0.728, 0.74, 0.752, 0.762],
     zLevels: [0.3, 0.34, 0.38, 0.42, 0.46],
@@ -180,7 +223,22 @@ export const levels: ByMode<readonly number[]> = {
   base: modeRules.base.pLevels,
 };
 
+/** v2.1.0 and v2.2.0 10-feature trade-head names. */
 export const names = [
+  "混合波动 Z (GK+CC)",
+  "物理方差地板 Z",
+  "中位 TWAP 偏离 (HL2)",
+  "顺向实体强度",
+  "反向拒绝影线比",
+  "15m 震荡翻向率",
+  "相对成交量对数",
+  "15m 突破冲击",
+  "均线延展 (MA5-MA20)",
+  "1 小时延展动量",
+];
+
+/** v2.0.0 9-feature names for inspecting v2.0 records. */
+export const v20Names = [
   "绝对 Z (CC)",
   "混合波动 Z (GK+CC)",
   "起点偏差对数 (bp)",

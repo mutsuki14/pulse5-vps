@@ -156,6 +156,7 @@ export function BackgroundPanel({
   const [adjusting, setAdjusting] = useState("");
   const [entry, setEntry] = useState(entryDraft);
   const [gtd, setGtd] = useState(false);
+  const [hybrid, setHybrid] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [switchError, setSwitchError] = useState("");
   const [error, setError] = useState("");
@@ -186,6 +187,7 @@ export function BackgroundPanel({
   }, [hold?.message, switchError]);
   const changingDisabled = busy || !!switching || !!(paused && state?.pending);
   const supportsGtd = vps && state?.supportsGtd === true;
+  const supportsHybrid = supportsGtd && state?.supportsHybrid === true;
   const canAdjust = supportsGtd && state?.supportsReconfigure === true;
   const cancelOnly =
     !failed &&
@@ -198,11 +200,20 @@ export function BackgroundPanel({
   const steps = p?.shareSteps ?? p?.stakes;
   const formatStep = (n: number) =>
     fixedShares ? num(n / 100) + " 份" : money(n);
-  const modeChanged = vps && gtd !== !!p?.gtd;
-  const { late, error: entryError } = readEntry(entry, p?.limit ?? 0, gtd);
+  const modeChanged = vps && (gtd !== !!p?.gtd || hybrid !== !!p?.hybrid);
+  const { late, error: entryError } = readEntry(
+    entry,
+    p?.limit ?? 0,
+    gtd,
+    hybrid,
+  );
   const shareIssue =
     fixedShares && (!gtd || state?.supportsFixedShares !== true);
-  const blocked = !!entryError || (gtd && !supportsGtd) || shareIssue;
+  const blocked =
+    !!entryError ||
+    (gtd && !supportsGtd) ||
+    (hybrid && (!supportsHybrid || fixedShares)) ||
+    shareIssue;
   const edited = late?.min !== p?.late?.min || late?.until !== p?.late?.until;
   const editedOptions =
     edited || modeChanged || (vps && earlyCompare !== !!p?.earlyCompare);
@@ -273,6 +284,7 @@ export function BackgroundPanel({
       setSwitchError("");
       setEntry(entryDraft(p?.late));
       setGtd(vps && p?.gtd === true);
+      setHybrid(vps && p?.hybrid === true);
       setEarlyCompare(vps && p?.earlyCompare === true);
       setConfirmation(pauseKey);
       return;
@@ -281,6 +293,7 @@ export function BackgroundPanel({
     const expected: LocalPlan = revised ?? {
       ...p,
       gtd: (vps ? gtd : p.gtd) || undefined,
+      hybrid: (vps ? hybrid : p.hybrid) || undefined,
       earlyCompare: (vps ? earlyCompare : p.earlyCompare) || undefined,
       late,
     };
@@ -311,7 +324,10 @@ export function BackgroundPanel({
                   // An unchanged editor submission must not copy options
                   // from a separate, possibly cancelled, resume form.
                   ...(!revised && edited ? { late: late ?? null } : {}),
-                  ...(!revised && modeChanged ? { gtd } : {}),
+                  ...(!revised && vps && gtd !== !!p.gtd ? { gtd } : {}),
+                  ...(!revised && vps && hybrid !== !!p.hybrid
+                    ? { hybrid }
+                    : {}),
                   ...(!revised && vps && earlyCompare !== !!p?.earlyCompare
                     ? { earlyCompare }
                     : {}),
@@ -505,9 +521,13 @@ export function BackgroundPanel({
             limit={p.limit}
             disabled={busy || !!switching || !!hold || editing}
             gtd={gtd}
+            hybrid={hybrid}
+            evGate={p.evGate}
             fixedShares={fixedShares}
             supportsGtd={supportsGtd}
+            supportsHybrid={supportsHybrid}
             onGtdChange={vps ? setGtd : undefined}
+            onHybridChange={vps ? setHybrid : undefined}
           />
           {vps && (
             <EarlyOption
@@ -519,11 +539,13 @@ export function BackgroundPanel({
           {(edited || modeChanged) && !blocked && (
             <p role="status">
               {modeChanged
-                ? gtd
-                  ? "确认后改用限价挂单。"
-                  : "确认后改用原有模式。"
+                ? hybrid
+                  ? "确认后改用智能混合路由（FOK + 短时 GTD Maker）。"
+                  : gtd
+                    ? "确认后改用限价挂单。"
+                    : "确认后改用原有模式。"
                 : "确认后更改下单时段。"}
-              {entrySummary(late, p.limit, gtd)}。
+              {entrySummary(late, p.limit, gtd, hybrid, p.evGate)}。
             </p>
           )}
           <div className="pm-run-actions">
@@ -542,7 +564,11 @@ export function BackgroundPanel({
               }
               onClick={() => change()}
             >
-              {gtd ? "确认限价挂单并继续实盘" : "确认继续实盘"}
+              {hybrid
+                ? "确认混合路由并继续实盘"
+                : gtd
+                  ? "确认限价挂单并继续实盘"
+                  : "确认继续实盘"}
             </button>
           </div>
         </div>
@@ -663,16 +689,19 @@ export function BackgroundPanel({
           </div>
           <div>
             <small>
-              {p.gtd
-                ? "限价挂单 · GTD"
-                : p.late
-                  ? "延长时段 · 沿用原开局"
-                  : supportsGtd
-                    ? "原有模式 · FOK"
-                    : "下单时段"}
+              {p.hybrid
+                ? "智能混合路由 · FOK/GTD"
+                : p.gtd
+                  ? "限价挂单 · GTD"
+                  : p.late
+                    ? "延长时段 · 沿用原开局"
+                    : supportsGtd
+                      ? "原有模式 · FOK"
+                      : "下单时段"}
             </small>
-            <b>{entrySummary(p.late, p.limit, p.gtd)}</b>
+            <b>{entrySummary(p.late, p.limit, p.gtd, p.hybrid, p.evGate)}</b>
             {p.gtd && <small>无最低触发价 · 允许部分成交</small>}
+            {p.hybrid && <small>FOK 优先 · 连错两次起不回退挂单</small>}
           </div>
           {vps && (
             <div>
@@ -785,7 +814,7 @@ export function BackgroundPanel({
           : state?.phase === "starting"
             ? "请在本页等待状态变为「运行中」。"
             : canAdjust && hot
-              ? p?.gtd
+              ? p?.gtd || p?.hybrid
                 ? "暂停或停止会请求撤销余单，撤单确认前仍可能成交。"
                 : "已提交的订单仍可能成交。"
               : fixedShares && hot

@@ -262,7 +262,7 @@ export async function decide(
     if (!key) return finish("error");
     // Only frozen opening numbers. Do not spread/serialize round, picks, timestamps,
     // prices, modes, review, settlement, result, source or any unknown attached fields.
-    // Supports both v2.0.0 (9 orthogonal features) and legacy v1.12.0 (12 features).
+    // Supports v2.2.0 / v2.1.0 (10 features), v2.0.0 (9 features) and legacy v1.12.0 (12 features).
     const featureCount = Array.isArray(round?.features)
       ? round.features.length
       : -1;
@@ -272,7 +272,7 @@ export async function decide(
       !finite(round.slow) ||
       !finite(round.correction) ||
       !finite(round.score) ||
-      (featureCount !== 9 && featureCount !== 12)
+      (featureCount !== 10 && featureCount !== 9 && featureCount !== 12)
     ) {
       return finish("error");
     }
@@ -284,9 +284,11 @@ export async function decide(
     }
     if (round.z === 0) return finish("uncertain");
     const featureSpec =
-      featureCount === 9
-        ? "absolute Z (CC), hybrid GK+CC TWAP Z, log start deviation (bp), aligned candle body, opposing rejection wick ratio, log fast/ATR14 cleanliness, log relative volume, moving-average difference, one-hour momentum"
-        : "absolute Z, start deviation (bp), aligned candle body, close location, log relative volume, fast/slow volatility ratio, directional RSI, moving-average difference, Bollinger position, five-minute momentum, relative ATR, one-hour momentum";
+      featureCount === 10
+        ? "hybrid GK+CC TWAP Z, physics volatility-floor Z, midpoint TWAP offset (HL2), aligned candle body, opposing rejection wick ratio, 15m sign-flip choppiness, log relative volume, 15m breakout shock, moving-average difference, one-hour momentum"
+        : featureCount === 9
+          ? "absolute Z (CC), hybrid GK+CC TWAP Z, log start deviation (bp), aligned candle body, opposing rejection wick ratio, log fast/ATR14 cleanliness, log relative volume, moving-average difference, one-hour momentum"
+          : "absolute Z, start deviation (bp), aligned candle body, close location, log relative volume, fast/slow volatility ratio, directional RSI, moving-average difference, Bollinger position, five-minute momentum, relative ATR, one-hour momentum";
     const input = JSON.stringify({
       direction: round.z > 0 ? 1 : -1,
       z: round.z,

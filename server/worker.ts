@@ -407,6 +407,9 @@ async function route(req: Request, env: Env, ctx: Context) {
         typeof i.automated !== "boolean" ||
         i.late !== undefined ||
         i.evGate !== undefined ||
+        i.gtd !== undefined ||
+        i.hybrid !== undefined ||
+        i.gtdUntil !== undefined ||
         typeof i.requireAI !== "boolean" ||
         (i.automated && i.requireAI) ||
         seconds() - i.t < 2 ||

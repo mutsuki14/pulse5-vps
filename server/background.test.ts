@@ -4877,3 +4877,202 @@ it("persists custom evGate settings across pause, resume and checkpoint recovery
   expect(f.sent).not.toHaveBeenCalled();
   f.engine.stop();
 });
+
+function hybridFixture(prior = 0) {
+  const f = gtdFixture();
+  const makeV2Signal = (slotT: number, prob: number, prior = 0) => ({
+    venue: "coinbase" as const,
+    round: {
+      t: slotT,
+      version: "2.2.0" as const,
+      anchor: 50_000,
+      z: 0.42,
+      zHyb: 0.41,
+      zPhys: 0.4,
+      scaleHyb: 12,
+      oppWickRatio: 0.05,
+      flips15: 0.35,
+      slow: 10,
+      correction: 0,
+      prob,
+      score: prob,
+      features: Array(10).fill(0),
+      picks: {
+        base: { side: 1 as const, prior, need: 0.6 },
+        normal: { side: 1 as const, prior, need: 0.66 },
+        strict: { side: 1 as const, prior, need: 0.708 },
+      },
+      open: 50_010,
+      review: null,
+      proxy: null,
+      end: null,
+      official: null,
+      ai: null,
+      source: "live" as const,
+    },
+  });
+  const bookAt = (
+    nowSec: number,
+    bid: number,
+    askPrice: number,
+  ): LiveMarket => {
+    const m = quote(nowSec);
+    m.up.bids = [{ price: bid, size: 100 }];
+    m.up.asks = [{ price: askPrice, size: 100 }];
+    m.down.bids = [{ price: +(1 - askPrice).toFixed(2), size: 100 }];
+    m.down.asks = [{ price: +(1 - bid).toFixed(2), size: 100 }];
+    return m;
+  };
+  const market = { bid: 0.72, ask: 0.74 };
+  f.io.signal.mockImplementation(async (_db, _src, _mode, nowSec) =>
+    makeV2Signal(slot(nowSec), 0.75, prior),
+  );
+  f.io.book.mockImplementation(async (nowSec) =>
+    bookAt(nowSec, market.bid, market.ask),
+  );
+
+  return { ...f, market };
+}
+const hybrid = {
+  source: "coinbase",
+  mode: "base",
+  limit: 7600,
+  hybrid: true,
+} as const;
+
+it("routes Hybrid orders with a 45s passive lifetime, isolated hybridKey and FOK priority", async () => {
+  const f = hybridFixture();
+  await f.start(hybrid);
+  expect((await f.status()).supportsHybrid).toBe(true);
+  expect(f.store.load()?.hybridKey).toBeTruthy();
+  expect(f.store.load()?.sessionKey).toBeUndefined();
+  expect(f.store.load()?.gtdKey).toBeUndefined();
+
+  // Slot 1: FOK edge at 0.74 ask is -0.85¢ < -0.5¢, passive -2¢ Maker at 0.72 (0% fee, +0.15¢) passes => routes to GTD with ~45s TTL!
+  await advance(first - begin + 3);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledOnce();
+  const req1 = f.buy.mock.calls[0]?.[0];
+  expect(req1?.maxPrice).toBe(0.72);
+  expect(req1?.gtd?.postOnly).toBe(true);
+  const resting = (await f.status()).resting;
+  expect(resting).toBeTruthy();
+  expect(resting!.until).toBeLessThanOrEqual(first + 55);
+  expect(resting!.until).toBeGreaterThanOrEqual(first + 45);
+
+  // Verify short 45s TTL actively triggers cancelGtd before closing GTD order cleanly (zero fill -> step stays 1)
+  f.read.mockResolvedValueOnce({ state: "live", filled: 0, paid: 0 });
+  await advance(48);
+  await flushRecovery();
+  expect(f.cancel).toHaveBeenCalled();
+  f.read.mockResolvedValue({ state: "closed", filled: 0, paid: 0 });
+  await advance(6);
+  await flushRecovery();
+
+  // Slot 2: FOK ask drops to 0.68 -> Bayes45 edge positive => routes directly to FOK (no gtd)!
+  f.market.bid = 0.66;
+  f.market.ask = 0.68;
+  f.sent.mockResolvedValueOnce({ status: "matched", orderId: orderHash });
+  await advance(255);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledTimes(2);
+  const req2 = f.buy.mock.calls[1]?.[0];
+  expect(req2?.gtd).toBeUndefined();
+  expect(req2?.maxPrice).toBe(0.76);
+  f.engine.stop();
+});
+
+it("does not fall back to a passive order after two misses", async () => {
+  const f = hybridFixture(2);
+  await f.start(hybrid);
+  await advance(first - begin + 20);
+  await flushRecovery();
+  expect(f.io.book).toHaveBeenCalled();
+  expect(f.buy).not.toHaveBeenCalled();
+  expect(await orders()).toEqual([]);
+  expect((await f.status()).spent).toBe(0);
+  f.engine.stop();
+});
+
+it("preserves an in-flight Maker cancellation deadline across restart without resending", async () => {
+  const f = hybridFixture();
+  expect(db.configureHybrid?.(false)).toBe(false);
+  await f.start(hybrid);
+  expect(db.configureHybrid?.(false)).toBe(true);
+  await advance(first - begin + 4);
+  await flushRecovery();
+  const before = await f.status();
+  const until = before.resting!.until;
+  expect(until - first).toBeGreaterThanOrEqual(47);
+  expect(until - first).toBeLessThanOrEqual(49);
+  await advance(18);
+  f.engine.shutdown();
+  const resumed = gtdFixture(f.store);
+  await advance(1);
+  await flushRecovery();
+  await flushRecovery();
+  await advance(0.2);
+  expect(await resumed.status()).toMatchObject({
+    phase: "running",
+    plan: hybrid,
+    spent: before.spent,
+    resting: { until, price: 0.72 },
+  });
+  resumed.cancel.mockImplementation(async () => {
+    resumed.read.mockResolvedValue(closedGtd);
+  });
+  await advance(until - Date.now() / 1000 - 1);
+  expect(resumed.cancel).not.toHaveBeenCalled();
+  await advance(4);
+  expect(resumed.cancel).toHaveBeenCalledExactlyOnceWith(orderHash);
+  expect(resumed.buy).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([
+    { t: first, status: "rejected", step: 1 },
+  ]);
+  resumed.engine.stop();
+});
+
+it("keeps a paused Maker task isolated and preserves its actual partial fill during review", async () => {
+  const f = hybridFixture();
+  f.read.mockResolvedValue({ state: "live", filled: 2, paid: 1.44 });
+  await f.start(hybrid);
+  await advance(first - begin + 4);
+  await flushRecovery();
+  const paused = await (await f.handle(hold)).json();
+  expect(paused.planHold.reason).toBe("cancel");
+  expect(f.store.load()?.hybridKey).toBeTruthy();
+  expect(f.store.load()?.sessionKey).toBeUndefined();
+  expect(f.store.load()?.pausedKey).toBeUndefined();
+  const change = reconfigure(paused, plan());
+  expect((await f.handle(change)).status).toBe(409);
+  official.mockResolvedValue(new Map([[first, { side: -1 } as never]]));
+  await advance(340);
+  const state = await f.status();
+  expect(state.planHold?.review?.filled).toBe(true);
+  expect((await f.handle(reviewPaused(state, false))).status).toBe(409);
+  expect((await f.handle(reviewPaused(state, true))).status).toBe(200);
+  expect(await f.status()).toMatchObject({
+    paused: true,
+    step: 2,
+    spent: paused.spent,
+  });
+  expect((await f.handle(change)).status).toBe(200);
+  expect(f.store.load()?.hybridKey).toBeUndefined();
+  expect(f.store.load()?.sessionKey).toBeTruthy();
+  expect(f.sent).toHaveBeenCalledOnce();
+  f.engine.stop();
+});
+
+it("rejects hybrid plus fixed shares, late entry or plain GTD before authorizing the ledger", async () => {
+  const f = hybridFixture();
+  const input = await f.prepare(hybrid);
+  for (const plan of [
+    { ...input.plan, ...fixedGtd(), gtd: undefined },
+    { ...input.plan, gtd: true },
+    { ...input.plan, late: extended().late },
+  ])
+    expect((await f.handle({ ...input, plan })).status).toBe(409);
+  expect(db.configureHybrid?.(false)).toBe(false);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});

@@ -3,7 +3,7 @@ import { NetworkPause, checkedReads, isTransientStatus } from "./liveNetwork";
 import type { LiveMarket } from "../../../shared/live-market";
 import type { Opening } from "../../../shared/pulse";
 import {
-  checkEvGate,
+  checkOrderEv,
   checkIntent,
   type Ledger,
   type OrderIntent,
@@ -211,15 +211,7 @@ export async function execute(
     checkIntent(i, book, checkedAt);
     // A later quote can still fit the price cap while failing the net edge.
     // Recheck the same frozen opening on every wallet guard, including dispatch.
-    if (
-      opening &&
-      (opening.t !== i.t || opening.picks[i.mode]?.side !== i.side)
-    )
-      throw Error("场次或信号方向已变化，停止提交");
-    checkEvGate(opening, i.mode, book, checkedAt, i.amount, i.limit, {
-      evGate: i.evGate,
-      gtd: i.gtd,
-    });
+    checkOrderEv(opening, i, book, checkedAt);
   };
   localGuard();
   const [, market] = await checkedReads(
@@ -262,6 +254,7 @@ export async function execute(
               gtd: {
                 t: i.t,
                 shares: i.shares,
+                ...(i.hybrid ? { postOnly: true as const } : {}),
                 ...(i.shareSteps !== undefined
                   ? { fixedShares: true as const }
                   : {}),

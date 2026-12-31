@@ -55,7 +55,9 @@ export function RestingOrder({
     ].every(Number.isFinite) ||
     order.t < 0 ||
     order.t > 1e10 ||
-    order.until !== order.t + 180 ||
+    !Number.isSafeInteger(order.until) ||
+    order.until < order.t + 12 ||
+    order.until > order.t + 180 ||
     order.price <= 0 ||
     order.price >= 1 ||
     order.shares <= 0 ||
@@ -87,7 +89,9 @@ export function RestingOrder({
           {stale && "（上次读取）"}
         </b>
         <span className="pm-meta">
-          {dateTime(order.t)} 场 · 设定到期 {clock(order.until, true)} UTC+8
+          {dateTime(order.t)} 场 ·{" "}
+          {order.until < order.t + 180 ? "计划请求撤单" : "设定到期"}{" "}
+          {clock(order.until, true)} UTC+8
         </span>
       </div>
       <p>

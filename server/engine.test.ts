@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
 import {
+  bayesianPosteriorProb,
   evaluateGtdLimit,
   evaluateOrderbook,
+  makerConditionalProb,
   nextPrior,
   nextPriorState,
   opening,
   polymarketTakerFee,
   review,
+  routeOrder,
 } from "../shared/engine";
 import {
   blank,
@@ -76,14 +79,15 @@ function unitTests() {
   const bars = fixture();
   const snap = opening(t, bars, blank())!;
   assert(snap);
-  assert.equal(snap.version, "2.0.0");
-  assert.equal(snap.features.length, 9);
+  assert.equal(snap.version, "2.2.0");
+  assert.equal(snap.features.length, 10);
   assert.equal(snap.slow, 1);
   assert.equal(snap.correction, 0.16);
   assert.equal(snap.anchor, 160.375);
   assert.equal(snap.score, snap.prob);
   assert(snap.prob > 0 && snap.prob < 1);
-  assert(snap.scaleHyb > 0 && Number.isFinite(snap.zHyb));
+  assert(snap.scaleHyb > 0 && Number.isFinite(snap.zHyb) && Number.isFinite(snap.zPhys));
+  assert(snap.flips15 >= 0 && snap.flips15 <= 1);
   assert.equal(snap.picks.base.need, modeRules.base.pLevels[0]);
   assert.equal(opening(t, bars.slice(1), blank()), null);
   assert.equal(opening(t, [...bars, bars[60]], blank()), null);
@@ -107,9 +111,12 @@ function unitTests() {
   assert.deepEqual(opening(t, bars, blank()), snap); // Future first bar is never an argument.
   const frozen = JSON.stringify(snap);
   const r = review(snap, changedFirst);
+  const s4Bp = ((snap.scaleHyb * Math.sqrt(10 / 3)) / snap.anchor) * 10000;
+  const s4Adj = 7.5 * Math.pow(s4Bp / 7.5, 0.9);
+  const s4PhysBp = Math.sqrt(s4Adj * s4Adj + 1.0);
   assert.equal(
     r.z,
-    (200 - snap.anchor - snap.correction) / (snap.scaleHyb * Math.sqrt(10 / 3)),
+    (((200 - snap.anchor - snap.correction) / snap.anchor) * 10000) / s4PhysBp,
   );
   assert.equal(r.side, 1);
   assert(typeof r.prob === "number" && r.prob >= 0.72);
@@ -188,6 +195,10 @@ function unitTests() {
   // Same-direction miss penalty, 2-loss short cooldown, and extreme_spike / opp_wick vetoes.
   const bull = cleanBullishBars();
   const bull0 = opening(t, bull, blank())!;
+  // Frozen outputs for this fixture from the supplied v2.2.0 model.
+  assert(Math.abs(bull0.logitOdd - 1.3995326769067955) < 1e-12);
+  assert(Math.abs(bull0.logitTrade - 1.182554769522921) < 1e-12);
+  assert(Math.abs(bull0.prob - 0.7861533353348639) < 1e-12);
   assert.equal(bull0.picks.base.side, 1);
   assert.equal(bull0.picks.normal.side, 1);
   assert.equal(bull0.picks.strict.side, 1);
@@ -224,7 +235,27 @@ function unitTests() {
   assert.equal(cooled.picks.normal.veto, "cooldown");
   assert.equal(cooled.picks.strict.side, 0);
   assert.equal(cooled.picks.strict.veto, "cooldown");
-  assert.notEqual(cooled.picks.base.veto, "cooldown");
+  assert.equal(cooled.picks.base.side, 0);
+  assert.equal(cooled.picks.base.veto, "cooldown");
+
+  // Proactive 15m whipsaw-chop veto (flips15 > maxFlips).
+  const chopBars: Bar[] = Array.from({ length: 61 }, (_, i) => {
+    const up = i % 2 === 0;
+    const c = 80000 + (up ? 20 : -20);
+    return {
+      t: t - (61 - i) * 60,
+      o: 80000,
+      h: Math.max(80000, c) + 5,
+      l: Math.min(80000, c) - 5,
+      c,
+      v: 10,
+    };
+  });
+  chopBars[60] = { t: t - 60, o: 79980, h: 80080, l: 79980, c: 80080, v: 10 };
+  const chopRes = opening(t, chopBars, blank())!;
+  assert(chopRes.flips15 > modeRules.base.maxFlips);
+  assert.equal(chopRes.picks.base.side, 0);
+  assert.equal(chopRes.picks.base.veto, "whipsaw_chop");
 
   // Extreme spike veto (|z| > 1.20) & opposing rejection wick veto.
   const spike = cleanBullishBars();
@@ -265,16 +296,16 @@ function unitTests() {
     fee: { rate: 0.05, exponent: 1, takerOnly: true },
     up: {
       timestamp: t + 4,
-      bids: [{ price: 0.54, size: 100 }],
+      bids: [{ price: 0.68, size: 100 }],
       asks: [
-        { price: 0.55, size: 50 },
-        { price: 0.58, size: 200 },
+        { price: 0.69, size: 50 },
+        { price: 0.71, size: 200 },
       ],
     },
     down: {
       timestamp: t + 4,
-      bids: [{ price: 0.41, size: 100 }],
-      asks: [{ price: 0.45, size: 100 }],
+      bids: [{ price: 0.29, size: 100 }],
+      asks: [{ price: 0.32, size: 100 }],
     },
   };
   const okEv = evaluateOrderbook(bull0, "base", market, {
@@ -284,12 +315,42 @@ function unitTests() {
   });
   assert.equal(okEv.allowed, true);
   assert.equal(okEv.reason, "ok");
-  assert(okEv.vwapAsk! > 0.55 && okEv.vwapAsk! < 0.58);
+  assert(okEv.vwapAsk! > 0.69 && okEv.vwapAsk! < 0.71);
   assert(okEv.netEdgeTaker! >= 0.02);
+
+  // Market-disagrees (<54¢) & toxic-divergence (>12¢) adverse-selection vetoes.
+  const flipped: MarketSnapshot = {
+    ...market,
+    up: {
+      timestamp: t + 4,
+      bids: [{ price: 0.46, size: 200 }],
+      asks: [{ price: 0.48, size: 200 }],
+    },
+  };
+  assert.equal(
+    evaluateOrderbook(bull0, "base", flipped, { stakeUsd: 100 }).reason,
+    "market_disagrees",
+  );
+  const toxicDiv: MarketSnapshot = {
+    ...market,
+    up: {
+      timestamp: t + 4,
+      bids: [{ price: 0.54, size: 200 }],
+      asks: [{ price: 0.56, size: 200 }],
+    },
+  };
+  assert.equal(
+    evaluateOrderbook(bull0, "base", toxicDiv, { stakeUsd: 100 }).reason,
+    "toxic_divergence",
+  );
 
   const overpriced: MarketSnapshot = {
     ...market,
-    up: { ...market.up, asks: [{ price: 0.76, size: 200 }] },
+    up: {
+      timestamp: t + 4,
+      bids: [{ price: 0.75, size: 200 }],
+      asks: [{ price: 0.76, size: 200 }],
+    },
   };
   const lowEv = evaluateOrderbook(bull0, "base", overpriced, {
     stakeUsd: 100,
@@ -307,8 +368,8 @@ function unitTests() {
     evaluateOrderbook(bull0, "base", emptyBook, { stakeUsd: 50 }).reason,
     "empty_book",
   );
-  // GTD resting limit still evaluates EV bound cleanly with empty asks.
-  const gtdOk = evaluateGtdLimit(bull0, "base", emptyBook, 0.55, {
+  // GTD resting limit still evaluates EV bound cleanly with empty asks (mid falls back to bid 0.68).
+  const gtdOk = evaluateGtdLimit(bull0, "base", emptyBook, 0.68, {
     stakeUsd: 50,
     minEdge: 0.02,
   });
@@ -319,6 +380,82 @@ function unitTests() {
   });
   assert.equal(gtdBad.allowed, false);
   assert.equal(gtdBad.reason, "insufficient_ev");
+
+  // V2.2 Bayesian posterior pooling, Maker adverse-selection haircut & Hybrid FOK/GTD Router.
+  const bayes = bayesianPosteriorProb(0.65, 0.60, 0.45);
+  assert(bayes > 0.60 && bayes < 0.65);
+  assert.equal(bayesianPosteriorProb(0.65, 0.60, 0), 0.65);
+  assert(makerConditionalProb(bayes, 0.1) < bayes);
+
+  // Hybrid router chooses FOK when netEdgeTaker >= -0.5¢
+  const fokRoute = routeOrder(bull0, "base", market, {
+    routerMode: "hybrid",
+    stakeUsd: 100,
+    maxBuyPrice: 0.78,
+  });
+  assert.equal(fokRoute.route, "fok");
+  assert.equal(fokRoute.reason, "ok_fok");
+
+  // When bestAsk makes FOK negative (< -0.5¢) but passive -2¢ Maker (0% fee, post-haircut) is >= 0¢ -> routes to GTD Maker!
+  const makerBook: MarketSnapshot = {
+    ...market,
+    up: {
+      timestamp: t + 4,
+      bids: [{ price: 0.72, size: 200 }],
+      asks: [{ price: 0.74, size: 200 }],
+    },
+  };
+  const base75: Opening = {
+    ...bull0,
+    prob: 0.75,
+    score: 0.75,
+    picks: {
+      ...bull0.picks,
+      base: { side: 1, prior: 0, need: modeRules.base.pLevels[0] },
+    },
+  };
+  const gtdRoute = routeOrder(base75, "base", makerBook, {
+    routerMode: "hybrid",
+    stakeUsd: 100,
+    maxBuyPrice: 0.78,
+  });
+  assert.equal(gtdRoute.route, "gtd");
+  assert.equal(gtdRoute.recommendedLimitPrice, 0.72);
+  assert.equal(gtdRoute.recommendedTtlSec, 45);
+
+  // A missing ask, unverifiable fee or invalid book clock must never
+  // turn a failed FOK check into an unpriced or unfunded Maker order.
+  for (const routerMode of ["hybrid", "gtd"] as const) {
+    const check = (book: MarketSnapshot, reason: string) => {
+      const result = routeOrder(base75, "base", book, { routerMode });
+      assert.equal(result.route, "skip");
+      assert.equal(result.reason, reason);
+      assert.equal(result.recommendedLimitPrice, null);
+    };
+    check(emptyBook, "empty_book");
+    check({ ...makerBook, fee: undefined }, "unknown_fee");
+    check({ ...makerBook, fee: { ...makerBook.fee!, takerOnly: false } }, "unknown_fee");
+    check({ ...makerBook, now: undefined }, "stale_book");
+    for (const timestamp of [undefined, NaN, t - 1, t + 8]) {
+      check({ ...makerBook, up: { ...makerBook.up, timestamp } }, "stale_book");
+    }
+  }
+
+  // On prior >= 2 loss streak, Hybrid router refuses passive Maker fallback (streak_no_maker) to avoid catching knives!
+  const streak75: Opening = {
+    ...base75,
+    picks: {
+      ...base75.picks,
+      base: { side: 1, prior: 2, need: modeRules.base.pLevels[2] },
+    },
+  };
+  const streakBlocked = routeOrder(streak75, "base", makerBook, {
+    routerMode: "hybrid",
+    stakeUsd: 100,
+    maxBuyPrice: 0.78,
+  });
+  assert.equal(streakBlocked.route, "skip");
+  assert.equal(streakBlocked.reason, "streak_no_maker");
 }
 
 type Input = {
@@ -529,7 +666,7 @@ if (process.argv.includes("--archive")) {
   exportArchive(JSON.parse(text));
 } else {
   const { describe, it } = await import("vitest");
-  describe("V2.0 (V2_Apex) frozen pure engine", () => {
+  describe("V2.2 (V2.2_BayesRouter) frozen pure engine", () => {
     it("enforces causality, continuity, review, official-first streaks and EV-Gate", unitTests);
     it("ships a well-formed, bounded, chronological 135-day archive", () => {
       const path = new URL("./archive.json.gz", import.meta.url);

@@ -21,6 +21,7 @@ import {
   isUncertainReceipt,
   gtdSize,
   planOrder,
+  routeLiveOrder,
   signalError,
   type OrderIntent,
   type Ledger,
@@ -37,13 +38,23 @@ import {
 import { NetworkPause, Reconnect, checkedReads } from "./lib/liveNetwork";
 import type { LiveWallet } from "./lib/liveWallet";
 import type { LiveProps } from "./Forecast";
-import { clock, dateTime, range, num, Side, timer, Panel, aiLabel } from "./ui";
+import {
+  clock,
+  dateTime,
+  range,
+  num,
+  Side,
+  timer,
+  Panel,
+  aiLabel,
+  signalVersion,
+} from "./ui";
 import {
   readDraft,
   draftKey,
   shareDraftKey,
   budgetFor,
-  sameSizing,
+  samePlan,
   walletTag,
 } from "./lib/livePlan";
 import {
@@ -71,6 +82,7 @@ import {
   EarlyOption,
   EntryWindow,
   GtdTerms,
+  HybridTerms,
   entryDraft,
   entrySummary,
   readEntry,
@@ -103,6 +115,8 @@ type Armed = {
 };
 const fmtPrice = (p?: number) =>
   p === undefined ? "—" : Number((p * 100).toFixed(2)) + "¢";
+const evThreshold = (gate: ReturnType<typeof resolveEvGate>) =>
+  gate.enabled ? "≥ " + fmtPrice(gate.minNetEv / 10000) : "已关闭";
 const money = (c: number) => "$" + num(c / 100);
 const abbr = (s: string) => s.slice(0, 6) + "…" + s.slice(-5);
 const recoveryKey = (w: LiveWallet) =>
@@ -379,6 +393,7 @@ export default function Trading({
   const [automated, setAutomated] = useState(false);
   const [entry, setEntry] = useState(entryDraft);
   const [gtdSelected, setGtdSelected] = useState(false);
+  const [hybridSelected, setHybridSelected] = useState(false);
   const [earlyCompare, setEarlyCompare] = useState(false);
   const [shareSelected, setShareSelected] = useState(false);
   const [principalFields, setPrincipalFields] = useState(readDraft);
@@ -435,6 +450,7 @@ export default function Trading({
   function loadPlan(p: LocalPlan) {
     const amount = (n: number) => (n / 100).toFixed(2);
     setShareSelected(p.shareSteps !== undefined);
+    setHybridSelected(vps && p.hybrid === true);
     if (p.shareSteps) setShareFields(p.shareSteps.map(amount));
     else {
       setPrincipalFields(p.stakes.map(amount));
@@ -534,11 +550,25 @@ export default function Trading({
   const evGate = renewingLocal ? background.data?.plan?.evGate : undefined;
   const shownGate = resolveEvGate(localActive ? backendPlan?.evGate : evGate);
   const supportsGtd = vps && background.data?.supportsGtd === true;
+  const supportsHybrid =
+    supportsGtd && background.data?.supportsHybrid === true;
   const supportsFixedShares =
     supportsGtd && background.data?.supportsFixedShares === true;
   const gtd = vps && local && automated && (gtdSelected || fixedShares);
+  const hybrid =
+    vps && local && automated && !fixedShares && !gtd && hybridSelected;
   const shownGtd = localActive ? !!backendPlan?.gtd : gtd;
-  const { late, error: entryError } = readEntry(entry, limits.limit, gtd);
+  const shownHybrid = localActive ? !!backendPlan?.hybrid : hybrid;
+  const previewGate = resolveEvGate(
+    evGate,
+    hybrid ? undefined : round?.version,
+  );
+  const { late, error: entryError } = readEntry(
+    entry,
+    limits.limit,
+    gtd,
+    hybrid,
+  );
   const plannedEntry = local && automated ? late : undefined;
   const compare = vps && local && automated && earlyCompare;
   const shownEntry = localActive ? backendPlan?.late : plannedEntry;
@@ -563,7 +593,9 @@ export default function Trading({
           limits.limit,
           plannedEntry,
           evGate,
-          ...(vps && local && automated ? [compare, gtd, shareSteps] : []),
+          ...(vps && local && automated
+            ? [compare, gtd, hybrid, shareSteps]
+            : []),
           mode,
           source,
           automated ? null : actual,
@@ -659,6 +691,9 @@ export default function Trading({
     (gtd && !supportsGtd
       ? "后台未确认支持限价挂单，请先检查 VPS 版本。"
       : "") ||
+    (hybrid && !supportsHybrid
+      ? "后台未确认支持智能混合路由，请先检查 VPS 版本。"
+      : "") ||
     (local && automated && entryError) ||
     (!logs.data || logs.isError ? "等待核验今日额度" : "");
   const signalIssue =
@@ -674,7 +709,36 @@ export default function Trading({
     try {
       // A GTD size preview depends only on the cap and market terms. Only
       // the VPS may choose a side and issue the actual live request.
-      if (gtd) {
+      if (hybrid) {
+        if (side && round && principal) {
+          const routed = routeLiveOrder(
+            round,
+            mode,
+            book,
+            now,
+            principal / 100,
+            limits.limit,
+            { evGate },
+          );
+          if (
+            routed.reason ||
+            !routed.decision ||
+            routed.decision.route === "skip"
+          ) {
+            bookIssue = routed.reason || "混合路由暂不满足提交条件";
+          } else if (routed.decision.route === "gtd") {
+            if (routed.decision.recommendedLimitPrice == null)
+              throw Error("未取得被动挂单限价");
+            const makerCap = Math.min(
+              limits.limit,
+              Math.round(routed.decision.recommendedLimitPrice * 10000),
+            );
+            preview = gtdSize(book, makerCap, principal);
+          } else {
+            plan = planOrder(book, now, side, limits, principal);
+          }
+        }
+      } else if (gtd) {
         if (principal && next) {
           preview = gtdSize(
             book,
@@ -744,7 +808,7 @@ export default function Trading({
             ? "后台准备已结束。请先核对并撤销原授权，再重新授权。"
             : quoteIssue);
   const intent: OrderIntent | null =
-    plan && side && !gtd && !fixedShares
+    plan && side && !gtd && !hybrid && !fixedShares
       ? {
           ...limits,
           ...(automated
@@ -1382,25 +1446,27 @@ export default function Trading({
         if (!launch) return;
         await work("正在启动" + runtimeName, async () => {
           try {
+            const confirmedPlan: LocalPlan = {
+              source,
+              mode,
+              stakes,
+              ...(shareSteps ? { shareSteps } : {}),
+              daily: limits.daily,
+              ...(total !== undefined ? { total } : {}),
+              limit: limits.limit,
+              ...(gtd ? { gtd: true as const } : {}),
+              ...(hybrid ? { hybrid: true as const } : {}),
+              ...(plannedEntry ? { late: plannedEntry } : {}),
+              ...(compare ? { earlyCompare: true as const } : {}),
+              ...(evGate ? { evGate } : {}),
+            };
             const reply = await localCommand({
               op: "start",
               ...launch,
               confirmed: true,
               continuous: true,
               cycleAfterEight: true,
-              plan: {
-                source,
-                mode,
-                stakes,
-                ...(shareSteps ? { shareSteps } : {}),
-                daily: limits.daily,
-                ...(total !== undefined ? { total } : {}),
-                limit: limits.limit,
-                ...(gtd ? { gtd: true as const } : {}),
-                ...(plannedEntry ? { late: plannedEntry } : {}),
-                ...(compare ? { earlyCompare: true as const } : {}),
-                ...(evGate ? { evGate } : {}),
-              },
+              plan: confirmedPlan,
               validUntil,
               step: sheet.step,
               revision: sheet.revision,
@@ -1408,22 +1474,9 @@ export default function Trading({
             if (reply.phase !== "running")
               throw Error("未能确认启动，请核对后台状态。");
             ticket.current = null;
-            if (
-              vps &&
-              (!reply.plan ||
-                !sameSizing(reply.plan, { stakes, shareSteps }) ||
-                !!reply.plan.gtd !== gtd ||
-                reply.plan.evGate?.enabled !== evGate?.enabled ||
-                reply.plan.evGate?.minNetEv !== evGate?.minNetEv ||
-                reply.plan.late?.min !== plannedEntry?.min ||
-                reply.plan.late?.until !== plannedEntry?.until)
-            )
+            if (vps && (!reply.plan || !samePlan(reply.plan, confirmedPlan)))
               throw Error(
-                "实盘任务已运行，档位、下单模式、净期望门槛或时段未确认。请核对 VPS 后台状态。",
-              );
-            if (vps && !!reply.plan?.earlyCompare !== compare)
-              throw Error(
-                "实盘任务已运行，极速开局模拟设置未确认。请核对 VPS 后台状态。",
+                "实盘任务已运行，暂时无法确认信号、档位、模式和风控设置。请核对 VPS 后台状态。",
               );
             setFeedback("");
           } finally {
@@ -1759,9 +1812,8 @@ export default function Trading({
               </div>
               <div>
                 <small>
-                  {!round || round.version === "2.0.0"
-                    ? `V2.0 · ${labels[mode]}`
-                    : `旧版 V3.2 · ${legacyLabels[mode]}`}
+                  {signalVersion(round)} ·{" "}
+                  {!round || round.version ? labels[mode] : legacyLabels[mode]}
                 </small>
                 <b>
                   <Side value={round?.picks[mode]?.side} />
@@ -1809,16 +1861,24 @@ export default function Trading({
                 ? "后台按已确认的开局信号执行，进度见开局诊断"
                 : signalIssue || "已取得本场实时方向"}
               。
-              {shownGtd
-                ? "第 2 秒起至第 55 秒前提交限价挂单，余单设为第 180 秒到期。"
-                : shownEntry
-                  ? "第 2 秒起按原限价尝试。" +
-                    entrySummary(
-                      shownEntry,
-                      backendPlan?.limit ?? limits.limit,
-                    ) +
-                    "。"
-                  : "只在开局后第 2 秒至第 55 秒前提交。"}
+              {shownHybrid
+                ? entrySummary(
+                    undefined,
+                    backendPlan?.limit ?? limits.limit,
+                    false,
+                    true,
+                    shownGate,
+                  ) + "。"
+                : shownGtd
+                  ? "第 2 秒起至第 55 秒前提交限价挂单，余单设为第 180 秒到期。"
+                  : shownEntry
+                    ? "第 2 秒起按原限价尝试。" +
+                      entrySummary(
+                        shownEntry,
+                        backendPlan?.limit ?? limits.limit,
+                      ) +
+                      "。"
+                    : "只在开局后第 2 秒至第 55 秒前提交。"}
               预参考与补录不参与交易。事件按 Chainlink BTC/USD 的 60
               秒时间加权均价结算，可能与信号源不同。
             </p>
@@ -2114,7 +2174,11 @@ export default function Trading({
                   执行设置
                 </h2>
                 <span className="pm-meta">
-                  {gtd ? "买入 · GTD" : "买入 · FOK"}
+                  {hybrid
+                    ? "买入 · 混合路由"
+                    : gtd
+                      ? "买入 · GTD"
+                      : "买入 · FOK"}
                 </span>
               </div>
               <div className="pm-tabs">
@@ -2283,9 +2347,13 @@ export default function Trading({
                     disabled={disabled}
                     onChange={setEntry}
                     gtd={gtd}
+                    hybrid={hybrid}
+                    evGate={shownGate}
                     fixedShares={fixedShares}
                     supportsGtd={supportsGtd}
+                    supportsHybrid={supportsHybrid}
                     onGtdChange={vps ? setGtdSelected : undefined}
+                    onHybridChange={vps ? setHybridSelected : undefined}
                   />
                   {vps && (
                     <EarlyOption
@@ -2354,10 +2422,10 @@ export default function Trading({
                   仅当 Gemini 复核通过时允许提交
                 </label>
               )}
-              <Line name="V2 每份扣费净期望">
-                {shownGate.enabled
-                  ? "≥ " + fmtPrice(shownGate.minNetEv / 10000)
-                  : "已关闭"}
+              <Line
+                name={hybrid ? "本场 FOK 每份扣费净期望" : "本场每份扣费净期望"}
+              >
+                {evThreshold(previewGate)}
               </Line>
               <Line name="今日已预留">
                 {logs.data ? money(logs.data.today) : "—"}
@@ -2366,9 +2434,15 @@ export default function Trading({
                 name={
                   fixedShares
                     ? "本笔挂单价 × 份数"
-                    : gtd
-                      ? "按当前盘口估算挂单"
-                      : "预计买入"
+                    : hybrid
+                      ? preview
+                        ? "路由预览 · 被动 GTD"
+                        : plan
+                          ? "路由预览 · FOK"
+                          : "路由预览"
+                      : gtd
+                        ? "按当前盘口估算挂单"
+                        : "预计买入"
                 }
               >
                 {preview
@@ -2380,13 +2454,13 @@ export default function Trading({
                     ? num(plan.estimate) + " 份"
                     : "—"}
               </Line>
-              {gtd && !quoteIssue && bookIssue && (
+              {(gtd || hybrid) && !quoteIssue && bookIssue && (
                 <p className="pm-meta pm-caution">
                   按本场规则估算，{bookIssue}。后台会在下次开局重新核验。
                 </p>
               )}
               <Line name="订单本金上限">
-                {gtd && principal
+                {(gtd || hybrid) && principal
                   ? money(principal)
                   : plan
                     ? "$" + num(plan.amount)
@@ -2397,7 +2471,7 @@ export default function Trading({
                   ? "每日上限包含费用预留。"
                   : "单笔上限包含费用余量。"}
                 本站按本次确认的日限额核对跨页面累计用量，平台不会强制执行此限额。
-                {gtd
+                {gtd || hybrid
                   ? "每场最多一单。未成交或仅部分成交也保留全额预留，"
                   : "每场最多一次，未全部即时成交则取消。失败、取消或结果未知也占用当日预留额度，"}
                 UTC+8 零点重置。
@@ -2664,6 +2738,9 @@ export default function Trading({
                 <Line name="买价上限">
                   {fmtPrice(manual?.price ?? limits.limit / 10000)}
                 </Line>
+                <Line name={hybrid ? "FOK 每份扣费净期望" : "每份扣费净期望"}>
+                  {evThreshold(manual ? previewGate : shownGate)}
+                </Line>
                 {manual ? (
                   <Line name="单笔 / 每日上限">
                     {money(limits.cost)} / {money(limits.daily)}
@@ -2705,12 +2782,23 @@ export default function Trading({
                       <>
                         {supportsGtd && (
                           <Line name="下单模式">
-                            {gtd ? "限价挂单 · GTD" : "原有模式 · FOK"}
+                            {hybrid
+                              ? "智能混合路由 · FOK/GTD"
+                              : gtd
+                                ? "限价挂单 · GTD"
+                                : "原有模式 · FOK"}
                           </Line>
                         )}
                         <Line name={plannedEntry ? "延长时段" : "下单时段"}>
-                          {entrySummary(plannedEntry, limits.limit, gtd)}
+                          {entrySummary(
+                            plannedEntry,
+                            limits.limit,
+                            gtd,
+                            hybrid,
+                            shownGate,
+                          )}
                         </Line>
+                        {hybrid && <HybridTerms evGate={shownGate} />}
                         {gtd && <GtdTerms fixedShares={fixedShares} />}
                         {vps && (
                           <Line name="极速开局模拟">
@@ -2760,7 +2848,7 @@ export default function Trading({
                 )}
                 <p>
                   只买入符合条件的 BTC 五分钟合约。资金可能全部损失。
-                  {gtd
+                  {gtd || hybrid
                     ? "已成交部分无法撤回。"
                     : "停止只阻止后续提交，不会撤回已经发出的请求。"}
                 </p>
@@ -2814,15 +2902,19 @@ export default function Trading({
                       ? sheet.previous
                         ? "核对旧授权并前往 OKX 签名"
                         : "前往 OKX 签名授权"
-                      : renewing
-                        ? gtd
-                          ? "确认恢复限价挂单实盘"
-                          : "确认恢复实盘"
-                        : gtd
-                          ? "确认启动限价挂单实盘"
-                          : local
-                            ? "启动持续后台实盘"
-                            : "启动自动实盘"}
+                      : hybrid
+                        ? renewing
+                          ? "确认恢复混合路由实盘"
+                          : "确认启动混合路由实盘"
+                        : renewing
+                          ? gtd
+                            ? "确认恢复限价挂单实盘"
+                            : "确认恢复实盘"
+                          : gtd
+                            ? "确认启动限价挂单实盘"
+                            : local
+                              ? "启动持续后台实盘"
+                              : "启动自动实盘"}
             </button>
             {manual && block && <p className="pm-hint">{block}</p>}
           </div>

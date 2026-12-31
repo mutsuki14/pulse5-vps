@@ -11,7 +11,7 @@ function fixture() {
     o: 100,
     h: 101,
     l: 99,
-    c: i % 2 ? 100 : 101,
+    c: i % 4 < 2 ? 100 : 101,
     v: 2,
   }));
   const current: Round = {

@@ -15,8 +15,10 @@ export type LocalPlan = {
   limit: number;
   late?: LateEntry;
   gtd?: true;
+  /** Optional Pulse5 v2.2 Hybrid FOK / short-TTL GTD Maker router (mutually exclusive with gtd/late/shareSteps). */
+  hybrid?: true;
   earlyCompare?: true;
-  /** Optional post-fee orderbook net-EV gate override. Defaults to enabled at 200 (2.00¢). */
+  /** Optional post-fee Bayesian orderbook net-EV gate override. Defaults to enabled at -50 (-0.50¢, Bayes45). */
   evGate?: EvGate;
 };
 export type LocalTicket = { address: string; token: string };
@@ -67,6 +69,7 @@ export type LocalCommand =
       confirmed: true;
       late?: LateEntry | null;
       gtd?: boolean;
+      hybrid?: boolean;
       // Echo the authorized ladder so an old amount-only tab cannot resume it.
       shareSteps?: number[];
       earlyCompare?: boolean;
@@ -162,6 +165,7 @@ export type PlanHold = {
 export type LocalState = {
   boundary?: BoundarySummary;
   supportsGtd?: true;
+  supportsHybrid?: true;
   supportsFixedShares?: true;
   supportsReconfigure?: true;
   planHold?: PlanHold;

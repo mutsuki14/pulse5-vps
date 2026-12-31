@@ -6,6 +6,7 @@ import {
   gtdSize,
   principalFor,
   resolveEvGate,
+  sameEvGate,
   validateBook,
   type Ledger,
   type Sequence,
@@ -60,11 +61,11 @@ export function samePlan(a: LocalPlan, b: LocalPlan) {
     a.total === b.total &&
     a.limit === b.limit &&
     !!a.gtd === !!b.gtd &&
+    !!a.hybrid === !!b.hybrid &&
     !!a.earlyCompare === !!b.earlyCompare &&
     a.late?.min === b.late?.min &&
     a.late?.until === b.late?.until &&
-    gateA.enabled === gateB.enabled &&
-    gateA.minNetEv === gateB.minNetEv
+    sameEvGate(gateA, gateB)
   );
 }
 

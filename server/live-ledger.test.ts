@@ -392,3 +392,162 @@ it("only claims a fixed share order against the matching authorized GTD ladder a
     rows: [{ shares: 10.01, resting: { state: "sending", shares: 10.01 } }],
   });
 });
+
+it("authorizes both FOK and passive GTD legs for a Hybrid plan and rejects unauthorized hybrid claims", async () => {
+  db.configureGtd(true);
+  const hybridPlan = {
+    hybrid: true as const,
+    stakes: Array(8).fill(500),
+    limit: 7600,
+    daily: 2000,
+  };
+  const baseOrder = {
+    ...valid,
+    account: "b".repeat(64),
+    step: 1,
+    revision: "",
+    stakes: hybridPlan.stakes,
+    limit: 7600,
+    daily: 2000,
+    assetId: "222",
+    automated: true,
+    requireAI: false,
+    cost: 526,
+  };
+  const passive = {
+    ...baseOrder,
+    hybrid: true,
+    gtd: true,
+    gtdUntil: t + 47,
+    price: 0.72,
+    shares: 6.94,
+    amount: 5,
+  };
+  const claim = (changes: object = {}) =>
+    liveLedger(db, "alice", { ...passive, ...changes }, t + 2, hybridPlan);
+  expect((await claim()).status).toBe(409);
+  expect(db.configureHybrid(true)).toBe(true);
+  for (const bad of [
+    { gtdUntil: undefined },
+    { gtdUntil: t + 48 },
+    { gtdUntil: t + 11 },
+    { gtdUntil: t + 20.1 },
+    { gtd: undefined },
+    { stakes: Array(8).fill(400) },
+    { daily: 2100 },
+    { amount: 4 },
+    { evGate: { enabled: false, minNetEv: -500 } },
+  ])
+    expect((await claim(bad)).ok).toBe(false);
+  expect(
+    (
+      await liveLedger(db, "alice", { ...passive, hybrid: undefined }, t + 2, {
+        ...hybridPlan,
+        hybrid: undefined,
+        gtd: true,
+      })
+    ).status,
+  ).toBe(409);
+  expect(await list()).toEqual({ rows: [], today: 0 });
+  // Reject hybrid flag without approved.hybrid
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        { ...baseOrder, hybrid: true, price: 0.6, shares: 8.33, amount: 5 },
+        t + 2,
+      )
+    ).ok,
+  ).toBe(false);
+  // Reject missing hybrid flag when approved.hybrid is set
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        { ...baseOrder, price: 0.6, shares: 8.33, amount: 5 },
+        t + 2,
+        hybridPlan,
+      )
+    ).ok,
+  ).toBe(false);
+  // Reject hybrid GTD leg with price exceeding cap
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        {
+          ...baseOrder,
+          hybrid: true,
+          gtd: true,
+          gtdUntil: t + 47,
+          price: 0.78,
+          shares: 6.41,
+          amount: 5,
+        },
+        t + 2,
+        hybridPlan,
+      )
+    ).ok,
+  ).toBe(false);
+  // Accept Hybrid passive GTD leg (at 0.72 <= 0.76 cap) and insert pulse_gtd row
+  const reserved = await claim();
+  expect(reserved.ok).toBe(true);
+  const { id } = await reserved.json();
+  expect(await list()).toMatchObject({
+    today: 526,
+    rows: [
+      {
+        t,
+        price: 0.72,
+        shares: 6.94,
+        resting: { state: "sending", shares: 6.94, until: t + 47 },
+      },
+    ],
+  });
+  // Existing slot still blocks another order until its outcome is known.
+  const t2 = t + 300;
+  expect(
+    (
+      await liveLedger(
+        db,
+        "alice",
+        {
+          ...baseOrder,
+          t: t2,
+          hybrid: true,
+          step: 1,
+          revision: "",
+          price: 0.6,
+          shares: 8.33,
+          amount: 5,
+          automated: true,
+        },
+        t2 + 2,
+        hybridPlan,
+      )
+    ).status,
+  ).toBe(409); // sequence still settling for slot t (proves sequenceGuard stays active!)
+  expect(
+    (await send({ op: "finish", id, status: "rejected" }, t + 48)).ok,
+  ).toBe(true);
+  const fok = {
+    ...baseOrder,
+    t: t2,
+    revision: id,
+    hybrid: true,
+    price: 0.76,
+    shares: 6.578947,
+    amount: 5,
+  };
+  expect((await liveLedger(db, "alice", fok, t2 + 2, hybridPlan)).ok).toBe(
+    true,
+  );
+  expect((await list(t2 + 2)).rows[0].resting).toBeUndefined();
+  expect(
+    (await db.prepare("SELECT claim_id, cancel_at FROM pulse_gtd").all())
+      .results,
+  ).toEqual([{ claim_id: id, cancel_at: t + 47 }]);
+});

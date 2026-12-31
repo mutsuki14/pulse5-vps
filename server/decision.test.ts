@@ -23,10 +23,10 @@ const answer = (choice = "support", confidence = 0.9, risk = 0.05) => ({
       choice,
       confidence,
       probabilities: Object.fromEntries(
-        ["support", "conflict", "uncertain"].map(key => [
+        ["support", "conflict", "uncertain"].map((key) => [
           key,
           key === choice ? confidence : (1 - confidence) / 2,
-        ])
+        ]),
       ),
     },
     high_risk: {
@@ -58,7 +58,7 @@ afterEach(() => {
 describe("Google Decisions API one-shot server adapter", () => {
   it.each(["", "   "])(
     "is unconfigured without a nonempty key and never sends a request",
-    async key => {
+    async (key) => {
       vi.stubEnv("GEMINI_API_KEY", key);
       expect(configured()).toBe(false);
       expect(await decide(opening())).toMatchObject({
@@ -66,7 +66,7 @@ describe("Google Decisions API one-shot server adapter", () => {
         confidence: null,
       });
       expect(fetchMock).not.toHaveBeenCalled();
-    }
+    },
   );
 
   it("uses the exact official REST contract, one request and two isolated typed questions", async () => {
@@ -85,7 +85,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/decisions"
+      "https://generativelanguage.googleapis.com/v1beta/decisions",
     );
     expect(options).toMatchObject({
       method: "POST",
@@ -142,7 +142,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     await decide(round);
     const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
     expect(Object.keys(JSON.parse(body.input)).sort()).toEqual(
-      ["direction", "z", "slow", "correction", "score", "features"].sort()
+      ["direction", "z", "slow", "correction", "score", "features"].sort(),
     );
     for (const forbidden of [
       "t",
@@ -170,7 +170,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     changed.picks.normal.side = 0;
     await decide(changed);
     expect(JSON.parse(fetchMock.mock.calls[1][1]?.body as string).input).toBe(
-      firstInput
+      firstInput,
     );
   });
 
@@ -180,7 +180,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     Object.assign(round.features, { toJSON: () => ({ future: "leak" }) });
     await decide(round);
     const sent = JSON.parse(
-      JSON.parse(fetchMock.mock.calls[0][1]?.body as string).input
+      JSON.parse(fetchMock.mock.calls[0][1]?.body as string).input,
     );
     expect(sent.features).toEqual(opening().features);
   });
@@ -203,6 +203,27 @@ describe("Google Decisions API one-shot server adapter", () => {
     );
   });
 
+  it.each(["2.1.0", "2.2.0"] as const)(
+    "supports %s ten-feature dual-head openings with the current feature specification",
+    async (version) => {
+      respond(answer());
+      const dualOpening: Opening = {
+        ...opening(),
+        version,
+        prob: 0.72,
+        score: 0.72,
+        features: Array.from({ length: 10 }, (_, i) => i / 10),
+      };
+      const result = await decide(dualOpening);
+      expect(result).toMatchObject({ status: "support", confidence: 0.9 });
+      const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+      expect(JSON.parse(body.input).features).toHaveLength(10);
+      expect(body.questions.direction.instructions).toContain(
+        "physics volatility-floor Z",
+      );
+    },
+  );
+
   it("derives original downward direction from z, without following a conflicting reverse signal", async () => {
     respond(answer("conflict"));
     const round = opening();
@@ -211,7 +232,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     expect(result.status).toBe("conflict");
     expect(
       JSON.parse(JSON.parse(fetchMock.mock.calls[0][1]?.body as string).input)
-        .direction
+        .direction,
     ).toBe(-1);
     expect(result).not.toHaveProperty("side");
   });
@@ -230,7 +251,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     async (choice, confidence, risk, status) => {
       respond(answer(choice as string, confidence as number, risk as number));
       expect(await decide(opening())).toMatchObject({ status, confidence });
-    }
+    },
   );
 
   it("preserves a real classification probability without pretending it is a win rate", async () => {
@@ -319,12 +340,12 @@ describe("Google Decisions API one-shot server adapter", () => {
         direction: { ...answer().answers.direction, refusal: "blocked" },
       },
     },
-  ])("malformed/refused upstream data fails closed: %#", async data => {
+  ])("malformed/refused upstream data fails closed: %#", async (data) => {
     respond(data);
     const result = await decide(opening());
     expect(result.status).toBe("error");
     expect(JSON.stringify(result)).not.toMatch(
-      /upstream-secret|blocked|SAFETY/
+      /upstream-secret|blocked|SAFETY/,
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -358,7 +379,7 @@ describe("Google Decisions API one-shot server adapter", () => {
     { features: Array(13).fill(1) },
     { features: Array(12).fill("1") },
     { features: new Array(12) },
-  ])("invalid opening is rejected locally: %#", async patch => {
+  ])("invalid opening is rejected locally: %#", async (patch) => {
     const result = await decide(Object.assign(opening(), patch) as Opening);
     expect(result).toMatchObject({ status: "error", confidence: null });
     expect(fetchMock).not.toHaveBeenCalled();
@@ -385,7 +406,7 @@ describe("Google Decisions API one-shot server adapter", () => {
 
   it.each(["network", "json"])(
     "%s failure is sanitized and never retried",
-    async failure => {
+    async (failure) => {
       const error = new Error("mock-test-key-not-a-secret upstream-private");
       if (failure === "network") fetchMock.mockRejectedValue(error);
       else
@@ -396,15 +417,15 @@ describe("Google Decisions API one-shot server adapter", () => {
       const result = await decide(opening());
       expect(result).toMatchObject({ status: "error", confidence: null });
       expect(JSON.stringify(result)).not.toMatch(
-        /mock-test-key|upstream-private/
+        /mock-test-key|upstream-private/,
       );
       expect(fetchMock).toHaveBeenCalledTimes(1);
-    }
+    },
   );
 
   it.each(["transport", "body"])(
     "four-second timeout bounds %s even if abort is ignored",
-    async stage => {
+    async (stage) => {
       vi.useFakeTimers();
       const never = new Promise<never>(() => {});
       if (stage === "transport") fetchMock.mockReturnValue(never);
@@ -425,7 +446,7 @@ describe("Google Decisions API one-shot server adapter", () => {
       expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
-    }
+    },
   );
 
   it("cleans the timeout after success", async () => {
@@ -459,7 +480,7 @@ describe("owner-initiated Decision 2 connection check", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, options] = fetchMock.mock.calls[0];
     expect(url).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/decisions"
+      "https://generativelanguage.googleapis.com/v1beta/decisions",
     );
     expect(options).toMatchObject({
       method: "POST",
@@ -477,7 +498,7 @@ describe("owner-initiated Decision 2 connection check", () => {
       color: { type: "choice" },
     });
     expect(options?.body).not.toMatch(
-      /test-key|BTC|features|opening|direction|high_risk/i
+      /test-key|BTC|features|opening|direction|high_risk/i,
     );
   });
   it("accepts any consistent choices without evaluating a trading signal", async () => {
@@ -511,7 +532,7 @@ describe("owner-initiated Decision 2 connection check", () => {
       expect(await testDecision("mock")).toBe(reason);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(json).not.toHaveBeenCalled();
-    }
+    },
   );
   it.each([
     null,
@@ -552,7 +573,7 @@ describe("owner-initiated Decision 2 connection check", () => {
         color: { ...result().answers.color, probabilities: undefined },
       },
     },
-  ])("fails closed on malformed answers %#", async data => {
+  ])("fails closed on malformed answers %#", async (data) => {
     respond(data);
     expect(await testDecision("mock")).toBe("response");
   });

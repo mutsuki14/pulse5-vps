@@ -13,6 +13,7 @@ type Claim = Omit<GtdCheck, "orderId"> & {
   id: string;
   orderId: string | null;
   candidate: string | null;
+  cancelAt: number | null;
   status: OrderRow["status"];
   phase: Resting["state"];
   filled: number;
@@ -54,6 +55,7 @@ export async function openGtd(
   t: number,
   publish: (snapshot: Resting) => void,
   signing?: { id: string; candidate: string },
+  untilSec?: number,
 ) {
   if (
     !accountDigest(account) ||
@@ -66,7 +68,8 @@ export async function openGtd(
   const stored = await db
     .prepare(
       `SELECT o.id,o.t,o.claimed,o.side,o.condition_id AS conditionId,
-    o.order_id AS orderId,o.status,o.price,o.shares,g.token AS assetId,g.candidate,g.phase,g.filled,g.paid
+    o.order_id AS orderId,o.status,o.price,o.shares,g.token AS assetId,g.candidate,g.phase,g.filled,g.paid,
+    ${db.configureHybrid?.(false) ? "g.cancel_at" : "NULL"} AS cancelAt
     FROM pulse_live_orders o JOIN pulse_gtd g ON o.id=g.claim_id
     WHERE o.owner=? AND o.account=? AND o.t=?`,
     )
@@ -93,6 +96,18 @@ export async function openGtd(
   )
     throw Error("限价挂单与账本不一致");
   const { id, claimed, side, conditionId, assetId, price, shares } = row;
+  // The passive deadline is fixed at reservation. A restart must never
+  // renew the TTL or silently replace it with the regular GTD deadline.
+  const until = row.cancelAt ?? t + 180;
+  if (
+    !Number.isSafeInteger(until) ||
+    until < t + 12 ||
+    until > t + 180 ||
+    until <= claimed ||
+    (signing && (untilSec ?? null) !== row.cancelAt) ||
+    (signing && seconds() >= until)
+  )
+    throw Error("挂单撤单时间与账本不一致或已到期");
   if (signing) {
     if (
       id !== signing.id ||
@@ -112,7 +127,6 @@ export async function openGtd(
     if (written.meta.changes !== 1) throw Error("未能记录挂单标识");
     row.candidate = signing.candidate;
   }
-  const until = t + 180;
   let expectedId = row.orderId ?? row.candidate;
   let snapshot: Resting = {
     t,

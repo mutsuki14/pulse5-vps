@@ -153,6 +153,18 @@ export function openDatabase(name = ":memory:") {
         )
         .get();
     },
+    // Only a confirmed hybrid plan may extend the optional GTD table.
+    // Older rows and ordinary GTD orders keep their original deadline.
+    configureHybrid(confirmed) {
+      const columns = db.prepare("PRAGMA table_info(pulse_gtd)").all();
+      const column = columns.find((c) => c.name === "cancel_at");
+      if (column) return column.type === "INTEGER" && !column.notnull;
+      if (confirmed !== true || !columns.length) return false;
+      db.exec(
+        "ALTER TABLE pulse_gtd ADD COLUMN cancel_at INTEGER CHECK(cancel_at IS NULL OR (typeof(cancel_at)='integer' AND cancel_at>0))",
+      );
+      return true;
+    },
     configureLateEntry: (confirmed) => configureLateEntry(db, confirmed),
     async batch(statements) {
       db.exec("BEGIN");

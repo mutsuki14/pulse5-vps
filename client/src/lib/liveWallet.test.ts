@@ -1877,6 +1877,27 @@ test("GTD acknowledgement mismatch requires an authenticated read before cancel"
   stop();
 });
 
+test.each([true, false])(
+  "keeps postOnly=%s on the wire only for passive GTD orders",
+  async (passive) => {
+    const { client, buy, data, stop } = await limitFixture();
+    try {
+      await client.buy(
+        {
+          ...buy,
+          gtd: { ...buy.gtd, ...(passive ? { postOnly: true as const } : {}) },
+        },
+        vi.fn(),
+      );
+      expect(data.posted).toHaveLength(1);
+      expect(data.posted[0].orderType).toBe("GTD");
+      expect(data.posted[0].postOnly ?? false).toBe(passive);
+    } finally {
+      stop();
+    }
+  },
+);
+
 test("V2 GTD transport signs a limit order in exact hundredths of shares even with no public ask", async () => {
   const { client, buy, data, stop } = await limitFixture();
   const market =

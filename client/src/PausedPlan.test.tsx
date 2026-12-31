@@ -336,7 +336,7 @@ it("keeps the draft through a hold and only blocks applying a real change", () =
 
 it("compares all options even when only the effective default is present", () => {
   expect(
-    samePlan(dollars, { ...dollars, evGate: { enabled: true, minNetEv: 200 } }),
+    samePlan(dollars, { ...dollars, evGate: { enabled: true, minNetEv: -50 } }),
   ).toBe(true);
   for (const patch of [
     { mode: "strict" },
@@ -349,6 +349,13 @@ it("compares all options even when only the effective default is present", () =>
     { late: { min: 3100, until: 120 } },
     { evGate: { enabled: false, minNetEv: 200 } },
     { evGate: { enabled: true, minNetEv: 310 } },
+    { hybrid: true },
+    { evGate: { enabled: true, minNetEv: -50, makerOffset: 300 } },
+    { evGate: { enabled: true, minNetEv: -50, makerTtlSec: 35 } },
+    { evGate: { enabled: true, minNetEv: -50, minMakerEv: 40 } },
+    { evGate: { enabled: true, minNetEv: -50, minMarketProb: 5500 } },
+    { evGate: { enabled: true, minNetEv: -50, maxDivergence: 1000 } },
+    { evGate: { enabled: true, minNetEv: -50, bayesianMktWeight: 0 } },
     { stakes: Array(8).fill(214) },
     { shareSteps: Array(8).fill(1000) },
   ] as const)
@@ -462,4 +469,38 @@ it("offers original-plan confirmation without dropping a held draft", () => {
   expect(phase).toBe(4);
   expect(html).toContain("核对方案");
   expect(html).not.toContain("确认继续使用");
+});
+
+it("keeps the confirmed hybrid plan and custom gate, and blocks an incompatible controller", () => {
+  const original: LocalPlan = {
+    ...dollars,
+    hybrid: true,
+    evGate: {
+      enabled: true,
+      minNetEv: 50,
+      makerOffset: 300,
+      makerTtlSec: 35,
+      minMakerEv: 25,
+    },
+  };
+  expect(form(original).view).toContain("请先确认后台支持智能混合路由");
+  const submit = vi.fn();
+  let step = 0;
+  function Editor() {
+    const view = PausedPlan({
+      state: { ...paused, supportsHybrid: true, plan: original },
+      original,
+      disabled: false,
+      cancel: vi.fn(),
+      submit,
+    });
+    if (step++ === 0) expect(click(view, "核对方案")).toBe(true);
+    else expect(click(view, "确认按原方案继续实盘")).toBe(true);
+    return view;
+  }
+  const result = renderToStaticMarkup(<Editor />);
+  expect(result).toContain("智能混合路由");
+  expect(result).toContain("卖一价减 3¢");
+  expect(result).toContain("35 秒后请求撤单");
+  expect(submit).toHaveBeenCalledExactlyOnceWith(original);
 });
