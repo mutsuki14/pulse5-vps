@@ -1,6 +1,7 @@
 import type { ReviewVenue, Source } from "./api";
 import type { Mode } from "./pulse";
 import type { LateEntry } from "./entry-window";
+import type { EvGate } from "./live-order";
 
 export type LocalPlan = {
   source: Source;
@@ -15,6 +16,8 @@ export type LocalPlan = {
   late?: LateEntry;
   gtd?: true;
   earlyCompare?: true;
+  /** Optional post-fee orderbook net-EV gate override. Defaults to enabled at 200 (2.00¢). */
+  evGate?: EvGate;
 };
 export type LocalTicket = { address: string; token: string };
 export type LocalStart = LocalTicket & {
@@ -58,6 +61,7 @@ export type LocalCommand =
       // Echo the authorized ladder so an old amount-only tab cannot resume it.
       shareSteps?: number[];
       earlyCompare?: boolean;
+      evGate?: EvGate | null;
     }
   | { op: "timeline"; t: number }
   | { op: "status"; compact?: boolean }

@@ -1,6 +1,6 @@
-import { nextPrior, opening } from "./engine";
+import { nextPriorState, opening } from "./engine";
 import { freshQuote } from "./api";
-import { type Bar, type Opening, type Quote, type Round, slot } from "./pulse";
+import { type Bar, type OpeningV2, type Quote, type Round, slot } from "./pulse";
 
 export const previewSeconds = 10;
 export function refreshingPreview(now: number) {
@@ -21,7 +21,7 @@ export function previewNext({
   bars: readonly Bar[];
   quote: Quote | null;
   current: Round | null;
-}): Pick<Opening, "t" | "picks"> | null {
+}): Pick<OpeningV2, "t" | "picks" | "prob"> | null {
   const t = slot(now) + 300;
   if (
     now < t - previewSeconds ||
@@ -59,11 +59,14 @@ export function previewNext({
   const l = Math.min(last.l, price);
   window[60] = { ...last, h, l, c: price };
   const end = (last.o + h + l + price) / 4;
-  const prior = nextPrior({
-    ...current,
-    end,
-    proxy: end >= current.anchor ? 1 : -1,
-  });
-  const result = opening(t, window, prior);
-  return result && { t, picks: result.picks };
+  const { prior, context } = nextPriorState(
+    {
+      ...current,
+      end,
+      proxy: end >= current.anchor ? 1 : -1,
+    },
+    t,
+  );
+  const result = opening(t, window, prior, context);
+  return result && { t, picks: result.picks, prob: result.prob };
 }

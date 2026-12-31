@@ -30,7 +30,7 @@ function fixture() {
     ai: null,
     source: "live",
   };
-  return { bars, current, now: t - 10, quote: { price: 106, t: t - 10 } };
+  return { bars, current, now: t - 10, quote: { price: 102, t: t - 10 } };
 }
 
 it("accelerates polling before display and stops at rollover", () => {
@@ -43,7 +43,7 @@ it("accelerates polling before display and stops at rollover", () => {
 it("only previews the adjacent round from ten seconds before rollover to the last second", () => {
   const input = fixture();
   expect(
-    previewNext({ ...input, now: t - 11, quote: { t: t - 11, price: 106 } }),
+    previewNext({ ...input, now: t - 11, quote: { t: t - 11, price: 102 } }),
   ).toBeNull();
   expect(previewNext(input)?.t).toBe(t);
   expect(previewNext({ ...input, now: t - 1 })?.t).toBe(t);
@@ -61,7 +61,7 @@ it("only previews the adjacent round from ten seconds before rollover to the las
   ).toBe(t);
 });
 
-it.each([106, 94, 100])(
+it.each([102, 98, 100])(
   "matches the next official calculation if the provisional close stays at %d",
   (price) => {
     const input = fixture();
@@ -75,7 +75,7 @@ it.each([106, 94, 100])(
     last.h = Math.max(price, last.h);
     last.l = Math.min(price, last.l);
     const { added } = derive(bars, [input.current], t + 2, t - 300);
-    expect(result).toEqual({ t, picks: added[0].picks });
+    expect(result).toEqual({ t, picks: added[0].picks, prob: added[0].prob });
     expect(result?.picks.strict.prior).toBe(price >= 100 ? 2 : 0);
     expect(result?.picks.normal.prior).toBe(price >= 100 ? 0 : 2);
     expect(result?.picks.base.prior).toBe(1);
@@ -87,9 +87,9 @@ it("can change as the last quote crosses the base direction threshold", () => {
   const input = fixture();
   input.quote.price = 100.5;
   expect(previewNext(input)?.picks.base.side).toBe(0);
-  input.quote.price = 100.8;
+  input.quote.price = 101.5;
   expect(previewNext(input)?.picks.base.side).toBe(1);
-  input.quote.price = 99.2;
+  input.quote.price = 98.5;
   expect(previewNext(input)?.picks.base.side).toBe(-1);
 });
 

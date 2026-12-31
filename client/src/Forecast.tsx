@@ -148,7 +148,12 @@ export function Forecast({
   const p = r?.picks[mode];
   const ai = r?.ai;
   const used = b?.review?.t === t ? b.review.venue : null;
-  const value = mode === "base" ? Math.abs(r?.z ?? 0) : r?.score;
+  const isV2 = r?.version === "2.0.0";
+  const value = isV2
+    ? (r?.prob ?? r?.score)
+    : mode === "base"
+      ? Math.abs(r?.z ?? 0)
+      : r?.score;
   const danger = venue
     ? (p?.prior ?? 0) >= 2
     : Math.max(b?.run ?? 0, p?.prior ?? 0, b?.aiRun ?? 0) >= 2;
@@ -226,10 +231,10 @@ export function Forecast({
           disabled={!r}
           onClick={() => r && openModal(r)}
         >
-          {mode === "base" ? "绝对 Z" : "筛选分"}{" "}
-          <b>{r ? num(value, 3) : "—"}</b>
+          {isV2 ? "模型概率" : mode === "base" ? "绝对 Z" : "筛选分"}{" "}
+          <b>{r ? (isV2 ? pct(value ?? 0, 1) : num(value, 3)) : "—"}</b>
           <i />
-          门槛 <b>{num(p?.need, 3)}</b>
+          门槛 <b>{isV2 ? pct(p?.need ?? 0, 1) : num(p?.need, 3)}</b>
           <ChevronRight size={14} />
         </button>
       </div>
@@ -241,7 +246,13 @@ export function Forecast({
         >
           <span>
             <Activity />
-            {r?.source === "backfill" ? "V3.2 补录开局" : "V3.2 开局"}
+            {!r || isV2
+              ? r?.source === "backfill"
+                ? "V2.0 补录开局"
+                : "V2.0 开局"
+              : r?.source === "backfill"
+                ? "V3.2 补录开局"
+                : "V3.2 开局"}
           </span>
           <Side value={p?.side} />
         </button>
@@ -284,7 +295,7 @@ export function Forecast({
       >
         {danger ? <ShieldAlert /> : <ShieldCheck />}{" "}
         {danger ? "连错警戒" : "当前连错"} ·{" "}
-        {venue ? venueLabel[venue] : `官方 ${b?.run ?? "—"} 次 /`} 代理{" "}
+        {venue ? venueLabel[venue] : `官方 ${b?.run ?? "—"} 次 /`} 开局前{" "}
         {p?.prior ?? "—"} 次 <ChevronRight />
       </button>
     </section>
@@ -337,7 +348,7 @@ export function Risk({
       </div>
       <div className="riskSelect">
         <button onClick={() => useAi(false)} className={!ai ? "sel" : ""}>
-          V3.2 原始
+          原始信号
         </button>
         <button onClick={() => useAi(true)} className={ai ? "sel" : ""}>
           AI 筛选
@@ -348,7 +359,7 @@ export function Risk({
         <div className="dangerText">
           {(run ?? 0) >= 2 ? `官方已连续错 ${run} 次。` : ""}
           {!ai && (prior ?? 0) >= 2
-            ? `代理连错 ${prior} 次，${mode === "base" ? "原精选门槛固定。" : "已使用最高门槛。"}`
+            ? `开局前已连错 ${prior} 次。`
             : ""}
           请勿追损。
         </div>

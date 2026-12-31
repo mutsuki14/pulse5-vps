@@ -24,8 +24,15 @@ afterEach(() => {
 function bars(): Bar[] {
   return Array.from({ length: 62 }, (_, i) => {
     const o = 50000 + (i % 9);
-    const c = o + (i === 60 ? 5 : 2);
-    return { t: t - (61 - i) * 60, o, h: c + 1, l: o - 2, c, v: 1 };
+    const c = o + (i === 60 ? 6 : 2);
+    return {
+      t: t - (61 - i) * 60,
+      o,
+      h: i === 60 ? c : c + 1,
+      l: o - 2,
+      c,
+      v: 1,
+    };
   });
 }
 function prior(anchor = 50000): Round {
@@ -253,4 +260,22 @@ it("closing a lagging sample cancels its optional retry", async () => {
   expect(await sample).toBeNull();
   await vi.advanceTimersByTimeAsync(5000);
   expect(request).toHaveBeenCalledOnce();
+});
+
+it("prefers official settlement over proxy when prior official outcome is already stored", async () => {
+  // Anchor 50008.25 makes proxy=+1 (hit), but official=-1 (miss -> prior=1 + same-dir bump -> normal abstains).
+  const prev = {
+    ...prior(50008.25),
+    official: { side: -1 as const, start: 50008.25, end: 50001 },
+  };
+  await save("coinbase", prev);
+  const data = bars();
+  const standard = derive(data, [prev], t + 2, t - 300).added[0];
+  expect(standard.picks.normal.side).toBe(0);
+  expect(standard.picks.normal.prior).toBe(1);
+  const engine = createEarlySignal(db, "coinbase", "normal", t);
+  await engine.prepare();
+  open();
+  request.mockResolvedValueOnce(payload("coinbase", data));
+  expect(await engine.sample()).toEqual({ venue: "coinbase", at: t, side: 0 });
 });

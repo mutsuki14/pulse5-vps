@@ -37,13 +37,14 @@ const primarySlot = first + sources.length * 300;
 // Distinct opening signals and quotes. Flat OHLC in the neutral case.
 function candles(venue) {
   const price = { kraken: 48_000, bitstamp: 49_000, gate: 51_000 }[venue];
-  const movement = { kraken: 6, bitstamp: -7, gate: -9 }[venue];
+  const movement = { kraken: 2, bitstamp: -2, gate: -2.5 }[venue];
   return Array.from({ length: 90 }, (_, i) => {
     const at = Math.floor(now / 60) * 60 - (89 - i) * 60;
     const c = price + ((at / 60) % 2);
-    const o = c - (at === t - 60 && !neutral ? movement : 0);
-    const h = Math.max(o, c) + 1,
-      l = Math.min(o, c) - 1;
+    const sig = at === t - 60 && !neutral;
+    const o = c - (sig ? movement : 0);
+    const h = Math.max(o, c) + (sig && movement > 0 ? 0 : 1),
+      l = Math.min(o, c) - (sig && movement < 0 ? 0 : 1);
     if (venue === "gate")
       return [at, c * 0.25, c, h, l, o, 0.25, at + 60 <= now].map(String);
     return venue === "kraken"

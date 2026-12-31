@@ -1367,7 +1367,9 @@ tbody tr:hover .more {
 }
 .levelrow {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: 0.65fr repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
   border-top: 1px solid var(--line);
   padding: 9px 0;
   font-size: 13px;
@@ -1375,6 +1377,11 @@ tbody tr:hover .more {
 }
 .levelrow > * + * {
   text-align: right;
+}
+@media (max-width: 450px) {
+  .levelrow {
+    font-size: 12px;
+  }
 }
 .aiCard {
   gap: 12px;

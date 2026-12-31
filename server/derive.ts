@@ -1,10 +1,10 @@
 import { type Bar, type Round, slot } from "../shared/pulse";
-import { opening, review, nextPrior } from "../shared/engine";
+import { opening, review, nextPriorState } from "../shared/engine";
 
 /** Existing openings are immutable even if an exchange later revises its candles. */
 export function derive(bars: Bar[], prior: Round[], now: number, from: number) {
-  const grid = new Map(bars.map(b => [b.t, b]));
-  const byTime = new Map(prior.map(r => [r.t, r]));
+  const grid = new Map(bars.map((b) => [b.t, b]));
+  const byTime = new Map(prior.map((r) => [r.t, r]));
   const added: Round[] = [],
     changed: Round[] = [];
   for (let t = from; t <= slot(now); t += 300) {
@@ -18,10 +18,11 @@ export function derive(bars: Bar[], prior: Round[], now: number, from: number) {
       r = { ...saved };
     } else {
       const past = Array.from({ length: 61 }, (_, i) =>
-        grid.get(t - 60 * (61 - i))
+        grid.get(t - 60 * (61 - i)),
       );
       if (!past.every((b): b is Bar => !!b)) continue;
-      const frozen = opening(t, past, nextPrior(prev || null));
+      const state = nextPriorState(prev || null, t);
+      const frozen = opening(t, past, state.prior, state.context);
       if (!frozen) continue;
       r = {
         ...frozen,
@@ -39,7 +40,7 @@ export function derive(bars: Bar[], prior: Round[], now: number, from: number) {
     if (
       now >= t + 302 &&
       !r.proxy &&
-      [0, 60, 120, 180, 240].every(k => grid.has(t + k))
+      [0, 60, 120, 180, 240].every((k) => grid.has(t + k))
     ) {
       const last = grid.get(t + 240)!;
       r.end = (last.o + last.h + last.l + last.c) / 4;

@@ -98,13 +98,14 @@ async function fixture(input, init) {
         return Response.json(
           Array.from({ length: 120 + Math.floor((now - t) / 60) }, (_, i) => {
             const o = 50000 + (i % 7);
-            // Large wick on the final closed minute produces a base Up signal.
+            const signalBar = i === 118;
+            // Clean bullish body on the final closed minute produces a v2.0 base Up signal.
             return [
               t - (119 - i) * 60,
               50000,
-              o + 1,
-              o + 2,
-              o - (i === 118 ? 70 : 1),
+              signalBar ? o + 10 : o + 1,
+              signalBar ? o + 10 : o + 2,
+              signalBar ? o - 2 : o - 1,
               o,
               1,
               i === 119 + Math.floor((now - t) / 60) ? "false" : "true",

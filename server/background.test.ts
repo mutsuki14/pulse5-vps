@@ -4499,3 +4499,141 @@ it("never releases a stake or dispatches on an early simulated win, even when di
   expect((await f.status()).phase).toBe("running");
   f.engine.stop();
 });
+
+it("enforces default 2¢ EV-Gate on v2.0 base rounds, retries when ask improves, and aborts on pre-reserve EV jump", async () => {
+  const v2BaseSignal = (tSlot = first, prob = 0.64) => ({
+    venue: "gate" as const,
+    round: {
+      t: tSlot,
+      version: "2.0.0" as const,
+      prob,
+      score: prob,
+      source: "live" as const,
+      picks: {
+        base: { side: 1 as const, prior: 0, need: 0.618, veto: null },
+        normal: { side: 0 as const, prior: 0, need: 0.672, veto: "low_prob" },
+        strict: { side: 0 as const, prior: 0, need: 0.714, veto: "low_prob" },
+      },
+      ai: null,
+    } as unknown as Round,
+  });
+  const bookAt = (nowSec: number, price: number): LiveMarket => {
+    const m = quote(nowSec);
+    m.up.asks = [{ price, size: 100 }];
+    m.down.asks = [{ price: 1 - price, size: 100 }];
+    return m;
+  };
+  let askPrice = 0.62; // prob 0.64 vs 0.62 + fee 0.01178 = 0.63178 => edge +0.82¢ < 2¢ (skip!)
+  const bookMock = vi.fn(async (nowSec: number) => bookAt(nowSec, askPrice));
+  const f = fixture("CA", runtimeFixture(), {
+    signal: vi.fn(async (_db, _src, _mode, nowSec) =>
+      v2BaseSignal(slot(nowSec), 0.64),
+    ),
+    book: bookMock,
+  });
+  await f.start({ mode: "base", limit: 7000 });
+  await advance(14);
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toHaveLength(0);
+  expect((await f.status()).message).toContain("EV-Gate");
+
+  // Book improves to 0.56 (edge ~ +6.77¢ >= 2¢) inside the same opening window => executes cleanly!
+  askPrice = 0.56;
+  await advance(10);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toMatchObject([
+    { t: first, status: "matched", side: 1, step: 1 },
+  ]);
+
+  // Next slot: first read looks good (0.56), but pre-reserve latestBook jumps to 0.63 => aborts BEFORE reserving!
+  let nextSlotReads = 0;
+  bookMock.mockImplementation(async (nowSec) => {
+    if (slot(nowSec) === first + 300) {
+      nextSlotReads++;
+      return bookAt(nowSec, nextSlotReads === 1 ? 0.56 : 0.63);
+    }
+    return bookAt(nowSec, 0.56);
+  });
+  official.mockResolvedValue(
+    new Map([[first, { side: 1, start: null, end: null }]]),
+  );
+  await advance(300);
+  expect(f.sent).toHaveBeenCalledOnce();
+  expect(await orders()).toHaveLength(1);
+  expect((await f.status()).message).toContain("EV-Gate");
+  f.engine.stop();
+});
+
+it("rechecks net edge inside the final FOK guard even when the price still fits the cap", async () => {
+  const f = fixture();
+  const current = signal();
+  current.round.version = "2.0.0";
+  current.round.prob = 0.72;
+  f.io.signal.mockResolvedValue(current);
+  f.io.book.mockImplementation(async (now) => ask(now, 0.56));
+  f.buy.mockImplementationOnce(async (_order, guard) => {
+    await guard();
+    // Still below 75¢, but 72¢ - 69¢ - 1.0695¢ no longer clears 2¢.
+    f.io.book.mockImplementationOnce(async (now) => ask(now, 0.69));
+    await guard();
+    return f.sent();
+  });
+  await f.start({ mode: "strict", limit: 7500 });
+  await advance(28);
+  expect(f.buy).toHaveBeenCalledOnce();
+  expect(f.sent).not.toHaveBeenCalled();
+  expect(await orders()).toMatchObject([
+    { t: first, status: "aborted", cost: 526 },
+  ]);
+  const state = await f.status();
+  expect(state).toMatchObject({ phase: "running", spent: 526 });
+  expect(state.message).toContain("EV-Gate");
+  f.engine.stop();
+});
+
+it("persists custom evGate settings across pause, resume and checkpoint recovery", async () => {
+  const store = runtimeFixture();
+  const f = fixture("CA", store);
+  const original = await f.start({
+    mode: "base",
+    limit: 7000,
+    evGate: { enabled: true, minNetEv: 400 },
+  });
+  expect((await f.status()).plan?.evGate).toEqual({
+    enabled: true,
+    minNetEv: 400,
+  });
+  expect(store.load()?.plan.evGate).toEqual({ enabled: true, minNetEv: 400 });
+  const pauseRes = await f.handle({
+    op: "pause",
+    session: (await f.status()).session!,
+  });
+  expect(pauseRes.status).toBe(200);
+  const paused = (await pauseRes.json()) as LocalState;
+  const resumeRes = await f.handle({
+    op: "resume",
+    session: paused.session!,
+    pausedAt: paused.pausedAt!,
+    confirmed: true,
+    late: extended().late,
+    evGate: { enabled: true, minNetEv: 300 },
+  });
+  expect(resumeRes.status).toBe(200);
+  const resumed = (await resumeRes.json()) as LocalState;
+  expect(resumed.plan?.evGate).toEqual({ enabled: true, minNetEv: 300 });
+  expect(store.load()?.plan.evGate).toEqual({ enabled: true, minNetEv: 300 });
+  // Adding a late window after a custom EV gate cannot change plan identity.
+  const pausedAgain = await (await f.handle(hold)).json();
+  f.client.refresh.mockRejectedValueOnce(new InvalidSession());
+  expect((await f.handle(go(pausedAgain))).status).toBe(409);
+  const ticket = await f.handle({ ...preparation, renew: true });
+  expect(ticket.status).toBe(200);
+  const renew = { ...original, ...(await ticket.json()), plan: resumed.plan };
+  expect(
+    (await f.handle({ ...renew, plan: { ...resumed.plan, evGate: undefined } }))
+      .status,
+  ).toBe(409);
+  expect((await f.handle(renew)).status).toBe(200);
+  expect(f.sent).not.toHaveBeenCalled();
+  f.engine.stop();
+});

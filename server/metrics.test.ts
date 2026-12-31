@@ -32,6 +32,24 @@ it("观望与还未确定的终局不是正确预测，长连错只计算一段"
   });
   expect(verdict(data[0], "strict", "original", "proxy")).toBe("hit");
 });
+it("Brier 只统计有有效预测概率的已判信号，旧版线性评分仍可计入胜负", () => {
+  const legacy = { ...r(1, -1), score: 0.91 };
+  expect(summarize([legacy], "strict")).toMatchObject({ n: 1, brier: null });
+  const stats = summarize(
+    [
+      legacy,
+      { ...r(1, 1), prob: 0.8 },
+      { ...r(1, -1), prob: 0.7 },
+      { ...r(0, 1), prob: 0.9 },
+      { ...r(1, 0), prob: 0.9 },
+      { ...r(1, -1), prob: NaN },
+      { ...r(1, 1), prob: 1.1 },
+    ],
+    "strict",
+  );
+  expect(stats).toMatchObject({ n: 5, hit: 2, miss: 3, pending: 1 });
+  expect(stats.brier).toBeCloseTo(((1 - 0.8) ** 2 + 0.7 ** 2) / 2);
+});
 it("独立 AI 过滤的正确结果不打断已保留提示的连错", () => {
   const data = [r(1, -1), r(1, -1), r(1, 1, false), r(1, -1)];
   expect(summarize(data, "strict", "ai")).toMatchObject({

@@ -16,7 +16,15 @@ import {
 } from "lucide-react";
 import { market } from "./lib/market";
 import { marketPair, quoteCurrency, venueLabel, type Venue } from "@shared/api";
-import { labels, names, levels, type Round, type Mode } from "@shared/pulse";
+import {
+  labels,
+  legacyNames,
+  modeRules,
+  names,
+  levels,
+  type Round,
+  type Mode,
+} from "@shared/pulse";
 import {
   verdict,
   signal,
@@ -215,7 +223,7 @@ export function HistoryView({ mode, setMode, openModal, now }: MainProps) {
                 go(0);
               }}
             >
-              V3.2 原始
+              原始信号
             </button>
             <button
               className={track === "ai" ? "chosen" : ""}
@@ -332,7 +340,7 @@ function StatsColumn({
     <section className="surface column">
       <h2>
         {ai ? <Sparkles className="purple" /> : <ShieldCheck />}
-        {ai ? "AI 筛选" : "V3.2 原始"}
+        {ai ? "AI 筛选" : "原始信号"}
       </h2>
       <div className="hits">
         <b className="mono">{pct(s.hit, s.n)}</b>
@@ -432,6 +440,7 @@ export function StatsView({ mode, setMode, openModal }: MainProps) {
               ? `${day(s.from)} ${clock(s.from)} 至 ${day(s.to)} ${clock(s.to)} 开局 · `
               : ""}
             {s.count} 场，含 {s.archived} 场历史回放和 {s.backfill} 场补录。
+            {s.archived > 0 ? "历史回放保留旧版信号，未用 2.0.0 重算。" : ""}
             {basis === "official"
               ? "仅统计官方已结算且有提示的场次。"
               : "代理按开局前及结束前一分钟 OHLC4 比较，不等于官方结算。"}
@@ -574,23 +583,41 @@ export function Detail({
         </>
       )}
       <h3>开局依据</h3>
-      <p>
-        开局前代理连错 {p.prior} 次。|Z| = {num(Math.abs(r.z), 4)}，原精选要求 ≥
-        0.230。
-        {mode !== "base"
-          ? `多因子分 ${num(r.score, 4)}，本场要求 ≥ ${num(p.need, 4)}。`
-          : ""}
-        分数不代表胜率。
-        {r.review
-          ? `独立复核 |Z| = ${num(Math.abs(r.review.z), 4)}，要求 ≥ 0.550。`
-          : ""}
-      </p>
+      {r.version === "2.0.0" ? (
+        <p>
+          Pulse5 v2.0.0（V2_Apex）开局前连错 {p.prior} 次。
+          {venue ? "按该来源的代理结果计数。" : "开局时优先用已到达的官方结果，缺失时用代理结果。"}
+          |Z|
+          = {num(Math.abs(r.z), 4)}
+          {typeof r.zHyb === "number"
+            ? `，混合波动 |Z_hyb| = ${num(Math.abs(r.zHyb), 4)}`
+            : ""}
+          ，模型估计命中概率 {pct(r.prob ?? r.score, 1)}，本场要求 ≥ {pct(p.need, 1)}
+          {p.veto ? `（拦截原因：${p.veto}）` : ""}。
+          {r.review
+            ? `首分钟复核的模型概率 ${r.review.prob != null ? pct(r.review.prob, 1) : "—"}（|Z| = ${num(Math.abs(r.review.z), 4)}，要求 ≥ 72.0%）。`
+            : ""}
+        </p>
+      ) : (
+        <p>
+          开局前代理连错 {p.prior} 次。|Z| = {num(Math.abs(r.z), 4)}，原精选要求
+          ≥ 0.230。
+          {mode !== "base"
+            ? `多因子分 ${num(r.score, 4)}，本场要求 ≥ ${num(p.need, 4)}。`
+            : ""}
+          分数不代表胜率。
+          {r.review
+            ? `独立复核 |Z| = ${num(Math.abs(r.review.z), 4)}，要求 ≥ 0.550。`
+            : ""}
+        </p>
+      )}
       <details>
-        <summary>查看全部 12 项开局特征</summary>
+        <summary>查看全部 {r.features.length} 项开局特征</summary>
         <div className="factorgrid">
           {r.features.map((f, i) => (
             <div key={i}>
-              {names[i]}
+              {(r.features.length === names.length ? names : legacyNames)[i] ??
+                `特征 ${i + 1}`}
               <b className="mono">{num(f, 4)}</b>
             </div>
           ))}
@@ -605,7 +632,7 @@ export function About({ mode }: { mode: Mode }) {
     <div className="details">
       <p>
         每整 5 分钟重新判断。正式开局只读取当前来源此前 61 根已收盘的
-        分钟线，不用本场价格预测开局。首分钟结束后，独立复核只加入该分钟收盘价。采集与网络会有延迟。
+        分钟线，不用本场价格预测开局。首分钟收盘后，新版复核会参考收盘价及其在当分钟高低价区间的位置。采集与网络会有延迟。
       </p>
       <h3>下一场预参考</h3>
       <p>
@@ -621,33 +648,41 @@ export function About({ mode }: { mode: Mode }) {
       <p>
         可手动或自动让 Gemini 复核当前来源的开局，所有来源每场合计一次。备用结果不计入预测记录和风险统计，也不触发通知。
       </p>
-      <h3>严选与增强的最低筛选分</h3>
+      <h3>V2.0 五级门槛 · 模型概率 / |Z|</h3>
       <div className="levelrow">
-        <span>代理连错</span>
-        <span>严选</span>
+        <span>连错</span>
+        <span>原精选</span>
         <span>增强</span>
+        <span>严选</span>
       </div>
-      {[0, 1, 2].map(i => (
+      {[0, 1, 2, 3, 4].map((i) => (
         <div className="levelrow" key={i}>
-          <b>{i === 2 ? "≥ 2" : i} 次</b>
-          <b className={mode === "strict" ? "up" : ""}>
-            {num(levels.strict[i], 4)}
+          <b>{i === 4 ? "≥ 4" : i} 次</b>
+          <b className={mode === "base" ? "up" : ""}>
+            {pct(levels.base[i], 1)} / {num(modeRules.base.zLevels[i], 2)}
           </b>
           <b className={mode === "normal" ? "up" : ""}>
-            {num(levels.normal[i], 4)}
+            {pct(levels.normal[i], 1)} / {num(modeRules.normal.zLevels[i], 2)}
+          </b>
+          <b className={mode === "strict" ? "up" : ""}>
+            {pct(levels.strict[i], 1)} / {num(modeRules.strict.zLevels[i], 2)}
           </b>
         </div>
       ))}
       <p>
-        各档先要求 |Z| ≥
-        0.23；原精选到此为止。增强、严选还要通过对应门槛。仪表位置为有符号的开局
-        Z（显示范围
-        ±0.8），文字为过筛后的原始判断。观望不会清零，行情断档会重新预热。
+        三种模式都使用 9 项开局特征。模型给出估计概率，实际命中率会有差异。
+        与上次失误同向时，原精选再提高 0.8 个百分点，增强和严选再提高 1 个百分点。
+        增强和严选连错两次及以上后跳过紧接的一场。方向冲突、|Z| 超过 1.20 或反向影线过长时观望。
+      </p>
+      <p>
+        新版实盘默认要求每份扣费后净期望至少 2¢（EV-Gate）。
+        信号筛选不会改写已确认的八档计划。失误后，下一档的金额或份数可能增加。
       </p>
       <h3>代理与官方结果为什么不同？</h3>
       <p>
-        图中开盘线取当前交易所本场第一分钟的开盘价。算法的代理起止点是边界前一分钟的开、高、低、收均价，决定下一场筛选门槛。官方结果以
-        Polymarket 已完结的合约胜方为准，不用代理代替。
+        官方结果以 Polymarket 合约结算为准。代理结果比较场次起止前一分钟各自的开高低收均价。
+        Coinbase 在开局时优先使用上一场已到达的官方结果，否则使用代理结果。
+        Gate.io、Kraken 和 Bitstamp 使用各自的代理结果。迟到的官方结果不会改写已冻结的开局。
       </p>
       <p>
         错两次的警戒不是停止计数，不能排除更长连错。历史结果仅供研究。实盘须单独授权，预测不保证收益。

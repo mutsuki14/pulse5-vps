@@ -1,9 +1,29 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { opening, review, nextPrior } from "../shared/engine";
-import { blank, modes } from "../shared/pulse";
-import type { Bar, Round, Opening, Direction } from "../shared/pulse";
+import {
+  evaluateGtdLimit,
+  evaluateOrderbook,
+  nextPrior,
+  nextPriorState,
+  opening,
+  polymarketTakerFee,
+  review,
+} from "../shared/engine";
+import {
+  blank,
+  defaultMode,
+  levels,
+  modeRules,
+  modes,
+} from "../shared/pulse";
+import type {
+  Bar,
+  Direction,
+  MarketSnapshot,
+  Opening,
+  Round,
+} from "../shared/pulse";
 
 const t = 1798300800;
 function fixture(): Bar[] {
@@ -15,6 +35,29 @@ function fixture(): Bar[] {
     l: 99 + i,
     v: 10 + i,
   }));
+}
+function cleanBullishBars(): Bar[] {
+  return Array.from({ length: 61 }, (_, i) => {
+    const o = 50_000 + (i % 7);
+    if (i === 60) {
+      return {
+        t: t - 60,
+        o,
+        h: o + 10,
+        l: o - 2,
+        c: o + 10,
+        v: 1,
+      };
+    }
+    return {
+      t: t - (61 - i) * 60,
+      o,
+      h: o + 2,
+      l: o - 1,
+      c: o + 1,
+      v: 1,
+    };
+  });
 }
 function completed(o: Opening): Round {
   return {
@@ -29,63 +72,253 @@ function completed(o: Opening): Round {
   };
 }
 function unitTests() {
+  assert.equal(defaultMode, "base");
   const bars = fixture();
   const snap = opening(t, bars, blank())!;
   assert(snap);
-  assert.equal(snap.features.length, 12);
+  assert.equal(snap.version, "2.0.0");
+  assert.equal(snap.features.length, 9);
   assert.equal(snap.slow, 1);
   assert.equal(snap.correction, 0.16);
   assert.equal(snap.anchor, 160.375);
-  assert.equal(snap.picks.base.need, 0.23);
+  assert.equal(snap.score, snap.prob);
+  assert(snap.prob > 0 && snap.prob < 1);
+  assert(snap.scaleHyb > 0 && Number.isFinite(snap.zHyb));
+  assert.equal(snap.picks.base.need, modeRules.base.pLevels[0]);
   assert.equal(opening(t, bars.slice(1), blank()), null);
   assert.equal(opening(t, [...bars, bars[60]], blank()), null);
   assert.equal(opening(t, [...bars].reverse(), blank()), null);
   assert.equal(opening(t + 60, bars, blank()), null);
-  const gap = bars.map(b => ({ ...b }));
+  const gap = bars.map((b) => ({ ...b }));
   gap[20].t -= 60;
   assert.equal(opening(t, gap, blank()), null);
-  const invalid = bars.map(b => ({ ...b }));
+  const invalid = bars.map((b) => ({ ...b }));
   invalid[20].c = NaN;
   assert.equal(opening(t, invalid, blank()), null);
   assert.equal(
     opening(
       t,
-      bars.map(b => ({ ...b, o: 100, c: 100, h: 100, l: 100 })),
-      blank()
+      bars.map((b) => ({ ...b, o: 100, c: 100, h: 100, l: 100 })),
+      blank(),
     ),
-    null
+    null,
   );
   const changedFirst: Bar = { t, o: 200, h: 201, l: 199, c: 200, v: 5 };
   assert.deepEqual(opening(t, bars, blank()), snap); // Future first bar is never an argument.
   const frozen = JSON.stringify(snap);
   const r = review(snap, changedFirst);
-  assert.equal(r.z, (200 - snap.anchor - snap.correction) / (2 * snap.slow));
+  assert.equal(
+    r.z,
+    (200 - snap.anchor - snap.correction) / (snap.scaleHyb * Math.sqrt(10 / 3)),
+  );
   assert.equal(r.side, 1);
+  assert(typeof r.prob === "number" && r.prob >= 0.72);
   assert.equal(JSON.stringify(snap), frozen);
   assert.throws(() => review(snap, { ...changedFirst, t: t + 60 }), RangeError);
-  for (const z of [0.55, -0.55, 0.54999, -0.54999, 0]) {
-    const fake = { ...snap, anchor: 100, correction: 0, slow: 1 };
-    const c = 100 + 2 * z;
-    const value = review(fake, { t, o: c, c, h: c + 1, l: c - 1, v: 0 });
-    assert.equal(
-      value.side,
-      Math.abs(value.z) >= 0.55 ? (value.z >= 0 ? 1 : -1) : 0
-    );
-  }
+  // Review fallback for legacy openings without scaleHyb still respects calibrated threshold.
+  const legacySnap: Opening = {
+    t,
+    anchor: 100,
+    z: 0.5,
+    slow: 1,
+    correction: 0,
+    score: 0.7,
+    features: Array(12).fill(0),
+    picks: snap.picks,
+  };
+  const flatReview = review(legacySnap, {
+    t,
+    o: 100,
+    h: 101,
+    l: 99,
+    c: 100,
+    v: 1,
+  });
+  assert.equal(flatReview.side, 0);
+  const strongReview = review(legacySnap, {
+    t,
+    o: 100,
+    h: 104,
+    l: 100,
+    c: 104,
+    v: 1,
+  });
+  assert.equal(strongReview.side, 1);
+
+  // Official-first streak transitions: official Chainlink settlement overrides proxy.
   assert.deepEqual(nextPrior(null), blank());
   const done = completed(snap);
   for (const mode of modes)
-    done.picks[mode] = { side: 0, prior: 2, need: 0.23 };
+    done.picks[mode] = { side: 0, prior: 2, need: levels[mode][2] };
   assert.deepEqual(nextPrior(done), { strict: 2, normal: 2, base: 2 });
   done.picks.strict.side = -1;
   done.picks.normal.side = 1;
   assert.deepEqual(nextPrior(done), { strict: 3, normal: 0, base: 2 });
   assert.deepEqual(nextPrior({ ...done, proxy: null }), blank());
   assert.deepEqual(nextPrior({ ...done, end: null }), blank());
+
+  // Proxy says +1 (normal hit), but official says -1 (normal miss, strict hit): official MUST win!
+  const conflictRound: Round = {
+    ...done,
+    proxy: 1,
+    official: { side: -1, start: 100, end: 99 },
+  };
+  assert.deepEqual(nextPrior(conflictRound), { strict: 0, normal: 3, base: 2 });
+  const nextState = nextPriorState(conflictRound, t + 300);
+  assert.deepEqual(nextState.prior, { strict: 0, normal: 3, base: 2 });
+  assert.equal(nextState.context.normal.lastMissDir, 1);
+  assert.equal(nextState.context.normal.lastMissAt, t);
+  assert.equal(nextState.context.strict.lastMissDir, 0);
+  assert.equal(nextState.context.strict.lastMissAt, null);
+  // Non-adjacent slot resets streak state cleanly.
+  assert.deepEqual(nextPriorState(conflictRound, t + 600).prior, blank());
+
+  // 5-level escalating thresholds (no cap at prior=2, no martingale loosening).
   const high = opening(t, bars, { strict: 9, normal: 9, base: 9 })!;
-  assert.equal(high.picks.strict.need, 1.112715599);
-  assert.equal(high.picks.normal.need, 0.811390341);
-  assert.equal(high.picks.base.need, 0.23);
+  assert.equal(high.picks.strict.need, modeRules.strict.pLevels[4]);
+  assert.equal(high.picks.normal.need, modeRules.normal.pLevels[4]);
+  assert.equal(high.picks.base.need, modeRules.base.pLevels[4]);
+  for (const mode of modes) {
+    const pLevels = modeRules[mode].pLevels;
+    for (let i = 1; i < pLevels.length; i++) {
+      assert(pLevels[i] > pLevels[i - 1]);
+    }
+  }
+
+  // Same-direction miss penalty, 2-loss short cooldown, and extreme_spike / opp_wick vetoes.
+  const bull = cleanBullishBars();
+  const bull0 = opening(t, bull, blank())!;
+  assert.equal(bull0.picks.base.side, 1);
+  assert.equal(bull0.picks.normal.side, 1);
+  assert.equal(bull0.picks.strict.side, 1);
+  const sameDir = opening(
+    t,
+    bull,
+    { strict: 1, normal: 1, base: 1 },
+    {
+      base: { prior: 1, lastMissDir: 1, lastMissAt: t - 300 },
+      normal: { prior: 1, lastMissDir: 1, lastMissAt: t - 300 },
+      strict: { prior: 1, lastMissDir: -1, lastMissAt: t - 300 },
+    },
+  )!;
+  assert.equal(
+    sameDir.picks.base.need,
+    modeRules.base.pLevels[1] + modeRules.base.sameDirBump,
+  );
+  assert.equal(
+    sameDir.picks.normal.need,
+    modeRules.normal.pLevels[1] + modeRules.normal.sameDirBump,
+  );
+  assert.equal(sameDir.picks.strict.need, modeRules.strict.pLevels[1]);
+  const cooled = opening(
+    t,
+    bull,
+    { strict: 2, normal: 2, base: 2 },
+    {
+      base: { prior: 2, lastMissDir: 1, lastMissAt: t - 300 },
+      normal: { prior: 2, lastMissDir: 1, lastMissAt: t - 300 },
+      strict: { prior: 2, lastMissDir: 1, lastMissAt: t - 300 },
+    },
+  )!;
+  assert.equal(cooled.picks.normal.side, 0);
+  assert.equal(cooled.picks.normal.veto, "cooldown");
+  assert.equal(cooled.picks.strict.side, 0);
+  assert.equal(cooled.picks.strict.veto, "cooldown");
+  assert.notEqual(cooled.picks.base.veto, "cooldown");
+
+  // Extreme spike veto (|z| > 1.20) & opposing rejection wick veto.
+  const spike = cleanBullishBars();
+  spike[60] = {
+    ...spike[60],
+    l: spike[60].o - 70,
+    c: spike[60].o + 1,
+    h: spike[60].o + 2,
+  };
+  const spiked = opening(t, spike, blank())!;
+  assert(Math.abs(spiked.z) > modeRules.base.maxZ);
+  assert.equal(spiked.picks.base.side, 0);
+  assert.equal(spiked.picks.base.veto, "extreme_spike");
+
+  // Bullish close above anchor with >50% opposing upper rejection wick hits opp_wick veto.
+  const wicked = cleanBullishBars();
+  wicked[60] = {
+    ...wicked[60],
+    o: wicked[60].o,
+    l: wicked[60].o - 2,
+    c: wicked[60].o + 10,
+    h: wicked[60].o + 22,
+  };
+  const wickRes = opening(t, wicked, blank())!;
+  assert(wickRes.oppWickRatio > modeRules.base.maxOppWick);
+  assert.equal(wickRes.picks.base.side, 0);
+  assert.equal(wickRes.picks.base.veto, "opp_wick");
+  assert.equal(wickRes.picks.strict.side, 0);
+
+  // Polymarket parabolic taker fee & sweep-VWAP EV-Gate evaluation.
+  assert.equal(polymarketTakerFee(0.5, 0.05), 0.0125);
+  assert.equal(polymarketTakerFee(0.6, 0.05), 0.012);
+  const market: MarketSnapshot = {
+    t,
+    now: t + 5,
+    minSize: 5,
+    tick: "0.01",
+    fee: { rate: 0.05, exponent: 1, takerOnly: true },
+    up: {
+      timestamp: t + 4,
+      bids: [{ price: 0.54, size: 100 }],
+      asks: [
+        { price: 0.55, size: 50 },
+        { price: 0.58, size: 200 },
+      ],
+    },
+    down: {
+      timestamp: t + 4,
+      bids: [{ price: 0.41, size: 100 }],
+      asks: [{ price: 0.45, size: 100 }],
+    },
+  };
+  const okEv = evaluateOrderbook(bull0, "base", market, {
+    stakeUsd: 100,
+    minEdge: 0.02,
+    maxBuyPrice: 0.78,
+  });
+  assert.equal(okEv.allowed, true);
+  assert.equal(okEv.reason, "ok");
+  assert(okEv.vwapAsk! > 0.55 && okEv.vwapAsk! < 0.58);
+  assert(okEv.netEdgeTaker! >= 0.02);
+
+  const overpriced: MarketSnapshot = {
+    ...market,
+    up: { ...market.up, asks: [{ price: 0.76, size: 200 }] },
+  };
+  const lowEv = evaluateOrderbook(bull0, "base", overpriced, {
+    stakeUsd: 100,
+    minEdge: 0.02,
+    maxBuyPrice: 0.78,
+  });
+  assert.equal(lowEv.allowed, false);
+  assert.equal(lowEv.reason, "insufficient_ev");
+
+  const emptyBook: MarketSnapshot = {
+    ...market,
+    up: { ...market.up, asks: [] },
+  };
+  assert.equal(
+    evaluateOrderbook(bull0, "base", emptyBook, { stakeUsd: 50 }).reason,
+    "empty_book",
+  );
+  // GTD resting limit still evaluates EV bound cleanly with empty asks.
+  const gtdOk = evaluateGtdLimit(bull0, "base", emptyBook, 0.55, {
+    stakeUsd: 50,
+    minEdge: 0.02,
+  });
+  assert.equal(gtdOk.allowed, true);
+  const gtdBad = evaluateGtdLimit(bull0, "base", emptyBook, 0.76, {
+    stakeUsd: 50,
+    minEdge: 0.02,
+  });
+  assert.equal(gtdBad.allowed, false);
+  assert.equal(gtdBad.reason, "insufficient_ev");
 }
 
 type Input = {
@@ -296,8 +529,8 @@ if (process.argv.includes("--archive")) {
   exportArchive(JSON.parse(text));
 } else {
   const { describe, it } = await import("vitest");
-  describe("V3.2 frozen pure engine", () => {
-    it("enforces causality, continuity, review and streak rules", unitTests);
+  describe("V2.0 (V2_Apex) frozen pure engine", () => {
+    it("enforces causality, continuity, review, official-first streaks and EV-Gate", unitTests);
     it("ships a well-formed, bounded, chronological 135-day archive", () => {
       const path = new URL("./archive.json.gz", import.meta.url);
       assert(existsSync(path), "Run python3 scripts/archive.py first");

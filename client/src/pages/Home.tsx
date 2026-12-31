@@ -43,7 +43,14 @@ import {
   type Pin,
 } from "@shared/selection";
 import "./sources.css";
-import { labels, slot, type Mode, type Round, seconds } from "@shared/pulse";
+import {
+  defaultMode,
+  labels,
+  slot,
+  type Mode,
+  type Round,
+  seconds,
+} from "@shared/pulse";
 import { previewNext, refreshingPreview } from "@shared/preview";
 import { Market } from "@/Market";
 import { GeminiSetup } from "@/GeminiSetup";
@@ -109,16 +116,17 @@ function notices(b: Board | undefined, mode: Mode, now: number) {
     b.current.picks[mode].prior >= 2
   ) {
     const prev = b.all[1];
+    const prevOutcome = prev?.official?.side ?? prev?.proxy;
     if (
       prev?.picks[mode].side &&
-      prev.proxy &&
-      prev.picks[mode].side !== prev.proxy
+      prevOutcome &&
+      prev.picks[mode].side !== prevOutcome
     )
       out.push({
         key: mode + b.current.t + "p",
         at: b.current.t,
         kind: 2,
-        text: `${label}代理已连错 ${b.current.picks[mode].prior} 次`,
+        text: `${label}已连错 ${b.current.picks[mode].prior} 次`,
       });
   }
   return out.sort((a, b) => b.at - a.at).slice(0, 30);
@@ -248,7 +256,7 @@ function AI({
 export default function Home() {
   const [path] = useLocation();
   const [armedWeb, setArmedWeb] = useState(false);
-  const [mode, setMode] = local<Mode>("mode", "strict");
+  const [mode, setMode] = local<Mode>("mode", defaultMode);
   const [modal, showModal] = useState<Modal>(() =>
     new URLSearchParams(window.location.search).get("gemini") === "1"
       ? "ai"
@@ -745,10 +753,10 @@ export default function Home() {
               </div>
               <p>
                 {mode === "strict"
-                  ? "信号最少，代理连错后进一步提高分数门槛。"
+                  ? "严选的概率和 |Z| 门槛最高。同向连错时加严，两错起暂停一场。"
                   : mode === "normal"
-                    ? "比严选保留更多方向，发生错误后逐级收紧。"
-                    : "只使用原始强度门槛 |Z| ≥ 0.23，不按连错调整。"}
+                    ? "增强按五级门槛平衡筛选强度与频次，两错起暂停一场。"
+                    : "原精选（默认）按连错次数逐级提高概率和 |Z| 门槛，同向时再加严。实盘默认要求每份扣费后净期望至少 2¢。"}
               </p>
               <div className="statline">
                 均线 MA7 / MA25

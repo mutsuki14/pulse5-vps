@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
 import type { LiveMarket } from "./live-market";
-import type { Direction, Round } from "./pulse";
+import { defaultMode, type Direction, type Round } from "./pulse";
+import { opening } from "./engine";
 import { defaultMinimum, validLateEntry } from "./entry-window";
 import {
   autoCost,
   badSizing,
   badStakes,
+  checkEvGate,
   checkIntent,
+  DEFAULT_MIN_NET_EV,
+  defaultEvGate,
+  evGateError,
   gtdSize,
+  OrderCondition,
   planOrder,
   principalFor,
   signalError,
+  validEvGate,
   type OrderIntent,
 } from "./live-order";
 
@@ -493,4 +500,165 @@ describe("GTD buy limit and slot guards", () => {
       ).toThrow();
     },
   );
+});
+
+describe("v2.0 default base mode & EV-Gate orderbook filter", () => {
+  function v2Round(probOverride?: number): Round {
+    const bars = Array.from({ length: 61 }, (_, i) => {
+      const o = 50_000 + (i % 7);
+      if (i === 60) {
+        return { t: t - 60, o, h: o + 10, l: o - 2, c: o + 10, v: 1 };
+      }
+      return {
+        t: t - (61 - i) * 60,
+        o,
+        h: o + 2,
+        l: o - 1,
+        c: o + 1,
+        v: 1,
+      };
+    });
+    const snap = opening(t, bars)!;
+    return {
+      ...snap,
+      ...(probOverride !== undefined
+        ? { prob: probOverride, score: probOverride }
+        : {}),
+      open: 50_010,
+      review: null,
+      proxy: null,
+      end: null,
+      official: null,
+      ai: null,
+      source: "live",
+    };
+  }
+
+  it("defaults to base mode and enabled 2¢ (200 bps) EV-Gate", () => {
+    expect(defaultMode).toBe("base");
+    expect(DEFAULT_MIN_NET_EV).toBe(200);
+    expect(defaultEvGate()).toEqual({ enabled: true, minNetEv: 200 });
+    expect(validEvGate({ enabled: true, minNetEv: 200 })).toBe(true);
+    expect(validEvGate({ enabled: false, minNetEv: 0 })).toBe(true);
+    expect(validEvGate({ enabled: true, minNetEv: 2500 })).toBe(true);
+    for (const bad of [
+      null,
+      undefined,
+      [],
+      {},
+      { enabled: "true", minNetEv: 200 },
+      { enabled: true, minNetEv: -1 },
+      { enabled: true, minNetEv: 2501 },
+      { enabled: true, minNetEv: 1.5 },
+      { enabled: true, minNetEv: NaN },
+    ]) {
+      expect(validEvGate(bad)).toBe(false);
+    }
+  });
+
+  it("passes positive post-fee EV and rejects overpriced or shallow books as retryable OrderCondition", () => {
+    const round = v2Round(0.65);
+    const m = market();
+    // Best ask 0.51 (4 shares = $2.04) + 0.52 (50 shares = $26) => VWAP ~ 0.517, fee ~ 0.0125 => edge ~ +12.0¢ >= 2¢
+    const pass = checkEvGate(round, "base", m, now, 10, 7000);
+    expect(pass?.allowed).toBe(true);
+    expect(pass?.netEdgeTaker).toBeGreaterThan(0.1);
+
+    // Ask at 0.625 + parabolic fee 0.0117 = 0.6367 => edge +1.33¢ < 2.00¢ => retryable OrderCondition
+    const overpriced = market();
+    overpriced.up.asks = [{ price: 0.625, size: 100 }];
+    expect(() =>
+      checkEvGate(round, "base", overpriced, now, 10, 7000),
+    ).toThrow(OrderCondition);
+    const diag = evGateError(round, "base", overpriced, now, 10, 7000);
+    expect(diag.retryable).toBe(true);
+    expect(diag.reason).toContain("EV-Gate");
+    expect(diag.evaluation?.reason).toBe("insufficient_ev");
+
+    // Shallow depth cannot cover $100 stake inside limit
+    const shallow = market();
+    shallow.up.asks = [{ price: 0.52, size: 20 }]; // $10.40 depth
+    expect(() => checkEvGate(round, "base", shallow, now, 100, 7000)).toThrow(
+      OrderCondition,
+    );
+
+    // Explicit opt-out bypasses EV-Gate; custom 15¢ threshold rejects even 0.52 ask
+    expect(
+      checkEvGate(round, "base", overpriced, now, 10, 7000, {
+        evGate: { enabled: false, minNetEv: 0 },
+      }),
+    ).toBeNull();
+    expect(() =>
+      checkEvGate(round, "base", m, now, 10, 7000, {
+        evGate: { enabled: true, minNetEv: 1500 },
+      }),
+    ).toThrow(OrderCondition);
+  });
+
+  it("weights fees by the shares taken from each ask, including partial fills", () => {
+    const m = market();
+    m.up.asks = [
+      { price: 0.4, size: 5 },
+      { price: 0.6, size: 30 },
+    ];
+    // $5 buys 5 shares from each level. Each costs 1.2¢ in fees.
+    const ev = checkEvGate(v2Round(0.65), "base", m, now, 5, 7000);
+    expect(ev?.vwapAsk).toBeCloseTo(0.5, 12);
+    expect(ev?.takerFeePerShare).toBeCloseTo(0.012, 12);
+    expect(ev?.netEdgeTaker).toBeCloseTo(0.138, 12);
+  });
+
+  it("requires known fee terms and a valid quote time on both order paths", () => {
+    const round = v2Round(0.65);
+    for (const gtd of [false, true]) {
+      const m = market();
+      const run = () => checkEvGate(round, "base", m, now, 5, 5500, { gtd });
+      Object.assign(m, { fee: undefined });
+      expect(run).toThrow(/费率/);
+      m.fee = market().fee;
+      m.up.timestamp = NaN;
+      expect(run).toThrow(/5 秒/);
+    }
+  });
+
+  it("enforces GTD resting limit EV bound even with empty asks and fails closed on stale/bad data", () => {
+    const round = v2Round(0.65);
+    const empty = market();
+    empty.up.asks = [];
+    // Limit 58¢ + fee 1.218¢ = 59.22¢ => edge +5.78¢ >= 2¢ => allowed
+    const ok = checkEvGate(round, "base", empty, now, 10, 5800, { gtd: true });
+    expect(ok?.allowed).toBe(true);
+    // Limit 63¢ + fee 1.166¢ = 64.17¢ => edge +0.83¢ < 2¢ => rejected
+    expect(() =>
+      checkEvGate(round, "base", empty, now, 10, 6300, { gtd: true }),
+    ).toThrow(OrderCondition);
+
+    // Stale book, unknown fee, and corrupted v2 prob fail closed (non-retryable Error)
+    const stale = market();
+    stale.up.timestamp = now - 6;
+    expect(() => checkEvGate(round, "base", stale, now, 10, 7000)).toThrow(
+      /5 秒/,
+    );
+    const noFee = { ...market(), fee: null };
+    expect(() => checkEvGate(round, "base", noFee, now, 10, 7000)).toThrow(
+      /费率/,
+    );
+    const badProb = { ...round, prob: NaN };
+    expect(() => checkEvGate(badProb, "base", market(), now, 10, 7000)).toThrow(
+      /校准胜率/,
+    );
+
+    // Legacy pre-v2 round without prob/version stays compatible only when evGate is omitted
+    const legacy = {
+      t,
+      source: "live",
+      picks: { base: { side: 1, prior: 0, need: 0.23 } },
+    } as unknown as Round;
+    expect(checkEvGate(legacy, "base", market(), now, 10, 7000)).toBeNull();
+    expect(() =>
+      checkEvGate(legacy, "base", market(), now, 10, 7000, {
+        evGate: { enabled: true, minNetEv: 200 },
+      }),
+    ).toThrow(/校准胜率/);
+  });
 });

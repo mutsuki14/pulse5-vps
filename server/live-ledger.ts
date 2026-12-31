@@ -3,6 +3,8 @@ import {
   badSizing,
   confirmsShareSteps,
   principalFor,
+  validEvGate,
+  type EvGate,
   type OrderRow,
 } from "../shared/live-order";
 import { isVenue } from "../shared/api";
@@ -65,6 +67,7 @@ export async function liveLedger(
     stakes?: number[];
     shareSteps?: number[];
     daily?: number;
+    evGate?: EvGate;
   },
 ): Promise<Response> {
   if (typeof owner !== "string" || !owner.trim())
@@ -200,7 +203,18 @@ export async function liveLedger(
     const { t, side, cost, daily, venue, mode, price, shares, conditionId } =
       request;
     // Only the background controller supplies the trusted plan separately.
-    // A posted order cannot widen its own entry window.
+    // A posted order cannot widen its own entry window or weaken the EV gate.
+    if (request.evGate !== undefined && !validEvGate(request.evGate))
+      return fail("EV-Gate 净期望门槛设置无效");
+    if (approved?.evGate !== undefined || request.evGate !== undefined) {
+      if (
+        !approved?.evGate ||
+        !validEvGate(request.evGate) ||
+        request.evGate.enabled !== approved.evGate.enabled ||
+        request.evGate.minNetEv !== approved.evGate.minNetEv
+      )
+        return fail("EV-Gate 设置与已确认任务不符", 409);
+    }
     const approvedLate = approved?.late;
     if (approvedLate !== undefined || request.late !== undefined) {
       const limit = request.limit;

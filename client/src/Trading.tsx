@@ -16,6 +16,8 @@ import { slot, labels, type Direction } from "@shared/pulse";
 import { reviewLabel, marketPair, type Source } from "@shared/api";
 import type { LiveBook } from "@shared/live-market";
 import {
+  evGateError,
+  resolveEvGate,
   isUncertainReceipt,
   gtdSize,
   planOrder,
@@ -528,6 +530,9 @@ export default function Trading({
     : "—";
   const stepsLabel = fixedShares ? "八笔份数合计" : "八笔本金合计";
   const backendPlan = localActive ? background.data?.plan : undefined;
+  // Only the saved task can supply a custom gate on renewal.
+  const evGate = renewingLocal ? background.data?.plan?.evGate : undefined;
+  const shownGate = resolveEvGate(localActive ? backendPlan?.evGate : evGate);
   const supportsGtd = vps && background.data?.supportsGtd === true;
   const supportsFixedShares =
     supportsGtd && background.data?.supportsFixedShares === true;
@@ -557,6 +562,7 @@ export default function Trading({
           limits.daily,
           limits.limit,
           plannedEntry,
+          evGate,
           ...(vps && local && automated ? [compare, gtd, shareSteps] : []),
           mode,
           source,
@@ -669,14 +675,44 @@ export default function Trading({
       // A GTD size preview depends only on the cap and market terms. Only
       // the VPS may choose a side and issue the actual live request.
       if (gtd) {
-        if (principal && next)
+        if (principal && next) {
           preview = gtdSize(
             book,
             limits.limit,
             principal,
             shareSteps?.[next - 1],
           );
-      } else if (side) plan = planOrder(book, now, side, limits, principal);
+          if (side && round) {
+            const ev = evGateError(
+              round,
+              mode,
+              book,
+              now,
+              shareSteps ? preview.shares * preview.price : principal / 100,
+              limits.limit,
+              { gtd: true, evGate },
+            );
+            if (ev.reason) bookIssue = ev.reason;
+          }
+        }
+      } else if (side) {
+        plan = planOrder(book, now, side, limits, principal);
+        if (round) {
+          const ev = evGateError(
+            round,
+            mode,
+            book,
+            now,
+            plan.amount,
+            limits.limit,
+            { evGate },
+          );
+          if (ev.reason) {
+            plan = null;
+            bookIssue = ev.reason;
+          }
+        }
+      }
     } catch (e) {
       bookIssue = note(e);
     }
@@ -1210,7 +1246,15 @@ export default function Trading({
     attempted.current = order.t;
     await work("复查并提交中", async () => {
       try {
-        const result = await execute(w, order, guard, geo.current);
+        const result = await execute(
+          w,
+          order,
+          guard,
+          geo.current,
+          undefined,
+          undefined,
+          round,
+        );
         const assumed = !!run && isUncertainReceipt(result.status);
         const text =
           (assumed
@@ -1355,6 +1399,7 @@ export default function Trading({
                 ...(gtd ? { gtd: true as const } : {}),
                 ...(plannedEntry ? { late: plannedEntry } : {}),
                 ...(compare ? { earlyCompare: true as const } : {}),
+                ...(evGate ? { evGate } : {}),
               },
               validUntil,
               step: sheet.step,
@@ -1368,11 +1413,13 @@ export default function Trading({
               (!reply.plan ||
                 !sameSizing(reply.plan, { stakes, shareSteps }) ||
                 !!reply.plan.gtd !== gtd ||
+                reply.plan.evGate?.enabled !== evGate?.enabled ||
+                reply.plan.evGate?.minNetEv !== evGate?.minNetEv ||
                 reply.plan.late?.min !== plannedEntry?.min ||
                 reply.plan.late?.until !== plannedEntry?.until)
             )
               throw Error(
-                "实盘任务已运行，档位、下单模式或时段未确认。请核对 VPS 后台状态。",
+                "实盘任务已运行，档位、下单模式、净期望门槛或时段未确认。请核对 VPS 后台状态。",
               );
             if (vps && !!reply.plan?.earlyCompare !== compare)
               throw Error(
@@ -1711,13 +1758,18 @@ export default function Trading({
                 <span>{marketPair(actual)}</span>
               </div>
               <div>
-                <small>V3.2 · {labels[mode]}</small>
+                <small>
+                  {!round || round.version === "2.0.0" ? "V2.0" : "V3.2"} ·{" "}
+                  {labels[mode]}
+                </small>
                 <b>
                   <Side value={round?.picks[mode]?.side} />
                 </b>
                 <span>
                   {round?.source === "live"
-                    ? "实时采集"
+                    ? round.prob != null
+                      ? "实时 · 模型估计 " + (round.prob * 100).toFixed(1) + "%"
+                      : "实时采集"
                     : round
                       ? "补录"
                       : "等待数据"}
@@ -2301,6 +2353,11 @@ export default function Trading({
                   仅当 Gemini 复核通过时允许提交
                 </label>
               )}
+              <Line name="V2 每份扣费净期望">
+                {shownGate.enabled
+                  ? "≥ " + fmtPrice(shownGate.minNetEv / 10000)
+                  : "已关闭"}
+              </Line>
               <Line name="今日已预留">
                 {logs.data ? money(logs.data.today) : "—"}
               </Line>

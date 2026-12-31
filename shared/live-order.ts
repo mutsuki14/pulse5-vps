@@ -6,7 +6,45 @@ import {
   validLateEntry,
   type LateEntry,
 } from "./entry-window";
-import { slot, type Mode, type Round, type Direction } from "./pulse";
+import {
+  evaluateGtdLimit,
+  evaluateOrderbook,
+  type OrderbookEvaluation,
+} from "./engine";
+import {
+  slot,
+  type Mode,
+  type Opening,
+  type Round,
+  type Direction,
+} from "./pulse";
+
+/** Default minimum post-fee net EV in ten-thousandths of $1 (200 = 2.00¢ = 0.02). */
+export const DEFAULT_MIN_NET_EV = 200;
+export const MAX_MIN_NET_EV = 2500;
+export type EvGate = {
+  enabled: boolean;
+  /** Minimum post-fee net edge in ten-thousandths of $1 (e.g. 200 = 2.00¢). */
+  minNetEv: number;
+};
+export const defaultEvGate = (): EvGate => ({
+  enabled: true,
+  minNetEv: DEFAULT_MIN_NET_EV,
+});
+export function validEvGate(value: unknown): value is EvGate {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const g = value as Record<string, unknown>;
+  return (
+    typeof g.enabled === "boolean" &&
+    typeof g.minNetEv === "number" &&
+    Number.isSafeInteger(g.minNetEv) &&
+    g.minNetEv >= 0 &&
+    g.minNetEv <= MAX_MIN_NET_EV
+  );
+}
+export function resolveEvGate(gate?: EvGate): EvGate {
+  return gate ?? defaultEvGate();
+}
 
 // Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
 export type Limits = { cost: number; daily: number; limit: number };
@@ -25,6 +63,7 @@ export type Sequence = {
 export type OrderIntent = Limits & {
   gtd?: true;
   late?: LateEntry;
+  evGate?: EvGate;
   account?: string;
   step?: number;
   revision?: string;
@@ -234,6 +273,177 @@ export function validateBook(m: LiveMarket | undefined, now: number) {
 // A price or depth change is safe to retry before the first claim.
 // Never confuse it with an invalid market identity or intent.
 export class OrderCondition extends Error {}
+
+const fmtCents = (dollars: number) =>
+  (Math.round(dollars * 10000) / 100).toFixed(2) + "¢";
+const fmtSignedCents = (dollars: number) =>
+  (dollars >= 0 ? "+" : "") + fmtCents(dollars);
+
+export type EvGateCheck = {
+  evaluation: OrderbookEvaluation | null;
+  reason: string;
+  retryable: boolean;
+};
+
+/**
+ * Evaluate Polymarket post-fee net EV & sweep depth against a v2.0.0 calibrated opening.
+ * - Enabled by default at minNetEv = 200 (2.00¢) for all v2.0.0 rounds.
+ * - Preserves backward compatibility with pre-v2 legacy rounds/fixtures only when
+ *   evGate is omitted AND the round has neither version "2.0.0" nor prob.
+ * - Fails closed when evGate is explicitly enabled or when a v2.0.0 round lacks valid prob.
+ */
+export function evGateError(
+  round: Opening | Round | null | undefined,
+  mode: Mode,
+  book: LiveMarket,
+  now: number,
+  stakeUsd: number,
+  limit: number,
+  options: { evGate?: EvGate; gtd?: boolean } = {},
+): EvGateCheck {
+  const gate = resolveEvGate(options.evGate);
+  if (!gate.enabled) return { evaluation: null, reason: "", retryable: false };
+  const hasV2Prob =
+    !!round &&
+    typeof round.prob === "number" &&
+    Number.isFinite(round.prob) &&
+    round.prob > 0 &&
+    round.prob < 1;
+  const isV2 = round?.version === "2.0.0" || round?.prob !== undefined;
+  if (!hasV2Prob) {
+    if (options.evGate?.enabled === true || isV2) {
+      return {
+        evaluation: null,
+        reason: "当前信号缺少校准胜率，无法通过 EV-Gate 核验",
+        retryable: false,
+      };
+    }
+    return { evaluation: null, reason: "", retryable: false };
+  }
+  const step = Math.round(Number(book.tick) * 10000);
+  const roundedLimit = step > 0 ? Math.floor(limit / step) * step : limit;
+  const maxBuyPrice = roundedLimit / 10000;
+  const minEdge = gate.minNetEv / 10000;
+  const market = { ...book, now };
+  const evaluation = options.gtd
+    ? evaluateGtdLimit(round, mode, market, maxBuyPrice, {
+        stakeUsd,
+        minEdge,
+        maxBookAgeSec: 5,
+      })
+    : evaluateOrderbook(round, mode, market, {
+        stakeUsd,
+        minEdge,
+        maxBuyPrice,
+        maxBookAgeSec: 5,
+      });
+  if (evaluation.allowed) {
+    return { evaluation, reason: "", retryable: false };
+  }
+  switch (evaluation.reason) {
+    case "insufficient_ev": {
+      const evText =
+        evaluation.netEdgeTaker !== null
+          ? fmtSignedCents(evaluation.netEdgeTaker)
+          : "—";
+      const probText = (evaluation.prob * 100).toFixed(1) + "%";
+      const priceText =
+        evaluation.vwapAsk !== null ? fmtCents(evaluation.vwapAsk) : "—";
+      const capText =
+        evaluation.recommendedMaxTakerPrice !== null
+          ? "，建议≤" + fmtCents(evaluation.recommendedMaxTakerPrice)
+          : "";
+      return {
+        evaluation,
+        reason:
+          "扣费净期望 " +
+          evText +
+          " 低于 EV-Gate 门槛 " +
+          fmtCents(minEdge) +
+          "（胜率 " +
+          probText +
+          "，均价 " +
+          priceText +
+          capText +
+          "）",
+        retryable: true,
+      };
+    }
+    case "insufficient_depth":
+      return {
+        evaluation,
+        reason: "限价内卖盘深度不足以覆盖本笔金额（EV-Gate）",
+        retryable: true,
+      };
+    case "price_above_max":
+      return {
+        evaluation,
+        reason: "最低卖价高于最高买价上限（EV-Gate）",
+        retryable: true,
+      };
+    case "empty_book":
+      return {
+        evaluation,
+        reason: "当前卖盘为空（EV-Gate）",
+        retryable: true,
+      };
+    case "stale_book":
+      return {
+        evaluation,
+        reason: "盘口超过 5 秒或时钟不同步，暂停下单（EV-Gate）",
+        retryable: false,
+      };
+    case "below_min_size":
+      return {
+        evaluation,
+        reason: "按卖盘均价折算不足市场最低份数（EV-Gate）",
+        retryable: false,
+      };
+    case "unknown_fee":
+      return {
+        evaluation,
+        reason: "未能核验当前场次费率，暂停下单（EV-Gate）",
+        retryable: false,
+      };
+    case "market_mismatch":
+      return {
+        evaluation,
+        reason: "盘口场次与信号不一致，暂停下单（EV-Gate）",
+        retryable: false,
+      };
+    default:
+      return {
+        evaluation,
+        reason: "EV-Gate 核验未通过（" + evaluation.reason + "）",
+        retryable: false,
+      };
+  }
+}
+
+export function checkEvGate(
+  round: Opening | Round | null | undefined,
+  mode: Mode,
+  book: LiveMarket,
+  now: number,
+  stakeUsd: number,
+  limit: number,
+  options: { evGate?: EvGate; gtd?: boolean } = {},
+): OrderbookEvaluation | null {
+  const checked = evGateError(
+    round,
+    mode,
+    book,
+    now,
+    stakeUsd,
+    limit,
+    options,
+  );
+  if (checked.reason) {
+    if (checked.retryable) throw new OrderCondition(checked.reason);
+    throw Error(checked.reason);
+  }
+  return checked.evaluation;
+}
 export function gtdSize(
   m: LiveMarket,
   limit: number,
@@ -379,6 +589,8 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
     (i.automated !== true || !validLateEntry(i.late, i.limit))
   )
     throw Error("延长时段仅适用于已确认的自动任务");
+  if (i.evGate !== undefined && !validEvGate(i.evGate))
+    throw Error("EV-Gate 净期望门槛设置无效");
   const until = i.late?.until ?? openingEnd;
   if (
     i.t !== m.t ||

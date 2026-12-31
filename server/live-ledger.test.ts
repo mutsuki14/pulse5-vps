@@ -27,6 +27,22 @@ const list = async (at = t + 2, owner = "alice") =>
 const reserveAt = (when: number, change: object = {}) =>
   send({ ...valid, t: when, ...change }, when + 2);
 
+it("allows an EV override only when it matches the separately approved plan", async () => {
+  const evGate = { enabled: true, minNetEv: 300 };
+  const approved = { limit: 5000, evGate };
+  const weakened = { enabled: false, minNetEv: 0 };
+  const post = (change: object) =>
+    liveLedger(db, "alice", { ...valid, ...change }, t + 2, approved);
+  expect((await send({ ...valid, evGate: weakened })).status).toBe(409);
+  expect((await post({})).status).toBe(409);
+  expect((await post({ evGate: weakened })).status).toBe(409);
+  expect((await post({ evGate: { ...evGate, minNetEv: 100 } })).status).toBe(
+    409,
+  );
+  expect(await list()).toEqual({ today: 0, rows: [] });
+  expect((await post({ evGate })).ok).toBe(true);
+});
+
 it("claims one owner/slot atomically across concurrent tabs, sources, modes and outcomes", async () => {
   const replies = await Promise.all(
     Array.from({ length: 10 }, (_, i) =>

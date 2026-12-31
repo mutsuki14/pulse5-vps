@@ -185,6 +185,24 @@ describe("Google Decisions API one-shot server adapter", () => {
     expect(sent.features).toEqual(opening().features);
   });
 
+  it("supports v2.0.0 nine-feature openings with accurate v2 feature specification", async () => {
+    respond(answer());
+    const v2Opening: Opening = {
+      ...opening(),
+      version: "2.0.0",
+      prob: 0.74,
+      score: 0.74,
+      features: Array.from({ length: 9 }, (_, i) => i / 10),
+    };
+    const result = await decide(v2Opening);
+    expect(result).toMatchObject({ status: "support", confidence: 0.9 });
+    const body = JSON.parse(fetchMock.mock.calls[0][1]?.body as string);
+    expect(JSON.parse(body.input).features).toHaveLength(9);
+    expect(body.questions.direction.instructions).toContain(
+      "hybrid GK+CC TWAP Z",
+    );
+  });
+
   it("derives original downward direction from z, without following a conflicting reverse signal", async () => {
     respond(answer("conflict"));
     const round = opening();

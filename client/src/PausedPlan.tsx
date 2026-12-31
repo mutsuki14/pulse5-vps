@@ -62,6 +62,7 @@ export function PausedPlan({
     ...(late ? { late } : {}),
     ...(gtd ? { gtd: true } : {}),
     ...(early ? { earlyCompare: true } : {}),
+    ...(original.evGate ? { evGate: { ...original.evGate } } : {}),
   };
   const issue =
     (fixed && !state.supportsFixedShares && "请先确认后台支持固定份额") ||

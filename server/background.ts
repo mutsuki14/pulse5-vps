@@ -3,7 +3,7 @@
 import { isAddress, zeroAddress, type Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import { freshQuote, isVenue, type ReviewVenue } from "../shared/api";
-import { modes, slot } from "../shared/pulse";
+import { modes, slot, type Round } from "../shared/pulse";
 import { openingEnd, validLateEntry } from "../shared/entry-window";
 import { runStats } from "./run-stats";
 import { RunHealth } from "./health";
@@ -21,6 +21,7 @@ import {
   autoCost,
   badLimits,
   badSizing,
+  checkEvGate,
   checkIntent,
   confirmsShareSteps,
   isUncertainReceipt,
@@ -29,6 +30,7 @@ import {
   principalFor,
   signalError,
   validateBook,
+  validEvGate,
   type Ledger,
   type OrderIntent,
 } from "../shared/live-order";
@@ -129,6 +131,7 @@ type Active = {
   priceWatch?: {
     t: number;
     side: 1 | -1;
+    round?: Round;
     after: number;
     ask?: number;
     fullAt: number;
@@ -156,6 +159,7 @@ function validPlan(p: LocalPlan) {
     (p.late === undefined || validLateEntry(p.late, p.limit)) &&
     (p.gtd === undefined || (p.gtd === true && p.late === undefined)) &&
     (p.earlyCompare === undefined || p.earlyCompare === true) &&
+    (p.evGate === undefined || validEvGate(p.evGate)) &&
     (p.total === undefined || !badSizing(p, p.total)) &&
     !badLimits({ cost: principalFor(p, 1), daily: p.daily, limit: p.limit })
   );
@@ -245,6 +249,9 @@ function copyPlan(p: LocalPlan): LocalPlan {
     ...(p.gtd ? { gtd: true as const } : {}),
     ...(p.earlyCompare ? { earlyCompare: true as const } : {}),
     ...(p.late ? { late: { min: p.late.min, until: p.late.until } } : {}),
+    ...(p.evGate
+      ? { evGate: { enabled: p.evGate.enabled, minNetEv: p.evGate.minNetEv } }
+      : {}),
   };
 }
 
@@ -1249,7 +1256,7 @@ export function createBackground(
       );
       return copyPlan(input.plan);
     }
-    // Ordinary resume only edits the entry window and comparison settings.
+    // Ordinary resume edits the entry window, comparison and EV settings.
     const plan = copyPlan(state.plan!);
     ensure(
       confirmsShareSteps(plan.shareSteps, input.shareSteps),
@@ -1284,8 +1291,17 @@ export function createBackground(
       );
       plan.late = { min: input.late.min, until: input.late.until };
     }
+    if (input.evGate === null) delete plan.evGate;
+    else if (input.evGate !== undefined) {
+      ensure(validEvGate(input.evGate), "请核对 EV-Gate 净期望门槛设置");
+      plan.evGate = {
+        enabled: input.evGate.enabled,
+        minNetEv: input.evGate.minNetEv,
+      };
+    }
     ensure(validPlan(plan), "限价挂单与延长下单不能同时启用，请核对设置");
-    return plan;
+    // Re-establish the same key order as start() for exact renewal checks.
+    return copyPlan(plan);
   }
   async function resume(input: ContinueCommand) {
     const s = session;
@@ -1836,9 +1852,10 @@ export function createBackground(
         if (sample) {
           const { value, ms, at } = sample;
           try {
-            planOrder(
+            const checkTime = seconds();
+            const quick = planOrder(
               value,
-              seconds(),
+              checkTime,
               prior.side,
               {
                 cost: autoCost(prior.principal, value),
@@ -1848,6 +1865,16 @@ export function createBackground(
               },
               prior.principal,
             );
+            if (prior.round)
+              checkEvGate(
+                prior.round,
+                p.mode,
+                value,
+                checkTime,
+                quick.amount,
+                p.limit,
+                { evGate: p.evGate },
+              );
           } catch (error) {
             if (error instanceof OrderCondition) {
               prior.ask = (prior.side === 1 ? value.up : value.down).asks[0]
@@ -2006,8 +2033,16 @@ export function createBackground(
       const shareUnits = p.shareSteps?.[seq.step - 1];
       entry.reason = "正在核验 Polymarket 盘口";
       if (s.priceWatch?.t !== t || s.priceWatch.side !== side)
-        s.priceWatch = { t, side, after: 0, fullAt: readStart, principal };
+        s.priceWatch = {
+          t,
+          side,
+          round,
+          after: 0,
+          fullAt: readStart,
+          principal,
+        };
       const watch = s.priceWatch;
+      watch.round = round;
       watch.fullAt = readStart;
       watch.principal = principal;
       watch.after = Date.now() + 500;
@@ -2076,7 +2111,19 @@ export function createBackground(
       };
       let plan;
       try {
-        plan = planOrder(book, seconds(), side, limits, principal, shareUnits);
+        const evaluatedAt = seconds();
+        plan = planOrder(
+          book,
+          evaluatedAt,
+          side,
+          limits,
+          principal,
+          shareUnits,
+        );
+        checkEvGate(round, p.mode, book, evaluatedAt, plan.amount, p.limit, {
+          evGate: p.evGate,
+          gtd: p.gtd,
+        });
       } catch (error) {
         healthy(s, "book");
         missed = undefined;
@@ -2084,12 +2131,13 @@ export function createBackground(
         entry.reason =
           error instanceof OrderCondition
             ? error.message
-            : "最小份数、金额或盘口条件未满足";
+            : "最小份数、金额、净期望或盘口条件未满足";
         set({ message: entry.reason });
         return;
       }
       const order: OrderIntent = {
         ...limits,
+        ...(p.evGate ? { evGate: p.evGate } : {}),
         t,
         venue,
         side,
@@ -2169,6 +2217,15 @@ export function createBackground(
             if (op === "reserve") {
               guard();
               if (p.late) checkIntent(order, latestBook, seconds());
+              checkEvGate(
+                round,
+                p.mode,
+                latestBook,
+                seconds(),
+                plan.amount,
+                p.limit,
+                { evGate: p.evGate, gtd: p.gtd },
+              );
               ensure(
                 p.total === undefined || state.spent + cost <= p.total,
                 totalMessage,
@@ -2198,6 +2255,15 @@ export function createBackground(
                 });
                 guard();
                 if (p.late) checkIntent(order, latestBook, seconds());
+                checkEvGate(
+                  round,
+                  p.mode,
+                  latestBook,
+                  seconds(),
+                  plan.amount,
+                  p.limit,
+                  { evGate: p.evGate, gtd: p.gtd },
+                );
                 hold = {
                   nonce,
                   account: s.account,
@@ -2333,6 +2399,7 @@ export function createBackground(
             });
           },
         },
+        round,
       );
       check(s);
       s.completed = t;

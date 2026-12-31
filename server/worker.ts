@@ -1,6 +1,7 @@
 import { loadLiveMarket, MarketError } from "./live-market";
 import { liveLedger } from "./live-ledger";
 import {
+  checkEvGate,
   checkIntent,
   signalError,
   type OrderIntent,
@@ -405,6 +406,7 @@ async function route(req: Request, env: Env, ctx: Context) {
         ![1, -1].includes(i.side) ||
         typeof i.automated !== "boolean" ||
         i.late !== undefined ||
+        i.evGate !== undefined ||
         typeof i.requireAI !== "boolean" ||
         (i.automated && i.requireAI) ||
         seconds() - i.t < 2 ||
@@ -432,9 +434,12 @@ async function route(req: Request, env: Env, ctx: Context) {
       );
       if (msg) return fail(msg, 409);
       try {
-        checkIntent(i, book, seconds());
+        const checkedAt = seconds();
+        checkIntent(i, book, checkedAt);
+        // A browser reservation has no independently confirmed override.
+        checkEvGate(opening, i.mode, book, checkedAt, i.amount, i.limit);
       } catch {
-        return fail("市场、报价或额度未通过核验", 409);
+        return fail("市场、报价、净期望或额度未通过核验", 409);
       }
     }
     return liveLedger(env.DB, owner, input, seconds());

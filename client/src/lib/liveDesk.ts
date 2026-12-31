@@ -1,7 +1,9 @@
 import { checkManagementSession } from "./managementSession";
 import { NetworkPause, checkedReads, isTransientStatus } from "./liveNetwork";
 import type { LiveMarket } from "../../../shared/live-market";
+import type { Opening } from "../../../shared/pulse";
 import {
+  checkEvGate,
   checkIntent,
   type Ledger,
   type OrderIntent,
@@ -165,6 +167,7 @@ export async function execute(
     dispatch(): void;
     beforeGtdPost?(id: string, candidate: string): Promise<void>;
   },
+  opening?: Opening | null,
 ) {
   if (
     i.gtd &&
@@ -204,7 +207,19 @@ export async function execute(
       checkIntent(i, book, book.now);
       throw new QuoteExpired("等待账户或地区核验时盘口已过期");
     }
-    checkIntent(i, book, checkTime(book));
+    const checkedAt = checkTime(book);
+    checkIntent(i, book, checkedAt);
+    // A later quote can still fit the price cap while failing the net edge.
+    // Recheck the same frozen opening on every wallet guard, including dispatch.
+    if (
+      opening &&
+      (opening.t !== i.t || opening.picks[i.mode]?.side !== i.side)
+    )
+      throw Error("场次或信号方向已变化，停止提交");
+    checkEvGate(opening, i.mode, book, checkedAt, i.amount, i.limit, {
+      evGate: i.evGate,
+      gtd: i.gtd,
+    });
   };
   localGuard();
   const [, market] = await checkedReads(

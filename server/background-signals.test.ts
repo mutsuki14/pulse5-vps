@@ -24,16 +24,20 @@ const t = 1_800_000_000;
 let now = t + 3;
 let db: ReturnType<typeof openDatabase>;
 
-// A large wick in the final closed minute makes the base direction unambiguous.
+// A clean directional body without opposing rejection wick or extreme spike produces an unambiguous v2.0 signal.
 function bars(sign = 1, current = slot(now)): Bar[] {
   return Array.from({ length: 120 }, (_, i) => {
     const o = 50_000 + (i % 7);
-    const wick = i === 118;
+    if (i === 118) {
+      return sign > 0
+        ? { t: current - 60, o, h: o + 10, l: o - 2, c: o + 10, v: 1 }
+        : { t: current - 60, o, h: o + 2, l: o - 10, c: o - 10, v: 1 };
+    }
     return {
       t: current - (119 - i) * 60,
       o,
-      h: o + (wick && sign < 0 ? 70 : 2),
-      l: o - (wick && sign > 0 ? 70 : 1),
+      h: o + 2,
+      l: o - 1,
       c: o + 1,
       v: 1,
     };

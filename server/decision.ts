@@ -262,24 +262,31 @@ export async function decide(
     if (!key) return finish("error");
     // Only frozen opening numbers. Do not spread/serialize round, picks, timestamps,
     // prices, modes, review, settlement, result, source or any unknown attached fields.
+    // Supports both v2.0.0 (9 orthogonal features) and legacy v1.12.0 (12 features).
+    const featureCount = Array.isArray(round?.features)
+      ? round.features.length
+      : -1;
     if (
       !round ||
       !finite(round.z) ||
       !finite(round.slow) ||
       !finite(round.correction) ||
       !finite(round.score) ||
-      !Array.isArray(round.features) ||
-      round.features.length !== 12
+      (featureCount !== 9 && featureCount !== 12)
     ) {
       return finish("error");
     }
     const features: number[] = [];
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < featureCount; i++) {
       const value = round.features[i];
       if (!finite(value)) return finish("error");
       features.push(value);
     }
     if (round.z === 0) return finish("uncertain");
+    const featureSpec =
+      featureCount === 9
+        ? "absolute Z (CC), hybrid GK+CC TWAP Z, log start deviation (bp), aligned candle body, opposing rejection wick ratio, log fast/ATR14 cleanliness, log relative volume, moving-average difference, one-hour momentum"
+        : "absolute Z, start deviation (bp), aligned candle body, close location, log relative volume, fast/slow volatility ratio, directional RSI, moving-average difference, Bollinger position, five-minute momentum, relative ATR, one-hour momentum";
     const input = JSON.stringify({
       direction: round.z > 0 ? 1 : -1,
       z: round.z,
@@ -295,7 +302,9 @@ export async function decide(
         direction: {
           type: "choice",
           instructions:
-            "Review only the supplied frozen BTC five-minute opening numbers. direction is the original upward (1) or downward (-1) direction from the sign of z. Evaluate directional evidence, not future outcomes or a win rate. features in order: absolute Z, start deviation (bp), aligned candle body, close location, log relative volume, fast/slow volatility ratio, directional RSI, moving-average difference, Bollinger position, five-minute momentum, relative ATR, one-hour momentum. Do not infer missing facts. Select uncertain if evidence is insufficient.",
+            "Review only the supplied frozen BTC five-minute opening numbers. direction is the original upward (1) or downward (-1) direction from the sign of z. Evaluate directional evidence, not future outcomes or a win rate. features in order: " +
+            featureSpec +
+            ". Do not infer missing facts. Select uncertain if evidence is insufficient.",
           criteria: {
             support:
               "The opening features clearly support the original direction.",

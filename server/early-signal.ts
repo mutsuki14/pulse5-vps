@@ -4,7 +4,7 @@ import {
   type Source,
   type Venue,
 } from "../shared/api";
-import { opening, priorForProxy } from "../shared/engine";
+import { opening, priorStateForOutcome } from "../shared/engine";
 import { modes, type Mode, type Round, type Signal } from "../shared/pulse";
 import type { D1 } from "./db";
 import { fetchBars, fetchReferenceBars } from "./feed";
@@ -59,8 +59,12 @@ async function previous(db: D1, venue: ReviewVenue, t: number) {
     return null;
   return {
     anchor: prev.anchor,
-    up: priorForProxy(prev, 1),
-    down: priorForProxy(prev, -1),
+    officialSide:
+      prev.official?.side === 1 || prev.official?.side === -1
+        ? prev.official.side
+        : null,
+    up: priorStateForOutcome(prev, 1),
+    down: priorStateForOutcome(prev, -1),
   };
 }
 
@@ -135,11 +139,9 @@ export function createEarlySignal(
       return null;
     const last = closed[60];
     const end = (last.o + last.h + last.l + last.c) / 4;
-    const candidate = opening(
-      t,
-      closed,
-      end >= branches.anchor ? branches.up : branches.down,
-    );
+    const outcome = branches.officialSide ?? (end >= branches.anchor ? 1 : -1);
+    const branch = outcome === 1 ? branches.up : branches.down;
+    const candidate = opening(t, closed, branch.prior, branch.context);
     if (!candidate || !allowed()) return null;
     return { venue, side: candidate.picks[mode].side, at: Date.now() / 1000 };
   }

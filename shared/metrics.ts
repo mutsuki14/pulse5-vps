@@ -9,7 +9,7 @@ export function verdict(
   r: Round,
   m: Mode,
   track: Track = "original",
-  basis: Basis = "official"
+  basis: Basis = "official",
 ): Outcome {
   const d = signal(r, m, track);
   if (!d) return "wait";
@@ -21,16 +21,21 @@ export function summarize(
   rows: Round[],
   mode: Mode,
   track: Track = "original",
-  basis: Basis = "official"
+  basis: Basis = "official",
 ) {
   let hit = 0,
     miss = 0,
     pending = 0,
     run = 0,
     maximum = 0,
+    doubles = 0,
     triples = 0,
+    quadruples = 0,
+    quintuples = 0,
     afterTwo = 0,
-    eligible = 0;
+    eligible = 0,
+    brierSum = 0,
+    brierN = 0;
   const sequence: boolean[] = [];
   const warnings: number[] = [];
   for (const r of rows) {
@@ -44,13 +49,23 @@ export function summarize(
       eligible++;
       if (result === "miss") afterTwo++;
     }
+    // Legacy scores are uncalibrated, even when they fall inside [0, 1].
+    const prob = r.prob;
+    if (typeof prob === "number" && prob >= 0 && prob <= 1) {
+      const y = result === "hit" ? 1 : 0;
+      brierSum += (y - prob) * (y - prob);
+      brierN++;
+    }
     if (result === "hit") {
       hit++;
       run = 0;
     } else {
       miss++;
       run++;
+      if (run === 2) doubles++;
       if (run === 3) triples++;
+      if (run === 4) quadruples++;
+      if (run === 5) quintuples++;
       if (run >= 2) warnings.push(r.t);
     }
     maximum = Math.max(maximum, run);
@@ -63,9 +78,13 @@ export function summarize(
     pending,
     run,
     maximum,
+    doubles,
     triples,
+    quadruples,
+    quintuples,
     afterTwo,
     eligible,
+    brier: brierN > 0 ? brierSum / brierN : null,
     sequence: sequence.slice(-20),
     warnings: warnings.slice(-10),
   };
@@ -79,7 +98,7 @@ export function listRows(
   filter: Filter,
   day: string,
   offset: number,
-  limit: number
+  limit: number,
 ) {
   const from = day ? Date.parse(day + "T00:00:00+08:00") / 1000 : 0;
   const items: Round[] = [];
