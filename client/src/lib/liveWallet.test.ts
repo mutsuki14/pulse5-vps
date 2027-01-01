@@ -1995,8 +1995,10 @@ test.each(["fok", "maker"])(
             }
           : {}),
       };
-      vi.setSystemTime((t - 4) * 1000);
+      vi.setSystemTime((t - 21) * 1000);
       await expect(client.buy(order, vi.fn())).rejects.toThrow();
+      vi.setSystemTime((t - 20) * 1000);
+      await expect(ownerWallet.buy(order, vi.fn())).rejects.toThrow();
       vi.setSystemTime((t - 2) * 1000);
       await expect(ownerWallet.buy(order, vi.fn())).rejects.toThrow();
       await expect(
