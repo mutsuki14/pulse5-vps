@@ -1,6 +1,7 @@
 import { OrderSide, OrderType, type SecureClient } from "@polymarket/client";
 import { fetchMarketInfo } from "@polymarket/client/actions";
 import { latestEntryEnd, openingEnd } from "../../../shared/entry-window";
+import { MAX_PREOPEN_LEAD_SEC } from "../../../shared/engine";
 import type { GtdCheck, GtdReport } from "../../../shared/gtd";
 
 const hash = /^0x[0-9a-f]{64}$/i;
@@ -40,7 +41,7 @@ export async function readGtd(
         t > 0 &&
         t % 300 === 0 &&
         Number.isSafeInteger(claimed) &&
-        claimed >= (expected.preOpen ? t - 3 : t + 2) &&
+        claimed >= (expected.preOpen ? t - MAX_PREOPEN_LEAD_SEC : t + 2) &&
         claimed < (expected.preOpen ? t : t + openingEnd) &&
         (side === 1 || side === -1) &&
         price < 1 &&

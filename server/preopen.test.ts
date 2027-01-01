@@ -1,18 +1,32 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  applyStreakDecay,
+  execPriorState,
+  mergeDualStreak,
+  opening,
   preOpenOpening,
+  reEvaluateOpeningPick,
   routePreOpenOrder,
   shouldSpotCancel,
 } from "../shared/engine";
 import {
   checkIntent,
+  defaultEvGate,
   defaultPreOpenPlan,
+  effectiveFallbackEvGate,
+  effectiveFallbackHybrid,
   planOrder,
+  resolvePreOpenPlan,
   routePreOpenLiveOrder,
   validPreOpenPlan,
   type OrderIntent,
 } from "../shared/live-order";
-import type { Bar, MarketSnapshot, SecBar } from "../shared/pulse";
+import type {
+  Bar,
+  ExecOrderOutcome,
+  MarketSnapshot,
+  SecBar,
+} from "../shared/pulse";
 import type { LiveMarket } from "../shared/live-market";
 import { createPreOpenFeed } from "./preopen-feed";
 import { openGtd } from "./gtd";
@@ -99,7 +113,7 @@ function makeBook(
   };
 }
 
-describe("Pulse5 v2.3 Pre-Open Hybrid (V2.3_PreOpenHybrid)", () => {
+describe("Pulse5 v2.4 Pre-Open Hybrid + ExecGuard (V2.4_ExecGuard)", () => {
   it("computes exact 1s running 60s-TWAP physics, variance factor, and 5-tier official anti-streak", () => {
     const prior60 = makePrior60(SLOT, 88000);
     const startPx = prior60[59].c;
@@ -107,7 +121,7 @@ describe("Pulse5 v2.3 Pre-Open Hybrid (V2.3_PreOpenHybrid)", () => {
     const secBars = makeSecBars(SLOT, 58, startPx, 85);
     const sig = preOpenOpening(SLOT, prior60, secBars, 0);
     expect(sig).not.toBeNull();
-    expect(sig!.version).toBe("2.3.0");
+    expect(sig!.version).toBe("2.4.0");
     expect(sig!.dSec).toBe(-2);
     expect(sig!.k).toBe(58);
     // Exact variance factor V(x) = 13/3 + x - x^2 + x^3/3 with x = 2/60
@@ -694,6 +708,325 @@ describe("Pulse5 v2.3 Pre-Open Hybrid (V2.3_PreOpenHybrid)", () => {
     } finally {
       db1.close();
       db2.close();
+    }
+  });
+
+  it("V2.4 applyStreakDecay steps down prior every 24 idle slots (2h) and prevents 24h starvation", () => {
+    const meta = { prior: 4, lastMissDir: 1 as const, lastMissAt: SLOT };
+    expect(applyStreakDecay(meta, SLOT + 300, 24)).toEqual(meta);
+    expect(applyStreakDecay(meta, SLOT + 23 * 300, 24).prior).toBe(4);
+    expect(applyStreakDecay(meta, SLOT + 24 * 300, 24)).toEqual({
+      prior: 3,
+      lastMissDir: 1,
+      lastMissAt: SLOT,
+    });
+    expect(applyStreakDecay(meta, SLOT + 72 * 300, 24).prior).toBe(1);
+    expect(applyStreakDecay(meta, SLOT + 96 * 300, 24)).toEqual({
+      prior: 0,
+      lastMissDir: 0,
+      lastMissAt: null,
+    });
+    expect(applyStreakDecay(meta, SLOT + 200 * 300, 0).prior).toBe(4);
+  });
+
+  it("V2.4 execPriorState tracks real executed orders with causal 2bp tie-guard and ignores aborted/future rows", () => {
+    const rows: ExecOrderOutcome[] = [
+      { t: SLOT - 900, side: 1, winner: -1, status: "matched" },
+      { t: SLOT - 600, side: 1, winner: 1, status: "aborted" },
+      { t: SLOT - 600, side: -1, winner: 1, status: "matched" },
+      { t: SLOT, side: 1, winner: 1, status: "matched" },
+    ];
+    const st = execPriorState(rows, SLOT, { decaySlots: 24 });
+    expect(st).toEqual({ prior: 2, lastMissDir: -1, lastMissAt: SLOT - 600 });
+
+    const withInFlight: ExecOrderOutcome[] = [
+      ...rows,
+      { t: SLOT - 300, side: 1, winner: null, status: "matched" },
+    ];
+    const stTie = execPriorState(withInFlight, SLOT, {
+      decaySlots: 24,
+      prevEst: {
+        t: SLOT - 300,
+        side: 1,
+        anchor: 88000,
+        twapKnown: 88008,
+      },
+    });
+    expect(stTie.prior).toBe(3);
+    expect(stTie.lastMissAt).toBe(SLOT - 300);
+
+    const stWin = execPriorState(withInFlight, SLOT, {
+      decaySlots: 24,
+      prevEst: {
+        t: SLOT - 300,
+        side: 1,
+        anchor: 88000,
+        twapKnown: 88044,
+      },
+    });
+    expect(stWin).toEqual({ prior: 0, lastMissDir: 0, lastMissAt: null });
+
+    expect(execPriorState(rows, SLOT + 90000, { decaySlots: 0 })).toEqual({
+      prior: 0,
+      lastMissDir: 0,
+      lastMissAt: null,
+    });
+  });
+
+  it("V2.4 mergeDualStreak and reEvaluateOpeningPick enforce stricter streak without mutating original Round", () => {
+    const spot = { prior: 1, lastMissDir: 1 as const, lastMissAt: SLOT - 600 };
+    const exec = { prior: 2, lastMissDir: -1 as const, lastMissAt: SLOT - 300 };
+    expect(mergeDualStreak(spot, exec)).toEqual({
+      prior: 2,
+      lastMissDir: -1,
+      lastMissAt: SLOT - 300,
+    });
+
+    const prior60 = makePrior60(SLOT, 88000);
+    const bar60: Bar = {
+      t: SLOT - 60,
+      o: prior60[59].c,
+      h: prior60[59].c + 32,
+      l: prior60[59].c - 2,
+      c: prior60[59].c + 30,
+      v: 25,
+    };
+    const snap = opening(
+      SLOT,
+      [...prior60, bar60],
+      { strict: 0, normal: 0, base: 2 },
+      { base: { prior: 2, lastMissDir: 1, lastMissAt: SLOT - 300 } },
+    )!;
+    expect(snap).not.toBeNull();
+    expect(snap.picks.base.side).toBe(0);
+    expect(snap.picks.base.veto).toBe("cooldown");
+
+    const unlocked = reEvaluateOpeningPick(snap, "base", {
+      prior: 0,
+      lastMissDir: 0,
+      lastMissAt: null,
+    });
+    expect(unlocked.picks.base.side).toBe(1);
+    expect(unlocked.picks.base.prior).toBe(0);
+    expect(snap.picks.base.side).toBe(0);
+  });
+
+  it("V2.4 effectiveFallbackEvGate & effectiveFallbackHybrid enforce V2.2-T1 FOK-only behind preOpen and stay backward compatible with v2.3 plans", () => {
+    const preDefault = defaultPreOpenPlan("route3b");
+    expect(preDefault.fallbackMinNetEv).toBe(0);
+    expect(preDefault.fallbackHybrid).toBe(false);
+    expect(preDefault.streakSource).toBe("exec");
+    expect(preDefault.execStreakDecaySlots).toBe(24);
+    expect(validPreOpenPlan(preDefault)).toBe(true);
+
+    const legacyV23 = { ...preDefault };
+    delete legacyV23.fallbackMinNetEv;
+    delete legacyV23.fallbackHybrid;
+    delete legacyV23.streakSource;
+    delete legacyV23.execStreakDecaySlots;
+    expect(validPreOpenPlan(legacyV23)).toBe(true);
+    expect(resolvePreOpenPlan(legacyV23).fallbackMinNetEv).toBe(0);
+    expect(resolvePreOpenPlan(legacyV23).fallbackHybrid).toBe(false);
+    expect(resolvePreOpenPlan(legacyV23).streakSource).toBe("exec");
+
+    expect(
+      effectiveFallbackHybrid({ hybrid: true, preOpen: preDefault }),
+    ).toBe(false);
+    expect(
+      effectiveFallbackEvGate({ evGate: defaultEvGate(), preOpen: preDefault })
+        ?.minNetEv,
+    ).toBe(0);
+
+    expect(effectiveFallbackHybrid({ hybrid: true })).toBe(true);
+    expect(effectiveFallbackEvGate({ evGate: defaultEvGate() })?.minNetEv).toBe(
+      -50,
+    );
+    expect(effectiveFallbackEvGate({})).toBeUndefined();
+  });
+
+  it("V2.4 liveLedger blocks post-open fb_gtd behind preOpen when fallbackHybrid is false", async () => {
+    const db = openDatabase(":memory:");
+    try {
+      expect(db.configureGtd(true)).toBe(true);
+      expect(db.configureHybrid(true)).toBe(true);
+      expect(db.configurePreOpen(true)).toBe(true);
+      const wallet = "0x2222222222222222222222222222222222222222";
+      const account = await walletTag(wallet);
+      const prePlan = defaultPreOpenPlan("route3b");
+      const book = makeBook(SLOT, SLOT + 3, 0.65, 0.67, 500);
+      const stakeCents = 10000;
+      const costCents = 10501;
+      const plan = planOrder(
+        book,
+        SLOT + 3,
+        1,
+        { cost: costCents, daily: 50000, limit: 6500, gtd: true },
+        stakeCents,
+      );
+      const resBlocked = await liveLedger(
+        db,
+        "owner2",
+        {
+          op: "reserve",
+          cost: costCents,
+          daily: 50000,
+          limit: 7600,
+          hybrid: true,
+          gtd: true,
+          gtdUntil: SLOT + 48,
+          t: SLOT,
+          venue: "coinbase",
+          mode: "base",
+          side: 1,
+          automated: true,
+          cycleAfterEight: true,
+          requireAI: false,
+          account,
+          step: 1,
+          revision: "",
+          stakes: Array(8).fill(stakeCents),
+          price: plan.price,
+          amount: plan.amount,
+          shares: plan.shares,
+          assetId: plan.assetId,
+          conditionId: plan.conditionId,
+          version: plan.version,
+          negRisk: plan.negRisk,
+        },
+        SLOT + 3,
+        {
+          limit: 7600,
+          hybrid: true,
+          preOpen: prePlan,
+          stakes: Array(8).fill(stakeCents),
+          daily: 50000,
+        },
+      );
+      expect(resBlocked.status).toBe(409);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("V2.4 early20s preset: leadSec in [1,20], time-decaying z/p & -5pp TWAP haircut, and t=-20s ledger/planOrder acceptance", async () => {
+    const e20 = defaultPreOpenPlan("early20s");
+    expect(e20.preset).toBe("early20s");
+    expect(e20.leadSec).toBe(20);
+    expect(e20.earlyMinFokEdge).toBe(0);
+    expect(e20.postCancelSilent).toBe(true);
+    expect(e20.fallbackHybrid).toBe(false);
+    expect(e20.streakSource).toBe("exec");
+    expect(validPreOpenPlan(e20)).toBe(true);
+    expect(validPreOpenPlan({ ...e20, leadSec: 1 })).toBe(true);
+    expect(validPreOpenPlan({ ...e20, leadSec: 20 })).toBe(true);
+    expect(validPreOpenPlan({ ...e20, leadSec: 21 })).toBe(false);
+    expect(validPreOpenPlan({ ...e20, leadSec: 0 })).toBe(false);
+
+    const prior60 = makePrior60(SLOT);
+    const startPx = prior60[59].c;
+    const modBars20 = makeSecBars(SLOT, 40, startPx, 28);
+    const modSig20 = preOpenOpening(SLOT, prior60, modBars20, 0, null, {
+      earlyDecay: true,
+    })!;
+    expect(modSig20.dSec).toBe(-20);
+    expect(modSig20.tau).toBe(20);
+    expect(modSig20.earlyDecayFrac).toBe(1);
+    expect(modSig20.prob).toBeCloseTo(
+      Math.max(0.5, modSig20.probRaw! - 0.05),
+      12,
+    );
+    expect(modSig20.pick.side).toBe(0);
+
+    const extBars15 = makeSecBars(SLOT, 45, startPx, 58);
+    const extSig15 = preOpenOpening(SLOT, prior60, extBars15, 0, null, {
+      earlyDecay: true,
+    })!;
+    expect(extSig15.dSec).toBe(-15);
+    expect(extSig15.pick.side).toBe(1);
+    const bookFok = makeBook(SLOT, SLOT - 15, 0.65, 0.66, 500);
+    expect(
+      routePreOpenOrder(extSig15, bookFok, {
+        preset: "early20s",
+        stakeUsd: 100,
+      }).route,
+    ).toBe("fok");
+    const bookTight = makeBook(SLOT, SLOT - 15, 0.68, 0.69, 500);
+    expect(
+      routePreOpenOrder(extSig15, bookTight, {
+        preset: "early20s",
+        stakeUsd: 100,
+      }).route,
+    ).toBe("gtd");
+    const bookHigh = makeBook(SLOT, SLOT - 15, 0.72, 0.73, 500);
+    const decGtd = routePreOpenOrder(extSig15, bookHigh, {
+      preset: "early20s",
+      stakeUsd: 100,
+    });
+    expect(decGtd.route).toBe("gtd");
+    expect(decGtd.postOnly).toBe(true);
+    expect(decGtd.recommendedLimitPrice).toBe(0.71);
+
+    const db = openDatabase(":memory:");
+    try {
+      expect(db.configureGtd(true)).toBe(true);
+      expect(db.configureHybrid(true)).toBe(true);
+      expect(db.configurePreOpen(true)).toBe(true);
+      const wallet = "0x3333333333333333333333333333333333333333";
+      const account = await walletTag(wallet);
+      const book20 = makeBook(SLOT, SLOT - 20, 0.72, 0.73, 500);
+      const stakeCents = 10000;
+      const costCents = 10501;
+      const plan = planOrder(
+        book20,
+        SLOT - 20,
+        1,
+        { cost: costCents, daily: 50000, limit: 7100, preOpen: true, gtd: true },
+        stakeCents,
+      );
+      const resOk = await liveLedger(
+        db,
+        "owner20",
+        {
+          op: "reserve",
+          cost: costCents,
+          daily: 50000,
+          limit: 7600,
+          preOpen: true,
+          preOpenPlan: e20,
+          gtd: true,
+          postOnly: true,
+          gtdUntil: SLOT + 20,
+          t: SLOT,
+          venue: "coinbase",
+          mode: "base",
+          side: 1,
+          automated: true,
+          cycleAfterEight: true,
+          requireAI: false,
+          account,
+          step: 1,
+          revision: "",
+          stakes: Array(8).fill(stakeCents),
+          price: plan.price,
+          amount: plan.amount,
+          shares: plan.shares,
+          assetId: plan.assetId,
+          conditionId: plan.conditionId,
+          version: plan.version,
+          negRisk: plan.negRisk,
+        },
+        SLOT - 20,
+        {
+          limit: 7600,
+          hybrid: true,
+          preOpen: e20,
+          stakes: Array(8).fill(stakeCents),
+          daily: 50000,
+        },
+      );
+      expect(resOk.status).toBe(200);
+    } finally {
+      db.close();
     }
   });
 });

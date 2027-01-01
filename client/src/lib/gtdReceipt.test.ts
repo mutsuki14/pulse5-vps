@@ -317,13 +317,19 @@ test("a linked trade for a different order is conflicting evidence even when the
 test("pre-open reads require a separate, strictly pre-open claim", async () => {
   const { run, queries, order, data } = await setup();
   expect((await run({ claimed: t - 2 })).state).toBe("review");
-  for (const claimed of [t - 4, t, t + 2])
+  for (const claimed of [t - 21, t, t + 2])
     expect((await run({ preOpen: true, claimed })).state).toBe("review");
   expect(queries).toHaveLength(0);
-  order.created_at = t - 2;
+  order.created_at = t - 20;
   order.status = "CANCELED";
   order.size_matched = "0";
   data.pages = [[]];
+  expect(await run({ preOpen: true, claimed: t - 20 })).toEqual({
+    state: "closed",
+    filled: 0,
+    paid: 0,
+  });
+  order.created_at = t - 2;
   expect(await run({ preOpen: true, claimed: t - 2 })).toEqual({
     state: "closed",
     filled: 0,

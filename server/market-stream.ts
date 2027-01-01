@@ -5,6 +5,7 @@ import {
   MarketError,
 } from "./live-market";
 import { slot } from "../shared/pulse";
+import { MAX_PREOPEN_LEAD_SEC } from "../shared/engine";
 import { latestEntryEnd } from "../shared/entry-window";
 
 const url = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
@@ -266,7 +267,12 @@ function subscribe(
         const upAsk = best(up),
           downAsk = best(down);
         if (at < t) {
-          if (changed && onPreOpenChange && at >= t - 15 && socket === ws) {
+          if (
+            changed &&
+            onPreOpenChange &&
+            at >= t - (MAX_PREOPEN_LEAD_SEC + 2) &&
+            socket === ws
+          ) {
             try {
               onPreOpenChange(t, upAsk, downAsk);
             } catch {

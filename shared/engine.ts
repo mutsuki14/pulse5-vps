@@ -3,6 +3,7 @@ import type {
   Bar,
   ByMode,
   Direction,
+  ExecOrderOutcome,
   MarketSnapshot,
   Mode,
   Opening,
@@ -17,15 +18,23 @@ import type {
   Signal,
   StreakContext,
   StreakMeta,
+  StreakSource,
 } from "./pulse";
 
 /**
- * Pulse5 v2.3.0 (V2.3_PreOpenHybrid) frozen signal parameters:
+ * Pulse5 v2.4.0 (V2.4_ExecGuard) frozen signal parameters:
  * - Post-open engine: V2.2_BayesRouter dual-head spot model + Bayes45 + FOK/45s GTD hybrid.
- * - Pre-open engine (Route-3b @ t=-2s / Route-1a @ t=-3s): exact 1s running 60s-TWAP
- *   physics mu(u)=(k/60)*(S(u)-TWAP_known), V(x)=13/3+x-x^2+x^3/3, 29,063-round Dev
- *   calibrated 3-parameter monotone logistic, Bayes45 joint posterior, <=70c FOK/FAK
- *   + (70c,76c] PostOnly -2c Maker with 2bp SpotCancel and t+20s active TTL.
+ * - Pre-open engine (Route-3b @ t=-2s / Route-1a @ t=-3s / early20s @ t=-20s..-1s):
+ *   exact 1s running 60s-TWAP physics mu(u)=(k/60)*(S(u)-TWAP_known),
+ *   V(x)=13/3+x-x^2+x^3/3, 29,063-round Dev calibrated 3-parameter monotone logistic,
+ *   Bayes45 joint posterior, <=70c FOK/FAK + (70c,76c] PostOnly -2c Maker with 2bp
+ *   SpotCancel and t+20s active TTL.
+ * - V2.4_ExecGuard upgrades (29.16-day / 8,398-round end-to-end empirical audit):
+ *   1) High-purity FOK-only post-open fallback behind preOpen (V2.2-T1: minNetEv=0c,
+ *      no toxic 45s fb_gtd fallback);
+ *   2) Execution-aware anti-streak state machine (execPriorState + 2h / 24-slot idle
+ *      decay) preventing untraded >76c spot winners from falsely wiping real loss streaks
+ *      while preventing 24h starvation.
  * Zero lookahead: opening() uses strictly [t-3660, t); preOpenOpening() uses strictly
  * [t-3660, t-60) 1m bars + [t-60, t+dSec) 1s bars.
  */
@@ -91,7 +100,13 @@ export const preOpenCoef = [
 ] as const;
 
 export const DEFAULT_PREOPEN_LEAD_SEC = 2;
-export const MAX_PREOPEN_LEAD_SEC = 3;
+export const MAX_PREOPEN_LEAD_SEC = 20;
+export const DEFAULT_EARLY20S_LEAD_SEC = 20;
+export const DEFAULT_EARLY20S_Z_EXTRA = 0.35;
+export const DEFAULT_EARLY20S_P_EXTRA = 0.06;
+export const DEFAULT_EARLY20S_P_HAIRCUT = 0.05;
+export const DEFAULT_EARLY20S_MAX_OPP_WICK = 0.35;
+export const DEFAULT_EARLY20S_MIN_FOK_EDGE = 0.0;
 export const DEFAULT_PREOPEN_Z_BASE = 0.35;
 export const DEFAULT_PREOPEN_Z_STEP = 0.04;
 export const DEFAULT_PREOPEN_MAX_Z = 1.35;
@@ -113,6 +128,12 @@ export const DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC = 20;
 export const DEFAULT_PREOPEN_SPOT_CANCEL_BP = 2.0;
 export const DEFAULT_PREOPEN_MAX_NOTIONAL_USD = 150;
 export const DEFAULT_PREOPEN_MAX_CLOCK_DRIFT_MS = 100;
+/** V2.4_ExecGuard: high-purity post-open FOK-only fallback minimum EV behind preOpen (0.00c = V2.2-T1). */
+export const DEFAULT_PREOPEN_FALLBACK_MIN_EV = 0.0;
+/** V2.4_ExecGuard: default anti-streak source when preOpen is enabled ("exec" | "spot" | "dual"). */
+export const DEFAULT_PREOPEN_STREAK_SOURCE: StreakSource = "exec";
+/** V2.4_ExecGuard: idle decay window in 5-minute slots for execution-aware anti-streak (24 slots = 2h). */
+export const DEFAULT_EXEC_STREAK_DECAY_SLOTS = 24;
 
 const GK_BODY_COEF = 2 * Math.LN2 - 1;
 const SQRT_5 = Math.sqrt(5);
@@ -359,7 +380,7 @@ export function opening(
     score,
     features,
     picks,
-    version: "2.3.0",
+    version: "2.4.0",
     prob,
     logit,
     logitOdd,
@@ -509,6 +530,276 @@ export function priorForProxy(prev: Round, proxy: Direction): ByMode<number> {
       pick.side === 0 ? before : pick.side === proxy ? 0 : before + 1;
   }
   return result;
+}
+
+/**
+ * V2.4_ExecGuard: Apply idle time-decay to an execution-aware StreakMeta.
+ * Steps prior down by 1 for every `decaySlots` idle 5-minute slots since `lastMissAt`,
+ * preventing 24h starvation after a deep losing streak while preserving immediate toxic-regime protection.
+ */
+export function applyStreakDecay(
+  meta: Partial<StreakMeta> | null | undefined,
+  nowT: number,
+  decaySlots = DEFAULT_EXEC_STREAK_DECAY_SLOTS,
+  maxTier = 4,
+): StreakMeta {
+  const rawPrior = count(meta?.prior ?? 0);
+  const lastMissDir: Signal =
+    meta?.lastMissDir === 1 || meta?.lastMissDir === -1 ? meta.lastMissDir : 0;
+  const lastMissAt =
+    typeof meta?.lastMissAt === "number" && Number.isSafeInteger(meta.lastMissAt)
+      ? meta.lastMissAt
+      : null;
+  if (rawPrior <= 0) {
+    return { prior: 0, lastMissDir: 0, lastMissAt: null };
+  }
+  const cap = Math.max(1, count(maxTier));
+  if (
+    lastMissAt === null ||
+    !Number.isSafeInteger(nowT) ||
+    !Number.isFinite(decaySlots) ||
+    decaySlots <= 0
+  ) {
+    return {
+      prior: Math.min(cap, rawPrior),
+      lastMissDir,
+      lastMissAt,
+    };
+  }
+  const idleSlots = Math.max(0, Math.floor((nowT - lastMissAt) / 300));
+  const steps = Math.floor(idleSlots / Math.floor(decaySlots));
+  const decayed = Math.max(0, rawPrior - steps);
+  if (decayed <= 0) {
+    return { prior: 0, lastMissDir: 0, lastMissAt: null };
+  }
+  return {
+    prior: Math.min(cap, decayed),
+    lastMissDir,
+    lastMissAt,
+  };
+}
+
+/**
+ * V2.4_ExecGuard: Compute execution-aware anti-streak state directly from settled
+ * executed order receipts (prevents untraded >76c spot winners from falsely resetting
+ * protection during toxic choppy regimes).
+ * Strictly causal: ignores rows with `t >= nowT`; for an in-flight `t === nowT - 300`
+ * at pre-open (`u < nowT`) whose official winner is not yet settled, optionally applies
+ * a 2.0bp tie-conservative running-TWAP estimate (`prevEst`).
+ */
+export function execPriorState(
+  rows: readonly ExecOrderOutcome[],
+  nowT: number,
+  options: {
+    decaySlots?: number;
+    maxTier?: number;
+    maxGapSec?: number;
+    prevEst?: {
+      t: number;
+      side: Direction;
+      anchor: number;
+      twapKnown: number;
+      tieGuardBp?: number;
+    } | null;
+  } = {},
+): StreakMeta {
+  const decaySlots = options.decaySlots ?? DEFAULT_EXEC_STREAK_DECAY_SLOTS;
+  const maxTier = options.maxTier ?? 4;
+  const maxGapSec = options.maxGapSec ?? 86400;
+  const prevEst = options.prevEst ?? null;
+
+  if (!Array.isArray(rows) || !Number.isSafeInteger(nowT)) {
+    return { prior: 0, lastMissDir: 0, lastMissAt: null };
+  }
+
+  const filled = rows
+    .filter(
+      (r) =>
+        r &&
+        Number.isSafeInteger(r.t) &&
+        r.t < nowT &&
+        (r.side === 1 || r.side === -1) &&
+        (r.status === "matched" || r.assumed === true),
+    )
+    .sort((a, b) => a.t - b.t);
+
+  let cur: StreakMeta = { prior: 0, lastMissDir: 0, lastMissAt: null };
+  let prevRowT: number | null = null;
+
+  for (const row of filled) {
+    if (prevRowT !== null && row.t - prevRowT > maxGapSec) {
+      cur = { prior: 0, lastMissDir: 0, lastMissAt: null };
+    }
+    prevRowT = row.t;
+
+    let outcome: Direction | null = null;
+    if (row.winner === 1 || row.winner === -1) {
+      outcome = row.winner;
+    } else if (
+      prevEst &&
+      row.t === prevEst.t &&
+      row.t === nowT - 300 &&
+      prevEst.anchor > 0 &&
+      prevEst.twapKnown > 0 &&
+      Number.isFinite(prevEst.anchor) &&
+      Number.isFinite(prevEst.twapKnown)
+    ) {
+      const tieBp = prevEst.tieGuardBp ?? 2.0;
+      const diffBp =
+        (Math.abs(prevEst.twapKnown - prevEst.anchor) / prevEst.anchor) * 10000;
+      outcome =
+        diffBp < tieBp
+          ? ((row.side === 1 ? -1 : 1) as Direction)
+          : prevEst.twapKnown >= prevEst.anchor
+            ? 1
+            : -1;
+    }
+    if (outcome === null) continue;
+
+    if (outcome === row.side) {
+      cur = { prior: 0, lastMissDir: 0, lastMissAt: null };
+    } else {
+      const effBefore = applyStreakDecay(cur, row.t, decaySlots, maxTier).prior;
+      cur = {
+        prior: Math.min(Math.max(1, count(maxTier)), effBefore + 1),
+        lastMissDir: row.side,
+        lastMissAt: row.t,
+      };
+    }
+  }
+
+  if (prevRowT !== null && nowT - prevRowT > maxGapSec) {
+    return { prior: 0, lastMissDir: 0, lastMissAt: null };
+  }
+  return applyStreakDecay(cur, nowT, decaySlots, maxTier);
+}
+
+/**
+ * V2.4_ExecGuard: Dual-Lock anti-streak merger (takes the stricter protection of
+ * spot-signal streak and decayed execution-aware streak).
+ */
+export function mergeDualStreak(
+  spot: Partial<StreakMeta> | null | undefined,
+  exec: Partial<StreakMeta> | null | undefined,
+): StreakMeta {
+  const sp = count(spot?.prior ?? 0);
+  const ep = count(exec?.prior ?? 0);
+  const spDir: Signal =
+    spot?.lastMissDir === 1 || spot?.lastMissDir === -1 ? spot.lastMissDir : 0;
+  const epDir: Signal =
+    exec?.lastMissDir === 1 || exec?.lastMissDir === -1 ? exec.lastMissDir : 0;
+  const spAt =
+    typeof spot?.lastMissAt === "number" && Number.isSafeInteger(spot.lastMissAt)
+      ? spot.lastMissAt
+      : null;
+  const epAt =
+    typeof exec?.lastMissAt === "number" && Number.isSafeInteger(exec.lastMissAt)
+      ? exec.lastMissAt
+      : null;
+
+  const prior = Math.max(sp, ep);
+  if (prior <= 0) return { prior: 0, lastMissDir: 0, lastMissAt: null };
+
+  const lastMissAt =
+    spAt !== null && epAt !== null
+      ? Math.max(spAt, epAt)
+      : epAt !== null
+        ? epAt
+        : spAt;
+  const lastMissDir =
+    ep > sp
+      ? epDir
+      : sp > ep
+        ? spDir
+        : epAt !== null && (spAt === null || epAt >= spAt)
+          ? epDir
+          : spDir;
+  return { prior, lastMissDir, lastMissAt };
+}
+
+/**
+ * V2.4_ExecGuard: Re-evaluate `snapshot.picks[mode]` under an execution-aware or
+ * dual-lock StreakMeta without mutating the original archive/derive Round object.
+ */
+export function reEvaluateOpeningPick<T extends Opening>(
+  snapshot: T,
+  mode: Mode,
+  streakMeta: StreakMeta,
+): T {
+  const prob =
+    typeof snapshot.prob === "number" && Number.isFinite(snapshot.prob)
+      ? snapshot.prob
+      : snapshot.score;
+  if (
+    !Number.isFinite(prob) ||
+    prob <= 0 ||
+    prob >= 1 ||
+    !Number.isFinite(snapshot.z)
+  ) {
+    return snapshot;
+  }
+  const rule = modeRules[mode];
+  const n = count(streakMeta.prior);
+  const tier = Math.min(rule.pLevels.length - 1, n);
+  const side = direction(snapshot.z);
+  const az = Math.abs(snapshot.z);
+  const sameDirPenalty =
+    n >= 1 && streakMeta.lastMissDir === side ? rule.sameDirBump : 0;
+  const need = rule.pLevels[tier] + sameDirPenalty;
+  const zNeed = rule.zLevels[tier];
+  const slotsSinceMiss =
+    streakMeta.lastMissAt !== null
+      ? Math.floor((snapshot.t - streakMeta.lastMissAt) / 300)
+      : 999999;
+
+  const oppWickRatio =
+    typeof snapshot.oppWickRatio === "number" &&
+    Number.isFinite(snapshot.oppWickRatio)
+      ? snapshot.oppWickRatio
+      : 0;
+  const flips15 =
+    typeof snapshot.flips15 === "number" && Number.isFinite(snapshot.flips15)
+      ? snapshot.flips15
+      : 0;
+  const existingVeto = snapshot.picks[mode]?.veto ?? null;
+
+  let veto: string | null = null;
+  if (n >= 2 && slotsSinceMiss <= rule.cooldownAfter2) {
+    veto = "cooldown";
+  } else if (existingVeto === "head_conflict") {
+    veto = "head_conflict";
+  } else if (az > rule.maxZ) {
+    veto = "extreme_spike";
+  } else if (az < zNeed) {
+    veto = "low_z";
+  } else if (oppWickRatio > rule.maxOppWick) {
+    veto = "opp_wick";
+  } else if (flips15 > rule.maxFlips) {
+    veto = "whipsaw_chop";
+  } else if (prob < need) {
+    veto = "low_prob";
+  }
+
+  return {
+    ...snapshot,
+    picks: {
+      ...snapshot.picks,
+      [mode]: {
+        side: veto === null ? side : 0,
+        prior: n,
+        need,
+        veto,
+      },
+    },
+    ...(snapshot.streakMeta
+      ? {
+          streakMeta: {
+            ...snapshot.streakMeta,
+            [mode]: { ...streakMeta, prior: n },
+          },
+        }
+      : {}),
+  };
 }
 
 /** Polymarket crypto_btc_5m_15m_fees parabolic taker fee per share: rate * p * (1 - p). */
@@ -1433,6 +1724,16 @@ export function preOpenOpening(
     maxOppWick?: number;
     maxFlips?: number;
     cooldownAfter2?: number;
+    /**
+     * Enable Dev-frozen time-decaying early-bird thresholds & TWAP-unlock calibration
+     * haircut for tau = -dSec >= 3s (defaults to `tau > 3` so legacy Route-1a @ t=-3s
+     * stays bit-identical while tau >= 4s ALWAYS fails closed; pass `true` for early20s).
+     */
+    earlyDecay?: boolean;
+    earlyZExtra20?: number;
+    earlyPExtra20?: number;
+    earlyPHaircut20?: number;
+    earlyMaxOppWick?: number;
   } = {},
 ): PreOpenSignal | null {
   if (!Number.isSafeInteger(t) || t % 300 !== 0 || prior60Bars.length !== 60)
@@ -1518,11 +1819,22 @@ export function preOpenOpening(
   }
   const flips15 = nzSigns.length >= 2 ? flips / (nzSigns.length - 1) : 0;
 
-  const prob = sigmoid(
+  const probRaw = sigmoid(
     preOpenCoef[0] +
       preOpenCoef[1] * Math.min(azPre, 2.5) +
       preOpenCoef[2] * oppWickRatio,
   );
+  const applyEarlyDecay =
+    options.earlyDecay !== undefined ? options.earlyDecay && tau >= 3 : tau > 3;
+  const earlyDecayFrac = applyEarlyDecay ? clip((tau - 2) / 18, 0, 1) : 0;
+  const earlyZExtra20 = options.earlyZExtra20 ?? DEFAULT_EARLY20S_Z_EXTRA;
+  const earlyPExtra20 = options.earlyPExtra20 ?? DEFAULT_EARLY20S_P_EXTRA;
+  const earlyPHaircut20 = options.earlyPHaircut20 ?? DEFAULT_EARLY20S_P_HAIRCUT;
+  const earlyMaxOppWick =
+    options.earlyMaxOppWick ?? DEFAULT_EARLY20S_MAX_OPP_WICK;
+  const prob = applyEarlyDecay
+    ? Math.max(0.5, probRaw - earlyPHaircut20 * earlyDecayFrac)
+    : probRaw;
 
   if (
     ![
@@ -1537,6 +1849,7 @@ export function preOpenOpening(
       oppWickRatio,
       flips15,
       prob,
+      probRaw,
     ].every(Number.isFinite)
   ) {
     return null;
@@ -1559,14 +1872,17 @@ export function preOpenOpening(
   const pBase = options.pBase ?? DEFAULT_PREOPEN_P_BASE;
   const pStep = options.pStep ?? DEFAULT_PREOPEN_P_STEP;
   const sameDirBump = options.sameDirBump ?? DEFAULT_PREOPEN_SAME_DIR_BUMP;
-  const maxOppWick = options.maxOppWick ?? DEFAULT_PREOPEN_MAX_OPP_WICK;
+  const baseMaxOppWick = options.maxOppWick ?? DEFAULT_PREOPEN_MAX_OPP_WICK;
+  const maxOppWick = applyEarlyDecay
+    ? Math.min(baseMaxOppWick, earlyMaxOppWick)
+    : baseMaxOppWick;
   const maxFlips = options.maxFlips ?? DEFAULT_PREOPEN_MAX_FLIPS;
   const cooldownAfter2 =
     options.cooldownAfter2 ?? DEFAULT_PREOPEN_COOLDOWN_AFTER_2;
 
   const tier = Math.min(4, n);
-  const zMin = zBase + zStep * tier;
-  let need = pBase + pStep * tier;
+  const zMin = zBase + zStep * tier + earlyZExtra20 * earlyDecayFrac;
+  let need = pBase + pStep * tier + earlyPExtra20 * earlyDecayFrac;
   if (n >= 1 && lastMissDir === side) need += sameDirBump;
 
   const slotsSinceMiss =
@@ -1592,7 +1908,7 @@ export function preOpenOpening(
   }
 
   return {
-    version: "2.3.0",
+    version: "2.4.0",
     t,
     dSec,
     k,
@@ -1612,6 +1928,9 @@ export function preOpenOpening(
     oppWickRatio,
     flips15,
     prob,
+    probRaw,
+    tau,
+    earlyDecayFrac,
     side,
     pick: {
       side: veto === null ? side : 0,
@@ -1670,6 +1989,7 @@ export function routePreOpenOrder(
     fokCap?: number;
     fokSweepCap?: number;
     minFokEdge?: number | null;
+    earlyMinFokEdge?: number | null;
     enableMaker?: boolean;
     makerOffset?: number;
     makerFloor?: number;
@@ -1685,6 +2005,11 @@ export function routePreOpenOrder(
 ): PreOpenRouteDecision {
   const preset: PreOpenPreset = options.preset ?? "route3b";
   const isRoute1a = preset === "route1a";
+  const isEarlyWindow =
+    !isRoute1a &&
+    preSignal !== null &&
+    preSignal.dSec <= -3 &&
+    (preset === "early20s" || preSignal.dSec <= -4);
   const stakeUsd = options.stakeUsd ?? 100;
   const maxNotionalUsd =
     options.maxNotionalUsd ?? DEFAULT_PREOPEN_MAX_NOTIONAL_USD;
@@ -1697,8 +2022,11 @@ export function routePreOpenOrder(
     Math.min(0.99, maxBuyPrice),
     options.fokSweepCap ?? (isRoute1a ? 0.78 : DEFAULT_PREOPEN_FOK_SWEEP_CAP),
   );
-  const minFokEdge =
-    options.minFokEdge !== undefined
+  const minFokEdge = isEarlyWindow
+    ? options.earlyMinFokEdge !== undefined
+      ? options.earlyMinFokEdge
+      : DEFAULT_EARLY20S_MIN_FOK_EDGE
+    : options.minFokEdge !== undefined
       ? options.minFokEdge
       : isRoute1a
         ? null

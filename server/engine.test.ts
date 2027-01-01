@@ -79,7 +79,7 @@ function unitTests() {
   const bars = fixture();
   const snap = opening(t, bars, blank())!;
   assert(snap);
-  assert.equal(snap.version, "2.3.0");
+  assert.equal(snap.version, "2.4.0");
   assert.equal(snap.features.length, 10);
   assert.equal(snap.slow, 1);
   assert.equal(snap.correction, 0.16);

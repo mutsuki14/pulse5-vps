@@ -118,13 +118,14 @@ for (const [firstWindow, secondWindow, age] of [
       assert.equal(await version(db), schema);
       assert.deepEqual(await rows(db), before);
       assert.deepEqual(await indexes(db), keys);
-      for (const invalid of [-4, -1.5, 0, 1, 180])
+      for (const invalid of [-21, -1.5, 0, 1, 180])
         await assert.rejects(claim(db, 2, invalid), /CHECK constraint failed/);
       await assert.rejects(claim(db, 2, -2, manual), /CHECK constraint failed/);
-      await claim(db, 2, -3);
+      await claim(db, 2, -20);
       await assert.rejects(claim(db, 2, 2), /UNIQUE constraint failed/);
-      await claim(db, 3, -1);
-      await claim(db, 4, 179);
+      await claim(db, 3, -3);
+      await claim(db, 4, -1);
+      await claim(db, 5, 179);
       assert.equal(
         (await db.prepare("PRAGMA integrity_check").first()).integrity_check,
         "ok",
@@ -242,4 +243,56 @@ test("a full SQLite database rolls back the entire upgrade and allows a later re
   assert.deepEqual(await rows(db), before);
   assert.equal(db.configureLateEntry(true), true);
   assert.deepEqual(await rows(db), before);
+});
+
+test("legacy v2.3 (-3..-1) pre-open ledger upgrades seamlessly to v2.4 (-20..-1) on explicit confirm", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "pulse5-v23-upgrade-"));
+  const file = join(dir, "ledger.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const baseDb = openDatabase(file);
+  baseDb.close();
+  const raw = new DatabaseSync(file);
+  try {
+    const ddl = raw
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='pulse_live_orders'",
+      )
+      .get().sql;
+    const idxs = raw
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='pulse_live_orders' AND sql IS NOT NULL",
+      )
+      .all();
+    const v23Ddl = ddl.replace(
+      "claimed-t BETWEEN 2 AND 54",
+      "(claimed-t BETWEEN 2 AND 54 OR (account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN -3 AND -1))",
+    );
+    raw.exec("BEGIN");
+    raw.exec(v23Ddl.replace("`pulse_live_orders`", '"pulse_v23"'));
+    raw.exec(
+      "DROP TABLE pulse_live_orders; ALTER TABLE pulse_v23 RENAME TO pulse_live_orders",
+    );
+    for (const idx of idxs) raw.exec(idx.sql);
+    raw.exec("COMMIT");
+  } finally {
+    raw.close();
+  }
+  const upgraded = openDatabase(file);
+  try {
+    await claim(upgraded, 0, -2);
+    assert.equal(upgraded.configurePreOpen(false), true);
+    await assert.rejects(claim(upgraded, 1, -20), /CHECK constraint failed/);
+    assert.equal(upgraded.configurePreOpen(true), true);
+    await claim(upgraded, 1, -20);
+    await assert.rejects(claim(upgraded, 2, -21), /CHECK constraint failed/);
+    assert.equal((await rows(upgraded)).length, 2);
+    assert.equal(
+      (await upgraded.prepare("PRAGMA integrity_check").first())
+        .integrity_check,
+      "ok",
+    );
+  } finally {
+    upgraded.close();
+  }
 });

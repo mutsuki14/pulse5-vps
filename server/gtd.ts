@@ -5,7 +5,7 @@ import { walletTag } from "../client/src/lib/livePlan";
 import { rowId, accountDigest } from "./live-sequence";
 import type { D1 } from "./db";
 import { isUncertainReceipt, type OrderRow } from "../shared/live-order";
-import { shouldSpotCancel } from "../shared/engine";
+import { MAX_PREOPEN_LEAD_SEC, shouldSpotCancel } from "../shared/engine";
 
 const hash = (id: unknown): id is string =>
   typeof id === "string" && /^0x[a-f0-9]{64}$/i.test(id);
@@ -95,7 +95,7 @@ export async function openGtd(
     t % 300 ||
     !hash(row.conditionId) ||
     !/^[1-9]\d{0,77}$/.test(row.assetId) ||
-    row.claimed < (preOpen ? t - 3 : t + 2) ||
+    row.claimed < (preOpen ? t - MAX_PREOPEN_LEAD_SEC : t + 2) ||
     row.claimed >= t + 55 ||
     ![1, -1].includes(row.side) ||
     !(row.price > 0 && row.price < 1 && row.shares > 0) ||

@@ -2839,8 +2839,10 @@ export default function Trading({
                           <Line name="下单模式">
                             {preOpen?.enabled
                               ? preOpen.preset === "route1a"
-                                ? "盘前纯 FOK（Route-1a）+ 常规混合"
-                                : "盘前混合路由（Route-3b）+ 常规混合"
+                                ? "盘前纯 FOK（Route-1a）+ V2.2-T1 回落"
+                                : preOpen.preset === "early20s"
+                                  ? `盘前 ${preOpen.leadSec} 秒早鸟扫描（early20s）+ V2.2-T1 回落`
+                                  : "盘前混合路由（Route-3b）+ V2.2-T1 回落"
                               : hybrid
                                 ? "智能混合路由 · FOK/GTD"
                                 : gtd
@@ -2859,7 +2861,11 @@ export default function Trading({
                           )}
                         </Line>
                         {preOpen && <PreOpenTerms plan={preOpen} />}
-                        {hybrid && <HybridTerms evGate={shownGate} />}
+                        {hybrid &&
+                          (!preOpen ||
+                            preOpen.fallbackHybrid === true) && (
+                            <HybridTerms evGate={shownGate} />
+                          )}
                         {gtd && <GtdTerms fixedShares={fixedShares} />}
                         {vps && (
                           <Line name="极速开局模拟">

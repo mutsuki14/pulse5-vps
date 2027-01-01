@@ -5,6 +5,7 @@ import type { Opening } from "../../../shared/pulse";
 import {
   checkOrderEv,
   checkIntent,
+  type EvGate,
   type Ledger,
   type OrderIntent,
   type OrderRow,
@@ -167,6 +168,7 @@ export async function execute(
     dispatch(): void;
     verifyPreOpen?(book: LiveMarket, now: number): void;
     beforeGtdPost?(id: string, candidate: string): Promise<void>;
+    evGateOverride?: EvGate;
   },
   opening?: Opening | null,
 ) {
@@ -216,7 +218,7 @@ export async function execute(
       if (!hooks?.verifyPreOpen) throw Error("盘前订单缺少信号复核");
       hooks.verifyPreOpen(book, checkedAt);
     } else {
-      checkOrderEv(opening, i, book, checkedAt);
+      checkOrderEv(opening, i, book, checkedAt, hooks?.evGateOverride);
     }
   };
   localGuard();

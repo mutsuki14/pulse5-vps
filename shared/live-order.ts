@@ -8,12 +8,16 @@ import {
 } from "./entry-window";
 import {
   DEFAULT_BAYESIAN_MKT_WEIGHT,
+  DEFAULT_EARLY20S_LEAD_SEC,
+  DEFAULT_EARLY20S_MIN_FOK_EDGE,
+  DEFAULT_EXEC_STREAK_DECAY_SLOTS,
   DEFAULT_MAKER_ADVERSE_HAIRCUT,
   DEFAULT_MAKER_OFFSET,
   DEFAULT_MAKER_TTL_SEC,
   DEFAULT_MIN_FOK_EDGE,
   DEFAULT_MIN_MAKER_EDGE,
   DEFAULT_NO_MAKER_AFTER_LOSSES,
+  DEFAULT_PREOPEN_FALLBACK_MIN_EV,
   DEFAULT_PREOPEN_FOK_CAP,
   DEFAULT_PREOPEN_FOK_SWEEP_CAP,
   DEFAULT_PREOPEN_LEAD_SEC,
@@ -26,6 +30,7 @@ import {
   DEFAULT_PREOPEN_MIN_FOK_EDGE,
   DEFAULT_PREOPEN_MIN_MARKET_PROB,
   DEFAULT_PREOPEN_SPOT_CANCEL_BP,
+  DEFAULT_PREOPEN_STREAK_SOURCE,
   MAX_PREOPEN_LEAD_SEC,
   evaluateGtdLimit,
   evaluateOrderbook,
@@ -43,6 +48,7 @@ import {
   type PreOpenSignal,
   type Round,
   type Direction,
+  type StreakSource,
 } from "./pulse";
 
 /** Minimum allowed post-fee net EV in ten-thousandths of $1 (-500 = -5.00¢; allows consensus-only mode while keeping toxic guards). */
@@ -242,18 +248,20 @@ export function validMakerDeadline(
   );
 }
 
-/** Integer-unit serializable pre-open plan (Pulse5 v2.3 Route-3b / Route-1a). */
+/** Integer-unit serializable pre-open plan (Pulse5 v2.4 V2.4_ExecGuard: Route-3b / Route-1a / early20s + Tight T1 Fallback + ExecPrior). */
 export type PreOpenPlan = {
   enabled: boolean;
   preset: PreOpenPreset;
-  /** Seconds before slot start t to evaluate & fire (1..3; Route-3b=2, Route-1a=3). */
+  /** Seconds before slot start t to start scanning (1..20; Route-3b=2, Route-1a=3, early20s=20). */
   leadSec: number;
   /** Max best ask for FOK leg in 1/10000 USD units (Route-3b=7000, Route-1a=7600). */
   fokCap: number;
   /** Max sweep VWAP for FOK leg in 1/10000 USD units (Route-3b=7400, Route-1a=7800). */
   fokSweepCap: number;
-  /** Min Bayes45 FOK net edge in 1/10000 USD units (Route-3b=-150; Route-1a=-500). */
+  /** Min Bayes45 FOK net edge at t=-2s..-1s in 1/10000 USD units (Route-3b=-150; Route-1a=-500). */
   minFokEdge: number;
+  /** Min Bayes45 FOK net edge inside early window [-20s,-3s] in 1/10000 units (early20s default 0 = 0.00c). */
+  earlyMinFokEdge?: number;
   /** Enable passive PostOnly GTD Maker leg when ask > fokCap and prior < 2. */
   enableMaker: boolean;
   /** Passive Maker offset below bestAsk in 1/10000 USD units (default 200 = 2.00c). */
@@ -262,13 +270,30 @@ export type PreOpenPlan = {
   makerCancelAfterOpenSec: number;
   /** SpotCancel adverse move threshold in tenths of 1 bp (default 20 = 2.0 bp; 0 disables). */
   spotCancelTenthsBp: number;
+  /** Keep slot silent (no re-entry) once a pre-open PostOnly order is canceled by SpotCancel (default true). */
+  postCancelSilent?: boolean;
   /** Max single-order notional in USD cents for shallow pre-open books (default 15000 = $150; range 1000..20000). */
   maxNotionalCents: number;
   /** Min live pre-open market mid in 1/10000 units (default 5600 = 56c). */
   minMarketProb: number;
   /** Max pSpot - pmMid divergence in 1/10000 units (default 1000 = 10c). */
   maxDivergence: number;
+  /** V2.4_ExecGuard: post-open fallback min Bayes45 FOK net EV in 1/10000 units (default 0 = 0.00c = V2.2-T1). */
+  fallbackMinNetEv?: number;
+  /** V2.4_ExecGuard: allow post-open 45s fb_gtd fallback behind preOpen (default false; FOK-only cuts MaxDD -44%). */
+  fallbackHybrid?: boolean;
+  /** V2.4_ExecGuard: anti-streak source ("exec" default | "spot" | "dual"). */
+  streakSource?: StreakSource;
+  /** V2.4_ExecGuard: idle decay window in 5m slots for exec streak (default 24 = 2h; 0 = no decay). */
+  execStreakDecaySlots?: number;
 };
+
+export const DEFAULT_PREOPEN_FALLBACK_MIN_EV_UNITS = Math.round(
+  DEFAULT_PREOPEN_FALLBACK_MIN_EV * 10000,
+);
+export const DEFAULT_EARLY20S_MIN_FOK_EDGE_UNITS = Math.round(
+  DEFAULT_EARLY20S_MIN_FOK_EDGE * 10000,
+);
 
 export function defaultPreOpenPlan(
   preset: PreOpenPreset = "route3b",
@@ -277,7 +302,7 @@ export function defaultPreOpenPlan(
     return {
       enabled: true,
       preset: "route1a",
-      leadSec: MAX_PREOPEN_LEAD_SEC,
+      leadSec: 3,
       fokCap: 7600,
       fokSweepCap: 7800,
       minFokEdge: -500,
@@ -285,9 +310,37 @@ export function defaultPreOpenPlan(
       makerOffset: Math.round(DEFAULT_PREOPEN_MAKER_OFFSET * 10000),
       makerCancelAfterOpenSec: DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
       spotCancelTenthsBp: Math.round(DEFAULT_PREOPEN_SPOT_CANCEL_BP * 10),
+      postCancelSilent: true,
       maxNotionalCents: Math.round(DEFAULT_PREOPEN_MAX_NOTIONAL_USD * 100),
       minMarketProb: Math.round(DEFAULT_PREOPEN_MIN_MARKET_PROB * 10000),
       maxDivergence: Math.round(DEFAULT_PREOPEN_MAX_DIVERGENCE * 10000),
+      fallbackMinNetEv: DEFAULT_PREOPEN_FALLBACK_MIN_EV_UNITS,
+      fallbackHybrid: false,
+      streakSource: DEFAULT_PREOPEN_STREAK_SOURCE,
+      execStreakDecaySlots: DEFAULT_EXEC_STREAK_DECAY_SLOTS,
+    };
+  }
+  if (preset === "early20s") {
+    return {
+      enabled: true,
+      preset: "early20s",
+      leadSec: DEFAULT_EARLY20S_LEAD_SEC,
+      fokCap: Math.round(DEFAULT_PREOPEN_FOK_CAP * 10000),
+      fokSweepCap: Math.round(DEFAULT_PREOPEN_FOK_SWEEP_CAP * 10000),
+      minFokEdge: Math.round(DEFAULT_PREOPEN_MIN_FOK_EDGE * 10000),
+      earlyMinFokEdge: DEFAULT_EARLY20S_MIN_FOK_EDGE_UNITS,
+      enableMaker: true,
+      makerOffset: Math.round(DEFAULT_PREOPEN_MAKER_OFFSET * 10000),
+      makerCancelAfterOpenSec: DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
+      spotCancelTenthsBp: Math.round(DEFAULT_PREOPEN_SPOT_CANCEL_BP * 10),
+      postCancelSilent: true,
+      maxNotionalCents: Math.round(DEFAULT_PREOPEN_MAX_NOTIONAL_USD * 100),
+      minMarketProb: Math.round(DEFAULT_PREOPEN_MIN_MARKET_PROB * 10000),
+      maxDivergence: Math.round(DEFAULT_PREOPEN_MAX_DIVERGENCE * 10000),
+      fallbackMinNetEv: DEFAULT_PREOPEN_FALLBACK_MIN_EV_UNITS,
+      fallbackHybrid: false,
+      streakSource: DEFAULT_PREOPEN_STREAK_SOURCE,
+      execStreakDecaySlots: DEFAULT_EXEC_STREAK_DECAY_SLOTS,
     };
   }
   return {
@@ -301,9 +354,14 @@ export function defaultPreOpenPlan(
     makerOffset: Math.round(DEFAULT_PREOPEN_MAKER_OFFSET * 10000),
     makerCancelAfterOpenSec: DEFAULT_PREOPEN_MAKER_CANCEL_AFTER_OPEN_SEC,
     spotCancelTenthsBp: Math.round(DEFAULT_PREOPEN_SPOT_CANCEL_BP * 10),
+    postCancelSilent: true,
     maxNotionalCents: Math.round(DEFAULT_PREOPEN_MAX_NOTIONAL_USD * 100),
     minMarketProb: Math.round(DEFAULT_PREOPEN_MIN_MARKET_PROB * 10000),
     maxDivergence: Math.round(DEFAULT_PREOPEN_MAX_DIVERGENCE * 10000),
+    fallbackMinNetEv: DEFAULT_PREOPEN_FALLBACK_MIN_EV_UNITS,
+    fallbackHybrid: false,
+    streakSource: DEFAULT_PREOPEN_STREAK_SOURCE,
+    execStreakDecaySlots: DEFAULT_EXEC_STREAK_DECAY_SLOTS,
   };
 }
 
@@ -312,9 +370,37 @@ export function validPreOpenPlan(value: unknown): value is PreOpenPlan {
   const p = value as Record<string, unknown>;
   const intIn = (v: unknown, lo: number, hi: number): v is number =>
     typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi;
+  if (
+    p.earlyMinFokEdge !== undefined &&
+    !intIn(p.earlyMinFokEdge, MIN_NET_EV, MAX_MIN_NET_EV)
+  )
+    return false;
+  if (p.postCancelSilent !== undefined && typeof p.postCancelSilent !== "boolean")
+    return false;
+  if (
+    p.fallbackMinNetEv !== undefined &&
+    !intIn(p.fallbackMinNetEv, MIN_NET_EV, MAX_MIN_NET_EV)
+  )
+    return false;
+  if (p.fallbackHybrid !== undefined && typeof p.fallbackHybrid !== "boolean")
+    return false;
+  if (
+    p.streakSource !== undefined &&
+    p.streakSource !== "exec" &&
+    p.streakSource !== "spot" &&
+    p.streakSource !== "dual"
+  )
+    return false;
+  if (
+    p.execStreakDecaySlots !== undefined &&
+    !intIn(p.execStreakDecaySlots, 0, 144)
+  )
+    return false;
   return (
     typeof p.enabled === "boolean" &&
-    (p.preset === "route3b" || p.preset === "route1a") &&
+    (p.preset === "route3b" ||
+      p.preset === "route1a" ||
+      p.preset === "early20s") &&
     intIn(p.leadSec, 1, MAX_PREOPEN_LEAD_SEC) &&
     intIn(p.fokCap, 5000, 9000) &&
     intIn(p.fokSweepCap, p.fokCap as number, 9500) &&
@@ -338,32 +424,108 @@ export function normalizePreOpenPlan(p: PreOpenPlan): PreOpenPlan {
     fokCap: p.fokCap,
     fokSweepCap: p.fokSweepCap,
     minFokEdge: p.minFokEdge,
+    ...(p.earlyMinFokEdge !== undefined
+      ? { earlyMinFokEdge: p.earlyMinFokEdge }
+      : {}),
     enableMaker: p.enableMaker,
     makerOffset: p.makerOffset,
     makerCancelAfterOpenSec: p.makerCancelAfterOpenSec,
     spotCancelTenthsBp: p.spotCancelTenthsBp,
+    ...(p.postCancelSilent !== undefined
+      ? { postCancelSilent: p.postCancelSilent }
+      : {}),
     maxNotionalCents: p.maxNotionalCents,
     minMarketProb: p.minMarketProb,
     maxDivergence: p.maxDivergence,
+    ...(p.fallbackMinNetEv !== undefined
+      ? { fallbackMinNetEv: p.fallbackMinNetEv }
+      : {}),
+    ...(p.fallbackHybrid !== undefined
+      ? { fallbackHybrid: p.fallbackHybrid }
+      : {}),
+    ...(p.streakSource !== undefined ? { streakSource: p.streakSource } : {}),
+    ...(p.execStreakDecaySlots !== undefined
+      ? { execStreakDecaySlots: p.execStreakDecaySlots }
+      : {}),
+  };
+}
+
+export function resolvePreOpenPlan(p: PreOpenPlan): Required<PreOpenPlan> {
+  return {
+    ...p,
+    earlyMinFokEdge:
+      p.earlyMinFokEdge ??
+      (p.preset === "early20s"
+        ? DEFAULT_EARLY20S_MIN_FOK_EDGE_UNITS
+        : p.minFokEdge),
+    postCancelSilent: p.postCancelSilent ?? true,
+    fallbackMinNetEv:
+      p.fallbackMinNetEv ?? DEFAULT_PREOPEN_FALLBACK_MIN_EV_UNITS,
+    fallbackHybrid: p.fallbackHybrid ?? false,
+    streakSource: p.streakSource ?? DEFAULT_PREOPEN_STREAK_SOURCE,
+    execStreakDecaySlots:
+      p.execStreakDecaySlots ?? DEFAULT_EXEC_STREAK_DECAY_SLOTS,
   };
 }
 
 export function samePreOpenPlan(a: PreOpenPlan, b: PreOpenPlan): boolean {
+  const ra = resolvePreOpenPlan(a);
+  const rb = resolvePreOpenPlan(b);
   return (
-    a.enabled === b.enabled &&
-    a.preset === b.preset &&
-    a.leadSec === b.leadSec &&
-    a.fokCap === b.fokCap &&
-    a.fokSweepCap === b.fokSweepCap &&
-    a.minFokEdge === b.minFokEdge &&
-    a.enableMaker === b.enableMaker &&
-    a.makerOffset === b.makerOffset &&
-    a.makerCancelAfterOpenSec === b.makerCancelAfterOpenSec &&
-    a.spotCancelTenthsBp === b.spotCancelTenthsBp &&
-    a.maxNotionalCents === b.maxNotionalCents &&
-    a.minMarketProb === b.minMarketProb &&
-    a.maxDivergence === b.maxDivergence
+    ra.enabled === rb.enabled &&
+    ra.preset === rb.preset &&
+    ra.leadSec === rb.leadSec &&
+    ra.fokCap === rb.fokCap &&
+    ra.fokSweepCap === rb.fokSweepCap &&
+    ra.minFokEdge === rb.minFokEdge &&
+    ra.earlyMinFokEdge === rb.earlyMinFokEdge &&
+    ra.enableMaker === rb.enableMaker &&
+    ra.makerOffset === rb.makerOffset &&
+    ra.makerCancelAfterOpenSec === rb.makerCancelAfterOpenSec &&
+    ra.spotCancelTenthsBp === rb.spotCancelTenthsBp &&
+    ra.postCancelSilent === rb.postCancelSilent &&
+    ra.maxNotionalCents === rb.maxNotionalCents &&
+    ra.minMarketProb === rb.minMarketProb &&
+    ra.maxDivergence === rb.maxDivergence &&
+    ra.fallbackMinNetEv === rb.fallbackMinNetEv &&
+    ra.fallbackHybrid === rb.fallbackHybrid &&
+    ra.streakSource === rb.streakSource &&
+    ra.execStreakDecaySlots === rb.execStreakDecaySlots
   );
+}
+
+/**
+ * V2.4_ExecGuard: Resolve effective post-open fallback EV gate.
+ * When `preOpen.enabled` is active and `evGate` is enabled (or default), tightens
+ * post-open fallback FOK threshold to `preOpen.fallbackMinNetEv` (default 0c = V2.2-T1).
+ */
+export function effectiveFallbackEvGate(plan: {
+  evGate?: EvGate;
+  preOpen?: PreOpenPlan;
+}): EvGate | undefined {
+  if (!plan.preOpen?.enabled) return plan.evGate;
+  const base = resolveEvGate(plan.evGate);
+  if (!base.enabled) return base;
+  const pre = resolvePreOpenPlan(plan.preOpen);
+  return {
+    ...base,
+    minNetEv: Math.max(base.minNetEv, pre.fallbackMinNetEv),
+  };
+}
+
+/**
+ * V2.4_ExecGuard: Resolve whether post-open fallback may post passive 45s fb_gtd orders.
+ * Disabled by default behind `preOpen` (eliminates toxic leftover-round GTD Maker drag).
+ */
+export function effectiveFallbackHybrid(plan: {
+  hybrid?: true;
+  preOpen?: PreOpenPlan;
+}): boolean {
+  if (!plan.hybrid) return false;
+  if (plan.preOpen?.enabled) {
+    return resolvePreOpenPlan(plan.preOpen).fallbackHybrid;
+  }
+  return true;
 }
 
 // Store caps as integer USD cents. The limit is in ten-thousandths of one dollar.
@@ -655,6 +817,7 @@ export function evGateError(
     round?.version === "2.1.0" ||
     round?.version === "2.2.0" ||
     round?.version === "2.3.0" ||
+    round?.version === "2.4.0" ||
     round?.prob !== undefined;
   if (!hasCalibration(round)) {
     if (options.evGate?.enabled === true || isV2) {
@@ -972,8 +1135,10 @@ export function checkOrderEv(
   order: OrderIntent,
   book: LiveMarket,
   now: number,
+  evGateOverride?: EvGate,
 ): void {
-  const { mode, amount, limit, evGate, gtd, hybrid } = order;
+  const { mode, amount, limit, gtd, hybrid } = order;
+  const evGate = evGateOverride ?? order.evGate;
   if (
     round &&
     (round.t !== order.t || round.picks[mode]?.side !== order.side)
@@ -1031,8 +1196,8 @@ export type PreOpenLiveRouteCheck = {
 };
 
 /**
- * Evaluate Pulse5 v2.3.0 Pre-Open Hybrid Router (Route-3b / Route-1a) against live
- * pre-open orderbook depth with shallow-book notional cap and dual toxic guards.
+ * Evaluate Pulse5 v2.4.0 Pre-Open Hybrid Router (Route-3b / Route-1a / early20s)
+ * against live pre-open orderbook depth with shallow-book notional cap and dual toxic guards.
  */
 export function routePreOpenLiveOrder(
   preSignal: PreOpenSignal | null,
@@ -1052,25 +1217,29 @@ export function routePreOpenLiveOrder(
   const step = Math.round(Number(book.tick) * 10000);
   const roundedLimit = step > 0 ? Math.floor(limit / step) * step : limit;
   const maxBuyPrice = roundedLimit / 10000;
+  const resolved = resolvePreOpenPlan(plan);
   const decision = routePreOpenOrder(
     preSignal,
     { ...book, now },
     {
-      preset: plan.preset,
+      preset: resolved.preset,
       stakeUsd,
-      maxNotionalUsd: plan.maxNotionalCents / 100,
+      maxNotionalUsd: resolved.maxNotionalCents / 100,
       maxBuyPrice,
-      fokCap: plan.fokCap / 10000,
-      fokSweepCap: plan.fokSweepCap / 10000,
-      minFokEdge: plan.preset === "route1a" ? null : plan.minFokEdge / 10000,
-      enableMaker: plan.enableMaker,
-      makerOffset: plan.makerOffset / 10000,
+      fokCap: resolved.fokCap / 10000,
+      fokSweepCap: resolved.fokSweepCap / 10000,
+      minFokEdge:
+        resolved.preset === "route1a" ? null : resolved.minFokEdge / 10000,
+      earlyMinFokEdge:
+        resolved.preset === "route1a" ? null : resolved.earlyMinFokEdge / 10000,
+      enableMaker: resolved.enableMaker,
+      makerOffset: resolved.makerOffset / 10000,
       makerFloor: DEFAULT_PREOPEN_MAKER_FLOOR,
       makerCap: Math.min(maxBuyPrice, DEFAULT_PREOPEN_MAKER_CAP),
-      makerCancelAfterOpenSec: plan.makerCancelAfterOpenSec,
-      spotCancelBp: plan.spotCancelTenthsBp / 10,
-      minMarketProb: plan.minMarketProb / 10000,
-      maxModelDivergence: plan.maxDivergence / 10000,
+      makerCancelAfterOpenSec: resolved.makerCancelAfterOpenSec,
+      spotCancelBp: resolved.spotCancelTenthsBp / 10,
+      minMarketProb: resolved.minMarketProb / 10000,
+      maxModelDivergence: resolved.maxDivergence / 10000,
       bayesianMktWeight: DEFAULT_BAYESIAN_MKT_WEIGHT,
       maxBookAgeSec: 5,
     },
@@ -1302,7 +1471,7 @@ export function checkIntent(i: OrderIntent, m: LiveMarket, now: number) {
     if (
       i.gtd &&
       (!plan.enableMaker ||
-        plan.preset !== "route3b" ||
+        (plan.preset !== "route3b" && plan.preset !== "early20s") ||
         i.postOnly !== true ||
         !(
           i.price >= DEFAULT_PREOPEN_MAKER_FLOOR &&

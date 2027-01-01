@@ -7,6 +7,7 @@ import {
   badSizing,
   cents,
   principalFor,
+  resolvePreOpenPlan,
   type PreOpenPlan,
 } from "@shared/live-order";
 import { CashInput, LadderFields, SignalFields } from "./TradingFields";
@@ -230,8 +231,10 @@ export function PausedPlan({
             {labels[mode]} · 最高买价 {field(limit)}¢ ·{" "}
             {preOpen
               ? preOpen.preset === "route1a"
-                ? "盘前纯 FOK（Route-1a）+ 常规混合"
-                : "盘前混合路由（Route-3b）+ 常规混合"
+                ? "盘前纯 FOK（Route-1a）+ V2.2-T1 回落"
+                : preOpen.preset === "early20s"
+                  ? `盘前 ${preOpen.leadSec} 秒早鸟扫描（early20s）+ V2.2-T1 回落`
+                  : "盘前混合路由（Route-3b）+ V2.2-T1 回落"
               : hybrid
                 ? "智能混合路由（FOK/GTD）"
                 : gtd
@@ -242,7 +245,10 @@ export function PausedPlan({
             {early ? "开" : "关"}。
           </p>
           {preOpen && <PreOpenTerms plan={preOpen} />}
-          {hybrid && <HybridTerms evGate={original.evGate} />}
+          {hybrid &&
+            (!preOpen || resolvePreOpenPlan(preOpen).fallbackHybrid) && (
+              <HybridTerms evGate={original.evGate} />
+            )}
           <b>{fixed ? "八档固定份额" : "八档固定本金"} · 另计费用</b>
           <div className="pm-ladder pm-confirm-stakes">
             {fields.map((v, i) => (

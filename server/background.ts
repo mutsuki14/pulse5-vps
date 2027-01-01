@@ -9,10 +9,14 @@ import {
   type Bar,
   type Direction,
   type Round,
+  type StreakMeta,
 } from "../shared/pulse";
 import {
+  execPriorState,
+  mergeDualStreak,
   preOpenOpening,
   priorStateForOutcome,
+  reEvaluateOpeningPick,
   shouldSpotCancel,
 } from "../shared/engine";
 import { openingEnd, validLateEntry } from "../shared/entry-window";
@@ -38,12 +42,15 @@ import {
   checkOrderEv,
   checkIntent,
   confirmsShareSteps,
+  effectiveFallbackEvGate,
+  effectiveFallbackHybrid,
   isUncertainReceipt,
   normalizeEvGate,
   normalizePreOpenPlan,
   OrderCondition,
   planOrder,
   principalFor,
+  resolvePreOpenPlan,
   routeLiveOrder,
   routePreOpenLiveOrder,
   signalError,
@@ -74,7 +81,10 @@ import type { D1 } from "./db";
 import { liveLedger } from "./live-ledger";
 import { loadLiveMarket, MarketError } from "./live-market";
 import { createLocalSigner } from "./session-wallet";
-import { backgroundSignal } from "./background-signals";
+import {
+  backgroundSignal,
+  type StreakOverridePolicy,
+} from "./background-signals";
 import { createMarketStream } from "./market-stream";
 import { warmSignalFeed } from "./prewarm";
 import { reconcile } from "./reconcile";
@@ -165,6 +175,8 @@ type Active = {
   stream?: ReturnType<typeof createMarketStream>;
   preOpenFeed?: ReturnType<typeof createPreOpenFeed>;
   preOpenCache?: { t: number; bars: Bar[]; prev: Round | null };
+  preOpenLogCache?: { t: number; log: Ledger };
+  preOpenLastScanKey?: string;
   preOpenDone?: number;
   monitor?: ReturnType<typeof watchReceipt>;
   // Status display only. Mutations always read the account ledger afresh.
@@ -1192,6 +1204,8 @@ export function createBackground(
       s.preOpenFeed.stop();
       s.preOpenFeed = undefined;
       s.preOpenCache = undefined;
+      s.preOpenLogCache = undefined;
+      s.preOpenLastScanKey = undefined;
     }
   }
   function activate(s: Active) {
@@ -2026,10 +2040,18 @@ export function createBackground(
       t + 300 + gtdGrantThrough < s.expires &&
       s.preOpenDone !== t + 300 &&
       s.attempted !== t + 300 &&
-      s.completed !== t + 300
+      s.completed !== t + 300 &&
+      !(s.gtd && !s.gtd.done)
     ) {
-      const targetMs = (t + 300 - preOpen.leadSec) * 1000;
-      delay = Math.min(delay, Math.max(50, targetMs - ms));
+      const nextSlot = t + 300;
+      const winStartMs = (nextSlot - preOpen.leadSec) * 1000;
+      if (ms < winStartMs) {
+        delay = Math.min(delay, Math.max(50, winStartMs - ms));
+      } else if (now < nextSlot) {
+        // 1Hz whole-second scan across [t - leadSec, t - 1] (reuses live WS book, zero REST spam)
+        const nextSecMs = (now + 1) * 1000 + 25;
+        delay = Math.min(delay, Math.max(120, Math.min(1000, nextSecMs - ms)));
+      }
     }
     delay = Math.max(100, delay);
     expectProgress(delay);
@@ -2066,8 +2088,8 @@ export function createBackground(
     if (
       state.plan?.preOpen?.enabled &&
       s.preOpenCache?.t !== t &&
-      now >= t - 55 &&
-      now < t - 4
+      now >= t - 60 &&
+      now < t - 1
     ) {
       void io
         .preOpenContext(db, t)
@@ -2134,16 +2156,38 @@ export function createBackground(
   ): Promise<boolean> {
     const p = state.plan!;
     const prePlan = p.preOpen!;
+    const resolvedPre = resolvePreOpenPlan(prePlan);
     const w = s.client!;
-    s.preOpenDone = nextT;
+
+    // Hard single-round mutex: never evaluate or dispatch a second order once
+    // this slot is locked, attempted, completed, or has an unclosed resting GTD.
+    if (
+      s.preOpenDone === nextT ||
+      s.attempted === nextT ||
+      s.completed === nextT ||
+      (s.gtd && !s.gtd.done)
+    ) {
+      return false;
+    }
 
     const dSec = -(nextT - now);
+    const tau = -dSec;
+    if (tau < 1 || tau > resolvedPre.leadSec) return false;
+
+    const scanKey = nextT + ":" + now;
+    if (s.preOpenLastScanKey === scanKey) return false;
+    s.preOpenLastScanKey = scanKey;
+    const isFinalPreSecond = tau <= 1;
+
     const secRes = s.preOpenFeed?.buildSecBars(nextT, dSec);
     if (!secRes || !secRes.ok) {
       const why = secRes ? secRes.reason : "preopen_feed_unavailable";
-      set({
-        message: "盘前腿已降级（" + why + "），等待常规 V2.2 开局回落。",
-      });
+      if (isFinalPreSecond || resolvedPre.leadSec <= 3) {
+        s.preOpenDone = nextT;
+        set({
+          message: "盘前腿已降级（" + why + "），等待常规开局回落。",
+        });
+      }
       return false;
     }
 
@@ -2154,6 +2198,7 @@ export function createBackground(
     check(s);
     if (state.paused || !ctx || ctx.bars.length !== 60 || seconds() >= nextT)
       return false;
+    s.preOpenCache = { t: nextT, bars: ctx.bars, prev: ctx.prev };
 
     // Missing data is not evidence of zero losses. When the previous slot
     // is still open, require the signal to survive its losing branch. With
@@ -2176,6 +2221,32 @@ export function createBackground(
       })
     )
       return false;
+
+    // Reuse cached per-slot ledger during idle 1Hz scanning (zero REST/DB spam);
+    // authoritative reserve still verifies live ledger atomically inside execute().
+    const log =
+      s.preOpenLogCache?.t === nextT
+        ? s.preOpenLogCache.log
+        : await list(s).catch(() => null);
+    check(s);
+    if (state.paused || !log || seconds() >= nextT) return false;
+    healthy(s, "ledger");
+    if (!updateProgress(log)) return false;
+    // Only cache once sequence is ready so settling-to-ready transitions are seen immediately.
+    s.preOpenLogCache = { t: nextT, log };
+    const seq = log.sequence!;
+    if (log.rows.some((row) => row.t === nextT)) {
+      s.preOpenDone = nextT;
+      s.completed = nextT;
+      return true;
+    }
+
+    const twapKnown =
+      secRes.secBars.reduce(
+        (acc, b) => acc + 0.25 * (b.o + b.h + b.l + b.c),
+        0,
+      ) / secRes.secBars.length;
+
     const official = prev.official?.side;
     const previousSide = prev.picks[p.mode].side;
     const outcome =
@@ -2184,34 +2255,60 @@ export function createBackground(
         : previousSide === 1
           ? -1
           : 1;
-    const branch = priorStateForOutcome(prev, outcome);
+    const spotMeta: StreakMeta = priorStateForOutcome(prev, outcome).context[
+      p.mode
+    ];
+
+    const prevExecRow = log.rows.find(
+      (row) =>
+        row.t === nextT - 300 &&
+        (row.status === "matched" || row.assumed === true),
+    );
+    const execMeta = execPriorState(log.rows, nextT, {
+      decaySlots: resolvedPre.execStreakDecaySlots,
+      prevEst:
+        prevExecRow && prev.anchor > 0
+          ? {
+              t: nextT - 300,
+              side: prevExecRow.side,
+              anchor: prev.anchor,
+              twapKnown,
+              tieGuardBp: 2.0,
+            }
+          : null,
+    });
+    const activeMeta: StreakMeta =
+      resolvedPre.streakSource === "spot"
+        ? spotMeta
+        : resolvedPre.streakSource === "dual"
+          ? mergeDualStreak(spotMeta, execMeta)
+          : execMeta;
+
     const preSignal = preOpenOpening(
       nextT,
       ctx.bars,
       secRes.secBars,
-      branch.prior[p.mode],
-      branch.context[p.mode],
+      activeMeta.prior,
+      activeMeta,
+      {
+        earlyDecay:
+          resolvedPre.preset === "early20s" ||
+          (resolvedPre.preset !== "route1a" && tau > 3),
+      },
     );
-    if (!preSignal || preSignal.pick.side === 0) return false;
+    if (!preSignal || preSignal.pick.side === 0) {
+      if (isFinalPreSecond) s.preOpenDone = nextT;
+      return false;
+    }
     const side = preSignal.pick.side as Direction;
 
-    const log = await list(s).catch(() => null);
-    check(s);
-    if (state.paused || !log || seconds() >= nextT) return false;
-    healthy(s, "ledger");
-    if (!updateProgress(log)) return false;
-    const seq = log.sequence!;
-    if (log.rows.some((row) => row.t === nextT)) {
-      s.completed = nextT;
-      return true;
-    }
-
     const principal = principalFor(p, seq.step);
-    if (principal > prePlan.maxNotionalCents) {
+    if (principal > resolvedPre.maxNotionalCents) {
+      s.preOpenDone = nextT;
       set({
         message:
           "盘前本金超出浅深度上限（$" +
-          (prePlan.maxNotionalCents / 100).toFixed(0) +
+          (resolvedPre.maxNotionalCents / 100).toFixed(0) +
           "），等待常规开局回落。",
       });
       return false;
@@ -2271,6 +2368,7 @@ export function createBackground(
     // midnight the list returned the previous day, not the new budget.
     const today = nextT >= midnightAfter(now) ? 0 : log.today;
     if (today + cost > p.daily) {
+      s.preOpenDone = nextT;
       s.completed = nextT;
       waitForBudget(seconds());
       return true;
@@ -2283,12 +2381,19 @@ export function createBackground(
       evaluatedAt,
       principal / 100,
       p.limit,
-      prePlan,
+      resolvedPre,
     );
     if (!routed.decision || routed.reason) {
-      if (routed.reason) set({ message: routed.reason });
+      if (isFinalPreSecond || !routed.retryable) {
+        if (isFinalPreSecond) s.preOpenDone = nextT;
+        if (routed.reason) set({ message: routed.reason });
+      }
       return false;
     }
+
+    // Lock the slot's pre-open window before entering order execution so any
+    // dispatch or SpotCancel-driven cancellation strictly prevents duplicate entry.
+    s.preOpenDone = nextT;
 
     const decision = routed.decision;
     const isGtd = decision.route === "gtd";
@@ -2396,7 +2501,7 @@ export function createBackground(
         "盘前交易授权已变化",
       );
       const cur = seconds();
-      if (cur < nextT - prePlan.leadSec || cur >= nextT)
+      if (cur < nextT - resolvedPre.leadSec || cur >= nextT)
         throw new OrderCondition("盘前提交时段已结束");
       if (s.gtd?.t === nextT && s.gtd.cancelRequested)
         throw new OrderCondition("盘前挂单已触发撤单保护");
@@ -2416,7 +2521,7 @@ export function createBackground(
         cur,
         plan.amount,
         p.limit,
-        prePlan,
+        resolvedPre,
       );
       const latest = recheck.decision;
       if (
@@ -2872,6 +2977,8 @@ export function createBackground(
         return;
       }
       if (now - t < 2) return;
+      const fbHybrid = effectiveFallbackHybrid(p);
+      const fbEvGate = effectiveFallbackEvGate(p);
       const trace = traceFor(s, t);
       trace.stopSampler();
       clock?.opening(t);
@@ -2907,7 +3014,7 @@ export function createBackground(
           const { value, ms, at } = sample;
           try {
             const checkTime = seconds();
-            if (p.hybrid && prior.round) {
+            if (fbHybrid && prior.round) {
               const routed = routeLiveOrder(
                 prior.round,
                 p.mode,
@@ -2915,7 +3022,7 @@ export function createBackground(
                 checkTime,
                 prior.principal / 100,
                 p.limit,
-                { evGate: p.evGate },
+                { evGate: fbEvGate },
               );
               if (routed.reason) {
                 if (routed.retryable) throw new OrderCondition(routed.reason);
@@ -2942,7 +3049,7 @@ export function createBackground(
                   checkTime,
                   quick.amount,
                   p.limit,
-                  { evGate: p.evGate },
+                  { evGate: fbEvGate },
                 );
             }
           } catch (error) {
@@ -2969,8 +3076,18 @@ export function createBackground(
         reason?: "pending" | "abstain" | "stale" | "unavailable";
         venue?: ReviewVenue;
       } = {};
-      const [records, resultSignal] = await Promise.allSettled([
-        list(s),
+      const resolvedPreForFb = p.preOpen?.enabled
+        ? resolvePreOpenPlan(p.preOpen)
+        : null;
+      const useExecStreak =
+        resolvedPreForFb !== null && resolvedPreForFb.streakSource !== "spot";
+
+      let records: PromiseSettledResult<Ledger>;
+      let streakPolicy: StreakOverridePolicy | null = null;
+      let resultSignal: PromiseSettledResult<
+        Awaited<ReturnType<typeof io.signal>>
+      >;
+      const readSignal = () =>
         health
           .read(
             "signal",
@@ -2982,32 +3099,76 @@ export function createBackground(
                 now,
                 (reason, venue) => Object.assign(report, { reason, venue }),
                 until,
+                streakPolicy,
               ),
             () => report.reason !== "unavailable" && report.reason !== "stale",
           )
-          .then((signal) => {
+          .then((sig) => {
+            const adjSig =
+              sig?.round && streakPolicy
+                ? {
+                    ...sig,
+                    round: reEvaluateOpeningPick(
+                      sig.round,
+                      p.mode,
+                      streakPolicy.source === "dual"
+                        ? mergeDualStreak(
+                            sig.round.streakMeta?.[p.mode],
+                            streakPolicy.execMeta,
+                          )
+                        : streakPolicy.execMeta,
+                    ),
+                  }
+                : sig;
+            if (adjSig?.round && adjSig.round.picks[p.mode]?.side === 0) {
+              report.reason = "abstain";
+              report.venue = adjSig.venue;
+              if (session === s && !state.paused && !trace.data.standard)
+                trace.standard(adjSig.venue, 0);
+              return null;
+            }
             if (session === s && !state.paused && !trace.data.standard) {
-              const side = signal?.round.picks[p.mode]?.side;
+              const side = adjSig?.round.picks[p.mode]?.side;
               if (
-                signal &&
-                signal.round.t === t &&
-                signal.round.source === "live" &&
-                (p.source === "auto" || signal.venue === p.source) &&
+                adjSig &&
+                adjSig.round.t === t &&
+                adjSig.round.source === "live" &&
+                (p.source === "auto" || adjSig.venue === p.source) &&
                 (side === 1 || side === -1 || side === 0)
               ) {
-                trace.standard(signal.venue, side);
+                trace.standard(adjSig.venue, side);
                 if (side)
                   history.event(
                     t,
                     side === 1 ? "开局信号看涨" : "开局信号看跌",
                     performance.now() - readStart,
                   );
-              } else if (!signal && report.reason === "abstain" && report.venue)
+              } else if (!adjSig && report.reason === "abstain" && report.venue)
                 trace.standard(report.venue, 0);
             }
-            return signal;
-          }),
-      ]);
+            return adjSig;
+          });
+
+      if (useExecStreak) {
+        try {
+          const val = await list(s);
+          records = { status: "fulfilled", value: val };
+          streakPolicy = {
+            source: resolvedPreForFb.streakSource,
+            execMeta: execPriorState(val.rows, t, {
+              decaySlots: resolvedPreForFb.execStreakDecaySlots,
+            }),
+          };
+        } catch (reason) {
+          records = { status: "rejected", reason };
+        }
+        [resultSignal] = await Promise.allSettled([readSignal()]);
+      } else {
+        [records, resultSignal] = await Promise.allSettled([
+          list(s),
+          readSignal(),
+        ]);
+      }
       check(s);
       if (state.paused) return;
       const signal =
@@ -3177,7 +3338,7 @@ export function createBackground(
       orderGtd = !!p.gtd;
       try {
         const evaluatedAt = seconds();
-        if (p.hybrid) {
+        if (fbHybrid) {
           const routed = routeLiveOrder(
             round,
             p.mode,
@@ -3185,7 +3346,7 @@ export function createBackground(
             evaluatedAt,
             principal / 100,
             p.limit,
-            { evGate: p.evGate },
+            { evGate: fbEvGate },
           );
           const decision = routed.decision;
           if (
@@ -3242,7 +3403,7 @@ export function createBackground(
             shareUnits,
           );
           checkEvGate(round, p.mode, book, evaluatedAt, plan.amount, p.limit, {
-            evGate: p.evGate,
+            evGate: fbEvGate,
             gtd: p.gtd,
           });
         }
@@ -3346,7 +3507,7 @@ export function createBackground(
             if (op === "reserve") {
               guard();
               if (p.late) checkIntent(order, latestBook, seconds());
-              checkOrderEv(round, order, latestBook, seconds());
+              checkOrderEv(round, order, latestBook, seconds(), fbEvGate);
               ensure(
                 p.total === undefined || state.spent + cost <= p.total,
                 totalMessage,
@@ -3376,7 +3537,7 @@ export function createBackground(
                 });
                 guard();
                 if (p.late) checkIntent(order, latestBook, seconds());
-                checkOrderEv(round, order, latestBook, seconds());
+                checkOrderEv(round, order, latestBook, seconds(), fbEvGate);
                 hold = {
                   nonce,
                   account: s.account,
@@ -3465,6 +3626,7 @@ export function createBackground(
           },
         },
         {
+          evGateOverride: fbEvGate,
           refresh: async () => {
             try {
               await refresh(w);
