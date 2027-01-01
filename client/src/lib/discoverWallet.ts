@@ -2,7 +2,7 @@ import { createPublicClient, WalletType } from "@polymarket/client";
 import { isWalletDeployed } from "@polymarket/client/actions";
 import { getAddress, zeroAddress } from "viem";
 import { depositCandidates } from "../../../shared/deposit";
-import { findOKX } from "./liveWallet";
+import { findOKX } from "./okxAuth";
 
 // Discovery is deliberately separate from createSecureClient: its default
 // wallet path may also deploy an account. Only two public GETs are allowed.

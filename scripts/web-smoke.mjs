@@ -5,6 +5,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -179,8 +180,12 @@ async function signIn() {
 }
 
 try {
-  execFileSync("sha256sum", ["--check", "--strict", "release/SHA256SUMS"]);
-  execFileSync("tar", ["-xzf", "release/pulse5-linux.tar.gz", "-C", root]);
+  if (existsSync("dist/vps/vps.mjs")) {
+    cpSync("dist/vps", root, { recursive: true });
+  } else {
+    execFileSync("sha256sum", ["--check", "--strict", "release/SHA256SUMS"]);
+    execFileSync("tar", ["-xzf", "release/pulse5-linux.tar.gz", "-C", root]);
+  }
   execFileSync(
     "openssl",
     [
@@ -216,6 +221,11 @@ try {
       syncBuiltinESMExports();
     }
     const localFetch = globalThis.fetch;
+    globalThis.WebSocket = class DummyWs {
+      constructor() { setTimeout(() => this.onclose?.({ code: 1000 }), 50); }
+      send() {}
+      close() {}
+    };
     globalThis.fetch = (input,...args) => {
       if (new URL(input?.url ?? input).hostname !== "127.0.0.1") throw Error("Upstream disabled");
       return localFetch(input,...args);

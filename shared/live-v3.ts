@@ -1,0 +1,469 @@
+import type { Direction, Mode, Signal, StreakSource } from "./pulse";
+
+export const LIVE_ENGINE_VERSION = "3.0.0" as const;
+
+export type ExecutionMode = "paper" | "live";
+
+export type LivePreset = "fast-hybrid" | "early20s" | "fast-fak";
+
+export type OrderChannel =
+  | "preopen_fok"
+  | "preopen_fak"
+  | "preopen_maker"
+  | "fallback_fok";
+
+export type OrderExecutionStatus =
+  | "intent"
+  | "submitted"
+  | "resting"
+  | "partial"
+  | "filled"
+  | "canceled"
+  | "rejected"
+  | "unknown"
+  | "aborted";
+
+export type EnginePhase =
+  | "idle"
+  | "preparing"
+  | "prepared"
+  | "running"
+  | "paused"
+  | "killed"
+  | "stopped";
+
+export type FeedSourceId = "coinbase" | "kraken" | "bitstamp" | "binance_1s";
+
+export type LiveEngineConfig = {
+  /** Paper/Shadow mode is the mandatory safe default; Live requires explicit unlock + session grant. */
+  executionMode: ExecutionMode;
+  preset: LivePreset;
+  /** Signal tier for post-open fallback (pre-open uses V2.4 calibrated 1s-TWAP model). */
+  mode: Mode;
+  /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
+  leadSec: number;
+  /** Strictly flat USD stake per trade (ZERO martingale — never scales up after losses). */
+  stakeUsd: number;
+  /** Hard pre-open shallow-book notional cap in USD (default $150). */
+  preOpenMaxNotionalUsd: number;
+  /** Maximum acceptable buy price (0.50..0.85, default 0.76). */
+  maxBuyPrice: number;
+  /** Daily cumulative spend cap in USD. */
+  dailySpendCapUsd: number;
+  /** Hard daily realized loss stop in USD (halts new entries when hit). */
+  dailyLossLimitUsd: number;
+  /** Maximum unsettled concurrent open exposure in USD. */
+  maxOpenExposureUsd: number;
+  /** Pause trading after N consecutive execution losses (0 = use model anti-streak only). */
+  maxConsecutiveLosses: number;
+  /** Anti-streak source: execution receipts with 2h decay (default), spot, or dual-lock. */
+  streakSource: StreakSource;
+  /** Idle decay slots for execution streak (default 24 = 2 hours). */
+  execStreakDecaySlots: number;
+  /** Enable clean V2.2-T1 FOK-only fallback right after open if pre-open didn't fire. */
+  enablePostOpenFallback: boolean;
+  /** Pre-open FOK aggressive cap (default 0.70 for hybrid, 0.76 for fast-fak). */
+  fokCap: number;
+  /** Pre-open FOK sweep cap (default 0.74 for hybrid, 0.78 for fast-fak). */
+  fokSweepCap: number;
+  /** Enable PostOnly maker channel between fokCap and maxBuyPrice when prior < 2. */
+  enableMaker: boolean;
+  /** PostOnly offset below bestAsk (default 0.02 = 2¢). */
+  makerOffset: number;
+  /** Seconds after slot open to actively cancel resting pre-open maker (default 20s). */
+  makerCancelAfterOpenSec: number;
+  /** Adverse spot move in bps that triggers immediate SpotCancel (default 2.0bp). */
+  spotCancelBp: number;
+  /** Minimum market implied probability guard (default 0.56). */
+  minMarketProb: number;
+  /** Max positive divergence probSpot - marketMid before toxic-flow block (default 0.10). */
+  maxModelDivergence: number;
+  /** Max allowed NTP/CLOB server clock drift in ms (default 100ms). */
+  maxClockDriftMs: number;
+  /** Max allowed L2 WS book age in ms on the hot path (default 1500ms). */
+  maxBookAgeMs: number;
+};
+
+export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
+  executionMode: "paper",
+  preset: "fast-hybrid",
+  mode: "base",
+  leadSec: 2,
+  stakeUsd: 25,
+  preOpenMaxNotionalUsd: 150,
+  maxBuyPrice: 0.76,
+  dailySpendCapUsd: 500,
+  dailyLossLimitUsd: 150,
+  maxOpenExposureUsd: 150,
+  maxConsecutiveLosses: 4,
+  streakSource: "exec",
+  execStreakDecaySlots: 24,
+  enablePostOpenFallback: true,
+  fokCap: 0.7,
+  fokSweepCap: 0.74,
+  enableMaker: true,
+  makerOffset: 0.02,
+  makerCancelAfterOpenSec: 20,
+  spotCancelBp: 2.0,
+  minMarketProb: 0.56,
+  maxModelDivergence: 0.1,
+  maxClockDriftMs: 100,
+  maxBookAgeMs: 1500,
+};
+
+export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
+  if (preset === "early20s") {
+    return {
+      preset: "early20s",
+      leadSec: 20,
+      fokCap: 0.7,
+      fokSweepCap: 0.74,
+      enableMaker: true,
+      makerOffset: 0.02,
+      makerCancelAfterOpenSec: 20,
+      spotCancelBp: 2.0,
+      enablePostOpenFallback: true,
+    };
+  }
+  if (preset === "fast-fak") {
+    return {
+      preset: "fast-fak",
+      leadSec: 3,
+      fokCap: 0.76,
+      fokSweepCap: 0.78,
+      enableMaker: false,
+      enablePostOpenFallback: true,
+    };
+  }
+  return {
+    preset: "fast-hybrid",
+    leadSec: 2,
+    fokCap: 0.7,
+    fokSweepCap: 0.74,
+    enableMaker: true,
+    makerOffset: 0.02,
+    makerCancelAfterOpenSec: 20,
+    spotCancelBp: 2.0,
+    enablePostOpenFallback: true,
+  };
+}
+
+export function normalizeLiveConfig(
+  patch?: Partial<LiveEngineConfig> | null,
+  base: LiveEngineConfig = DEFAULT_LIVE_CONFIG,
+): LiveEngineConfig {
+  const preset: LivePreset =
+    patch?.preset && ["fast-hybrid", "early20s", "fast-fak"].includes(patch.preset)
+      ? patch.preset
+      : base.preset;
+  const presetPatch =
+    patch?.preset && patch.preset !== base.preset ? presetDefaults(preset) : {};
+  const merged = { ...base, ...presetPatch, ...patch, preset };
+  const clamp = (v: number, lo: number, hi: number, fallback: number) =>
+    Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  const executionMode: ExecutionMode =
+    merged.executionMode === "live" ? "live" : "paper";
+  const mode: Mode =
+    merged.mode === "strict" || merged.mode === "normal" || merged.mode === "base"
+      ? merged.mode
+      : "base";
+  const streakSource: StreakSource =
+    merged.streakSource === "spot" ||
+    merged.streakSource === "dual" ||
+    merged.streakSource === "exec"
+      ? merged.streakSource
+      : "exec";
+  const maxBuyPrice = Number(
+    clamp(merged.maxBuyPrice, 0.5, 0.85, 0.76).toFixed(2),
+  );
+  const fokCap = Number(
+    Math.min(maxBuyPrice, clamp(merged.fokCap, 0.5, 0.85, 0.7)).toFixed(2),
+  );
+  const fokSweepCap = Number(
+    Math.min(
+      Math.max(maxBuyPrice, fokCap),
+      clamp(merged.fokSweepCap, fokCap, 0.88, 0.74),
+    ).toFixed(2),
+  );
+  const stakeUsd = Number(clamp(merged.stakeUsd, 1, 500, 25).toFixed(2));
+  const preOpenMaxNotionalUsd = Number(
+    clamp(merged.preOpenMaxNotionalUsd, 5, 500, 150).toFixed(2),
+  );
+  return {
+    executionMode,
+    preset,
+    mode,
+    leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
+    stakeUsd,
+    preOpenMaxNotionalUsd,
+    maxBuyPrice,
+    dailySpendCapUsd: Number(
+      clamp(merged.dailySpendCapUsd, stakeUsd, 50000, 500).toFixed(2),
+    ),
+    dailyLossLimitUsd: Number(
+      clamp(merged.dailyLossLimitUsd, 5, 50000, 150).toFixed(2),
+    ),
+    maxOpenExposureUsd: Number(
+      clamp(merged.maxOpenExposureUsd, stakeUsd, 10000, 150).toFixed(2),
+    ),
+    maxConsecutiveLosses: Math.round(
+      clamp(merged.maxConsecutiveLosses, 0, 10, 4),
+    ),
+    streakSource,
+    execStreakDecaySlots: Math.round(
+      clamp(merged.execStreakDecaySlots, 0, 288, 24),
+    ),
+    enablePostOpenFallback: Boolean(merged.enablePostOpenFallback),
+    fokCap,
+    fokSweepCap,
+    enableMaker: Boolean(merged.enableMaker),
+    makerOffset: Number(clamp(merged.makerOffset, 0.01, 0.08, 0.02).toFixed(2)),
+    makerCancelAfterOpenSec: Math.round(
+      clamp(merged.makerCancelAfterOpenSec, 5, 60, 20),
+    ),
+    spotCancelBp: Number(clamp(merged.spotCancelBp, 0.5, 20, 2.0).toFixed(1)),
+    minMarketProb: Number(
+      clamp(merged.minMarketProb, 0.5, 0.7, 0.56).toFixed(2),
+    ),
+    maxModelDivergence: Number(
+      clamp(merged.maxModelDivergence, 0.03, 0.3, 0.1).toFixed(2),
+    ),
+    maxClockDriftMs: Math.round(clamp(merged.maxClockDriftMs, 30, 500, 100)),
+    maxBookAgeMs: Math.round(clamp(merged.maxBookAgeMs, 300, 8000, 1500)),
+  };
+}
+
+export type SignalSourceHealth = {
+  id: FeedSourceId;
+  label: string;
+  role: "primary_usd" | "backup_usd" | "basis_fallback";
+  connected: boolean;
+  status: "healthy" | "degraded" | "offline";
+  price: number | null;
+  lastTickAgeMs: number | null;
+  reconnects: number;
+  zombieKills: number;
+  basisBp: number | null;
+};
+
+export type SignalHubSnapshot = {
+  running: boolean;
+  usable: boolean;
+  activeSource: FeedSourceId | null;
+  spotUsd: number | null;
+  basisBp: number | null;
+  crossReturnDiffBp: number | null;
+  contextBarsReady: boolean;
+  contextLastBarT: number | null;
+  contextSource: string | null;
+  healthyUsdCount: number;
+  sources: SignalSourceHealth[];
+  reason: string;
+};
+
+export type BookLevelSnapshot = {
+  price: number;
+  size: number;
+};
+
+export type BookSideSnapshot = {
+  assetId: string;
+  bestBid: number | null;
+  bestAsk: number | null;
+  top3AskDepthUsd: number;
+  bids: BookLevelSnapshot[];
+  asks: BookLevelSnapshot[];
+  updatedAtMs: number;
+};
+
+export type PrewarmSnapshot = {
+  slotT: number;
+  slotEndT: number;
+  ready: boolean;
+  conditionId: string | null;
+  upTokenId: string | null;
+  downTokenId: string | null;
+  version: "v1" | "v2" | null;
+  tickSize: number | null;
+  minOrderSize: number | null;
+  negRisk: boolean | null;
+  feeRate: number | null;
+  feeExponent: number | null;
+  acceptingOrders: boolean;
+  bookConnected: boolean;
+  bookReady: boolean;
+  bookAgeMs: number | null;
+  up: BookSideSnapshot | null;
+  down: BookSideSnapshot | null;
+  accountCheckedAgeMs: number | null;
+  balanceUsd: number | null;
+  allowanceOk: boolean;
+  closeOnly: boolean | null;
+  country: string | null;
+  clockSynced: boolean;
+  clockDriftMs: number | null;
+  clockRttMs: number | null;
+  keepAliveWarm: boolean;
+  warmedInMs: number | null;
+  issues: string[];
+};
+
+export type NextSlotPrediction = {
+  slotT: number;
+  slotEndT: number;
+  nowMs: number;
+  secondsToOpen: number;
+  stage: "waiting" | "accumulating" | "preview" | "actionable" | "open_fallback";
+  twapLockedSec: number;
+  twapLockedPct: number;
+  twapKnown: number | null;
+  spotUsd: number | null;
+  sourceUsed: FeedSourceId | null;
+  side: Signal;
+  rawSide: Signal;
+  zPre: number | null;
+  probSpot: number | null;
+  probPosterior: number | null;
+  needProb: number | null;
+  priorLosses: number;
+  veto: string | null;
+  route: "fok" | "fak" | "gtd" | "skip";
+  routeReason: string;
+  bestAsk: number | null;
+  vwapAsk: number | null;
+  depthUsd: number;
+  netEvCents: number | null;
+  limitPrice: number | null;
+  prewarmed: boolean;
+  readyToFire: boolean;
+};
+
+export type LatencyBreakdownMs = {
+  signalAtMs: number;
+  guardMs: number;
+  routeMs: number;
+  lockMs: number;
+  signMs: number;
+  dispatchMs: number;
+  localTotalMs: number;
+  clobRttMs: number | null;
+  totalToAckMs: number | null;
+  /** Hard architectural invariant: MUST always be 0 on the hot path. */
+  hotPathRestCalls: number;
+};
+
+export type LiveOrderRecord = {
+  id: string;
+  mode: ExecutionMode;
+  slotT: number;
+  slotEndT: number;
+  side: Direction;
+  preset: LivePreset;
+  channel: OrderChannel;
+  orderType: "FOK" | "FAK" | "GTD";
+  postOnly: boolean;
+  limitPrice: number;
+  fillPrice: number | null;
+  requestedUsd: number;
+  filledShares: number;
+  filledUsd: number;
+  feeUsd: number;
+  status: OrderExecutionStatus;
+  orderId: string | null;
+  conditionId: string;
+  tokenId: string;
+  decisionReason: string;
+  winner: Direction | null;
+  pnlUsd: number | null;
+  latency: LatencyBreakdownMs;
+  createdAtMs: number;
+  updatedAtMs: number;
+};
+
+export type LatencySummary = {
+  sampleCount: number;
+  localP50Ms: number | null;
+  localP95Ms: number | null;
+  localP99Ms: number | null;
+  clobRttP50Ms: number | null;
+  zeroRestCompliant: boolean;
+};
+
+export type RiskSummary = {
+  dailySpentUsd: number;
+  dailyRealizedPnlUsd: number;
+  openExposureUsd: number;
+  consecutiveLosses: number;
+  execPriorTier: number;
+  lastMissDir: Signal;
+  dailyLossTripped: boolean;
+  streakBrakeTripped: boolean;
+  killSwitched: boolean;
+  killSwitchReason: string | null;
+};
+
+export type EngineEvent = {
+  id: number;
+  atMs: number;
+  slotT: number | null;
+  level: "info" | "warn" | "error" | "trade";
+  kind: string;
+  message: string;
+};
+
+export type WalletBindingSummary = {
+  owner: string | null;
+  wallet: string | null;
+  sessionAddress: string | null;
+  validUntil: number | null;
+  authorized: boolean;
+};
+
+export type EngineSnapshot = {
+  version: typeof LIVE_ENGINE_VERSION;
+  nowMs: number;
+  phase: EnginePhase;
+  executionMode: ExecutionMode;
+  paused: boolean;
+  message: string;
+  config: LiveEngineConfig;
+  wallet: WalletBindingSummary;
+  signalHub: SignalHubSnapshot;
+  nextSlot: NextSlotPrediction;
+  prewarm: PrewarmSnapshot;
+  risk: RiskSummary;
+  latency: LatencySummary;
+  orders: LiveOrderRecord[];
+  events: EngineEvent[];
+  stats: {
+    totalOrders: number;
+    filledOrders: number;
+    settledOrders: number;
+    wins: number;
+    losses: number;
+    winRatePct: number | null;
+    realizedPnlUsd: number;
+    totalFeesUsd: number;
+  };
+};
+
+export type EngineCommand =
+  | { op: "snapshot" }
+  | { op: "status"; compact?: boolean }
+  | { op: "configure"; config: Partial<LiveEngineConfig> }
+  | { op: "prepare"; owner: string; wallet: string; country?: string }
+  | {
+      op: "start";
+      executionMode: ExecutionMode;
+      config?: Partial<LiveEngineConfig>;
+      token?: string;
+      validUntil?: number;
+      confirmed: boolean;
+    }
+  | { op: "pause" }
+  | { op: "resume"; confirmed: boolean }
+  | { op: "kill_switch"; reason?: string }
+  | { op: "clear_kill_switch"; confirmed: boolean }
+  | { op: "stop" }
+  | { op: "reconcile" }
+  | { op: "statistics"; days: number };

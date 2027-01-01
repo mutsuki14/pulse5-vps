@@ -254,10 +254,10 @@ async function handle(req, env, ctx) {
       return fail(400);
     return env.VPS(input);
   }
-  if (path === "/api/live/background") {
+  if (path === "/api/live/background" || path === "/api/live/engine") {
     if (!post || !env.BACKGROUND) return fail(404);
     const body = await req.text();
-    if (body.length > 3000) return fail(413);
+    if (body.length > 4096) return fail(413);
     let input;
     try {
       input = JSON.parse(body);

@@ -1,0 +1,708 @@
+import type { D1 } from "../db";
+import type { Direction, ExecOrderOutcome, StreakMeta } from "../../shared/pulse";
+import { execPriorState } from "../../shared/engine";
+import type {
+  EngineEvent,
+  ExecutionMode,
+  LatencyBreakdownMs,
+  LatencySummary,
+  LiveOrderRecord,
+  LivePreset,
+  OrderChannel,
+  OrderExecutionStatus,
+} from "../../shared/live-v3";
+
+const SCHEMA_SQL = [
+  `CREATE TABLE IF NOT EXISTS live_v3_orders (
+    id TEXT PRIMARY KEY NOT NULL,
+    owner TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('paper','live')),
+    slot_t INTEGER NOT NULL CHECK(slot_t > 0 AND slot_t % 300 = 0),
+    slot_end_t INTEGER NOT NULL,
+    side INTEGER NOT NULL CHECK(side IN (-1,1)),
+    preset TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    order_type TEXT NOT NULL CHECK(order_type IN ('FOK','FAK','GTD')),
+    post_only INTEGER NOT NULL DEFAULT 0,
+    limit_price REAL NOT NULL,
+    fill_price REAL,
+    requested_usd REAL NOT NULL,
+    filled_shares REAL NOT NULL DEFAULT 0,
+    filled_usd REAL NOT NULL DEFAULT 0,
+    fee_usd REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    order_id TEXT,
+    condition_id TEXT NOT NULL,
+    token_id TEXT NOT NULL,
+    decision_reason TEXT NOT NULL,
+    winner INTEGER CHECK(winner IS NULL OR winner IN (-1,1)),
+    pnl_usd REAL,
+    latency_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS live_v3_owner_mode_slot
+   ON live_v3_orders (owner, mode, slot_t)`,
+  `CREATE INDEX IF NOT EXISTS live_v3_mode_created
+   ON live_v3_orders (mode, created_at_ms DESC)`,
+  `CREATE TABLE IF NOT EXISTS live_v3_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    slot_t INTEGER,
+    level TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS live_v3_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  )`,
+];
+
+type RawOrderRow = {
+  id: string;
+  mode: ExecutionMode;
+  slot_t: number;
+  slot_end_t: number;
+  side: Direction;
+  preset: LivePreset;
+  channel: OrderChannel;
+  order_type: "FOK" | "FAK" | "GTD";
+  post_only: number;
+  limit_price: number;
+  fill_price: number | null;
+  requested_usd: number;
+  filled_shares: number;
+  filled_usd: number;
+  fee_usd: number;
+  status: OrderExecutionStatus;
+  order_id: string | null;
+  condition_id: string;
+  token_id: string;
+  decision_reason: string;
+  winner: Direction | null;
+  pnl_usd: number | null;
+  latency_json: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+};
+
+function parseOrder(r: RawOrderRow): LiveOrderRecord {
+  let latency: LatencyBreakdownMs;
+  try {
+    latency = JSON.parse(r.latency_json) as LatencyBreakdownMs;
+  } catch {
+    latency = {
+      signalAtMs: r.created_at_ms,
+      guardMs: 0,
+      routeMs: 0,
+      lockMs: 0,
+      signMs: 0,
+      dispatchMs: 0,
+      localTotalMs: 0,
+      clobRttMs: null,
+      totalToAckMs: null,
+      hotPathRestCalls: 0,
+    };
+  }
+  return {
+    id: r.id,
+    mode: r.mode,
+    slotT: r.slot_t,
+    slotEndT: r.slot_end_t,
+    side: r.side,
+    preset: r.preset,
+    channel: r.channel,
+    orderType: r.order_type,
+    postOnly: r.post_only === 1,
+    limitPrice: r.limit_price,
+    fillPrice: r.fill_price,
+    requestedUsd: r.requested_usd,
+    filledShares: r.filled_shares,
+    filledUsd: r.filled_usd,
+    feeUsd: r.fee_usd,
+    status: r.status,
+    orderId: r.order_id,
+    conditionId: r.condition_id,
+    tokenId: r.token_id,
+    decisionReason: r.decision_reason,
+    winner: r.winner,
+    pnlUsd: r.pnl_usd,
+    latency,
+    createdAtMs: r.created_at_ms,
+    updatedAtMs: r.updated_at_ms,
+  };
+}
+
+/** Beijing day start (UTC+8 00:00) in Unix seconds. */
+export function bjtDayStartSec(nowSec: number): number {
+  const offset = 8 * 3600;
+  return Math.floor((nowSec + offset) / 86400) * 86400 - offset;
+}
+
+function percentile(sorted: number[], p: number): number | null {
+  if (!sorted.length) return null;
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(sorted.length * p) - 1),
+  );
+  return Number(sorted[idx].toFixed(2));
+}
+
+export class LiveStore {
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(private readonly db: D1) {}
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        // Best-effort WAL & synchronous=NORMAL for microsecond hot-path intent lock.
+        try {
+          await this.db.prepare("PRAGMA journal_mode=WAL").first();
+          await this.db.prepare("PRAGMA synchronous=NORMAL").first();
+        } catch {
+          // In-memory SQLite or D1 ignores WAL pragma safely.
+        }
+        for (const sql of SCHEMA_SQL) {
+          await this.db.prepare(sql).run();
+        }
+        this.initialized = true;
+      })();
+    }
+    await this.initPromise;
+  }
+
+  /**
+   * Atomic single-slot idempotency lock: enforces UNIQUE(owner, mode, slot_t)
+   * BEFORE the order leaves the process, so crashes or timeouts can never double-order.
+   */
+  async claimSlotIntent(
+    owner: string,
+    record: LiveOrderRecord,
+  ): Promise<boolean> {
+    await this.init();
+    const res = await this.db
+      .prepare(
+        `INSERT OR IGNORE INTO live_v3_orders (
+          id, owner, mode, slot_t, slot_end_t, side, preset, channel, order_type, post_only,
+          limit_price, fill_price, requested_usd, filled_shares, filled_usd, fee_usd,
+          status, order_id, condition_id, token_id, decision_reason, winner, pnl_usd,
+          latency_json, created_at_ms, updated_at_ms
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        record.id,
+        owner,
+        record.mode,
+        record.slotT,
+        record.slotEndT,
+        record.side,
+        record.preset,
+        record.channel,
+        record.orderType,
+        record.postOnly ? 1 : 0,
+        record.limitPrice,
+        record.fillPrice,
+        record.requestedUsd,
+        record.filledShares,
+        record.filledUsd,
+        record.feeUsd,
+        record.status,
+        record.orderId,
+        record.conditionId,
+        record.tokenId,
+        record.decisionReason,
+        record.winner,
+        record.pnlUsd,
+        JSON.stringify(record.latency),
+        record.createdAtMs,
+        record.updatedAtMs,
+      )
+      .run();
+    return res.meta.changes === 1;
+  }
+
+  async updateOrder(
+    id: string,
+    patch: {
+      status?: OrderExecutionStatus;
+      orderId?: string | null;
+      fillPrice?: number | null;
+      filledShares?: number;
+      filledUsd?: number;
+      feeUsd?: number;
+      winner?: Direction | null;
+      pnlUsd?: number | null;
+      decisionReason?: string;
+      latency?: LatencyBreakdownMs;
+      updatedAtMs?: number;
+    },
+  ): Promise<void> {
+    await this.init();
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    const push = (col: string, val: string | number | null) => {
+      sets.push(`${col}=?`);
+      params.push(val);
+    };
+    if (patch.status !== undefined) push("status", patch.status);
+    if (patch.orderId !== undefined) push("order_id", patch.orderId);
+    if (patch.fillPrice !== undefined) push("fill_price", patch.fillPrice);
+    if (patch.filledShares !== undefined)
+      push("filled_shares", patch.filledShares);
+    if (patch.filledUsd !== undefined) push("filled_usd", patch.filledUsd);
+    if (patch.feeUsd !== undefined) push("fee_usd", patch.feeUsd);
+    if (patch.winner !== undefined) push("winner", patch.winner);
+    if (patch.pnlUsd !== undefined) push("pnl_usd", patch.pnlUsd);
+    if (patch.decisionReason !== undefined)
+      push("decision_reason", patch.decisionReason);
+    if (patch.latency !== undefined)
+      push("latency_json", JSON.stringify(patch.latency));
+    push("updated_at_ms", patch.updatedAtMs ?? Date.now());
+    params.push(id);
+    await this.db
+      .prepare(`UPDATE live_v3_orders SET ${sets.join(",")} WHERE id=?`)
+      .bind(...params)
+      .run();
+  }
+
+  async hasSlotClaim(
+    owner: string,
+    mode: ExecutionMode,
+    slotT: number,
+  ): Promise<boolean> {
+    await this.init();
+    const row = await this.db
+      .prepare(
+        "SELECT 1 AS ok FROM live_v3_orders WHERE owner=? AND mode=? AND slot_t=? LIMIT 1",
+      )
+      .bind(owner, mode, slotT)
+      .first<{ ok: number }>();
+    return !!row;
+  }
+
+  async listOrders(
+    mode: ExecutionMode,
+    limit = 60,
+  ): Promise<LiveOrderRecord[]> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        "SELECT * FROM live_v3_orders WHERE mode=? ORDER BY slot_t DESC, created_at_ms DESC LIMIT ?",
+      )
+      .bind(mode, limit)
+      .all<RawOrderRow>();
+    return results.map(parseOrder);
+  }
+
+  async listPendingReconciliation(
+    mode: ExecutionMode,
+  ): Promise<LiveOrderRecord[]> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        `SELECT * FROM live_v3_orders
+         WHERE mode=? AND (
+           status IN ('intent','submitted','resting','partial','unknown')
+           OR (status='filled' AND winner IS NULL)
+         )
+         ORDER BY slot_t ASC LIMIT 50`,
+      )
+      .bind(mode)
+      .all<RawOrderRow>();
+    return results.map(parseOrder);
+  }
+
+  /**
+   * Seamlessly reads both live_v3_orders and legacy v2.4 pulse_live_orders (read-only)
+   * when computing execution-state anti-streak on upgrade.
+   */
+  async computeExecStreak(
+    mode: ExecutionMode,
+    nowT: number,
+    decaySlots: number,
+    prevEst?: {
+      t: number;
+      side: Direction;
+      anchor: number;
+      twapKnown: number;
+      tieGuardBp?: number;
+    } | null,
+  ): Promise<StreakMeta> {
+    await this.init();
+    const { results: v3Rows } = await this.db
+      .prepare(
+        `SELECT slot_t AS t, side, status, winner
+         FROM live_v3_orders
+         WHERE mode=? AND slot_t < ? AND slot_t >= ?
+         ORDER BY slot_t ASC`,
+      )
+      .bind(mode, nowT, nowT - 86400)
+      .all<{
+        t: number;
+        side: Direction;
+        status: OrderExecutionStatus;
+        winner: Direction | null;
+      }>();
+
+    const outcomes: ExecOrderOutcome[] = [];
+    const seenT = new Set<number>();
+    for (const r of v3Rows) {
+      seenT.add(r.t);
+      if (r.status === "filled" || r.status === "partial") {
+        outcomes.push({
+          t: r.t,
+          side: r.side,
+          status: "matched",
+          winner: r.winner,
+        });
+      } else if (r.status === "unknown" || r.status === "submitted") {
+        outcomes.push({
+          t: r.t,
+          side: r.side,
+          status: "unknown",
+          assumed: true,
+          winner: r.winner,
+        });
+      }
+    }
+
+    // Read-only legacy continuity for live mode upgrade from v2.4.
+    if (mode === "live") {
+      try {
+        const { results: legacy } = await this.db
+          .prepare(
+            `SELECT t, side, status, winner, assumed_winner
+             FROM pulse_live_orders
+             WHERE t < ? AND t >= ? AND status IN ('matched','unknown','submitted','reserved')
+             ORDER BY t ASC`,
+          )
+          .bind(nowT, nowT - 86400)
+          .all<{
+            t: number;
+            side: Direction;
+            status: string;
+            winner: Direction | null;
+            assumed_winner: Direction | null;
+          }>();
+        for (const r of legacy) {
+          if (seenT.has(r.t)) continue;
+          outcomes.push({
+            t: r.t,
+            side: r.side,
+            status: r.status === "matched" ? "matched" : "unknown",
+            assumed: r.status !== "matched",
+            winner: r.winner ?? r.assumed_winner ?? null,
+          });
+        }
+      } catch {
+        // Legacy table absent in standalone test DBs — safe to skip.
+      }
+    }
+
+    return execPriorState(outcomes, nowT, { decaySlots, prevEst });
+  }
+
+  async dailyRiskTotals(
+    mode: ExecutionMode,
+    nowSec: number,
+  ): Promise<{
+    dailySpentUsd: number;
+    dailyRealizedPnlUsd: number;
+    openExposureUsd: number;
+    consecutiveLosses: number;
+  }> {
+    await this.init();
+    const dayStart = bjtDayStartSec(nowSec);
+    const { results } = await this.db
+      .prepare(
+        `SELECT slot_t, side, status, requested_usd, filled_usd, fee_usd, winner, pnl_usd
+         FROM live_v3_orders
+         WHERE mode=? AND slot_t >= ?
+         ORDER BY slot_t ASC`,
+      )
+      .bind(mode, dayStart - 86400)
+      .all<{
+        slot_t: number;
+        side: Direction;
+        status: OrderExecutionStatus;
+        requested_usd: number;
+        filled_usd: number;
+        fee_usd: number;
+        winner: Direction | null;
+        pnl_usd: number | null;
+      }>();
+
+    let dailySpentUsd = 0;
+    let dailyRealizedPnlUsd = 0;
+    let openExposureUsd = 0;
+    let consecutiveLosses = 0;
+
+    for (const r of results) {
+      const committed =
+        r.status === "filled" ||
+        r.status === "partial" ||
+        r.status === "submitted" ||
+        r.status === "resting" ||
+        r.status === "unknown" ||
+        r.status === "intent";
+      if (r.slot_t >= dayStart) {
+        if (committed) {
+          dailySpentUsd +=
+            r.filled_usd > 0 ? r.filled_usd + r.fee_usd : r.requested_usd;
+        }
+        if (r.pnl_usd !== null && Number.isFinite(r.pnl_usd)) {
+          dailyRealizedPnlUsd += r.pnl_usd;
+        }
+      }
+      if (
+        committed &&
+        r.winner === null &&
+        r.slot_t + 360 > nowSec // still open or awaiting official settlement
+      ) {
+        openExposureUsd +=
+          r.filled_usd > 0 ? r.filled_usd + r.fee_usd : r.requested_usd;
+      }
+      if (
+        (r.status === "filled" || r.status === "partial") &&
+        (r.winner === 1 || r.winner === -1)
+      ) {
+        if (r.winner === r.side) consecutiveLosses = 0;
+        else consecutiveLosses++;
+      }
+    }
+
+    return {
+      dailySpentUsd: Number(dailySpentUsd.toFixed(2)),
+      dailyRealizedPnlUsd: Number(dailyRealizedPnlUsd.toFixed(2)),
+      openExposureUsd: Number(openExposureUsd.toFixed(2)),
+      consecutiveLosses,
+    };
+  }
+
+  async latencySummary(mode: ExecutionMode): Promise<LatencySummary> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        `SELECT latency_json FROM live_v3_orders
+         WHERE mode=? AND status NOT IN ('aborted')
+         ORDER BY created_at_ms DESC LIMIT 200`,
+      )
+      .bind(mode)
+      .all<{ latency_json: string }>();
+    const locals: number[] = [];
+    const rtts: number[] = [];
+    let zeroRestCompliant = true;
+    for (const row of results) {
+      try {
+        const l = JSON.parse(row.latency_json) as LatencyBreakdownMs;
+        if (Number.isFinite(l.localTotalMs)) locals.push(l.localTotalMs);
+        if (l.clobRttMs !== null && Number.isFinite(l.clobRttMs))
+          rtts.push(l.clobRttMs);
+        if (l.hotPathRestCalls > 0) zeroRestCompliant = false;
+      } catch {
+        // ignore malformed telemetry
+      }
+    }
+    locals.sort((a, b) => a - b);
+    rtts.sort((a, b) => a - b);
+    return {
+      sampleCount: locals.length,
+      localP50Ms: percentile(locals, 0.5),
+      localP95Ms: percentile(locals, 0.95),
+      localP99Ms: percentile(locals, 0.99),
+      clobRttP50Ms: percentile(rtts, 0.5),
+      zeroRestCompliant,
+    };
+  }
+
+  async summaryStats(mode: ExecutionMode, sinceSec = 0) {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        `SELECT status, side, winner, pnl_usd, fee_usd
+         FROM live_v3_orders
+         WHERE mode=? AND slot_t >= ?`,
+      )
+      .bind(mode, sinceSec)
+      .all<{
+        status: OrderExecutionStatus;
+        side: Direction;
+        winner: Direction | null;
+        pnl_usd: number | null;
+        fee_usd: number;
+      }>();
+    let filledOrders = 0;
+    let settledOrders = 0;
+    let wins = 0;
+    let losses = 0;
+    let realizedPnlUsd = 0;
+    let totalFeesUsd = 0;
+    for (const r of results) {
+      if (r.status === "filled" || r.status === "partial") {
+        filledOrders++;
+        totalFeesUsd += r.fee_usd;
+        if (r.winner === 1 || r.winner === -1) {
+          settledOrders++;
+          if (r.winner === r.side) wins++;
+          else losses++;
+        }
+        if (r.pnl_usd !== null && Number.isFinite(r.pnl_usd)) {
+          realizedPnlUsd += r.pnl_usd;
+        }
+      }
+    }
+    return {
+      totalOrders: results.length,
+      filledOrders,
+      settledOrders,
+      wins,
+      losses,
+      winRatePct:
+        settledOrders > 0
+          ? Number(((wins / settledOrders) * 100).toFixed(2))
+          : null,
+      realizedPnlUsd: Number(realizedPnlUsd.toFixed(2)),
+      totalFeesUsd: Number(totalFeesUsd.toFixed(2)),
+    };
+  }
+
+  async recordEvent(
+    level: EngineEvent["level"],
+    kind: string,
+    message: string,
+    slotT: number | null = null,
+    atMs = Date.now(),
+  ): Promise<void> {
+    await this.init();
+    await this.db
+      .prepare(
+        "INSERT INTO live_v3_events (at_ms, slot_t, level, kind, message) VALUES (?,?,?,?,?)",
+      )
+      .bind(atMs, slotT, level, kind, message)
+      .run();
+    // Bounded event log (keep latest 300 entries).
+    await this.db
+      .prepare(
+        "DELETE FROM live_v3_events WHERE id NOT IN (SELECT id FROM live_v3_events ORDER BY id DESC LIMIT 300)",
+      )
+      .run();
+  }
+
+  async listEvents(limit = 40): Promise<EngineEvent[]> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        "SELECT id, at_ms AS atMs, slot_t AS slotT, level, kind, message FROM live_v3_events ORDER BY id DESC LIMIT ?",
+      )
+      .bind(limit)
+      .all<EngineEvent>();
+    return results;
+  }
+
+  async getMeta<T>(key: string): Promise<T | null> {
+    await this.init();
+    const row = await this.db
+      .prepare("SELECT value FROM live_v3_meta WHERE key=?")
+      .bind(key)
+      .first<{ value: string }>();
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async setMeta(key: string, value: unknown): Promise<void> {
+    await this.init();
+    await this.db
+      .prepare(
+        `INSERT INTO live_v3_meta (key, value, updated_at_ms) VALUES (?,?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at_ms=excluded.updated_at_ms`,
+      )
+      .bind(key, JSON.stringify(value), Date.now())
+      .run();
+  }
+}
+
+/**
+ * Legacy-compatible daily digest helper consumed by selfhost/vps.mjs PushPlus daily report.
+ */
+export async function runStatsV3(
+  db: D1,
+  days: number,
+  endSec = Math.floor(Date.now() / 1000),
+) {
+  const store = new LiveStore(db);
+  await store.init();
+  const safeDays = [1, 7, 30].includes(days) ? days : 1;
+  const fromSec = endSec - safeDays * 86400;
+  const { results } = await db
+    .prepare(
+      `SELECT status, side, winner, slot_t, created_at_ms
+       FROM live_v3_orders
+       WHERE mode='live' AND slot_t >= ? AND slot_t < ?`,
+    )
+    .bind(fromSec, endSec)
+    .all<{
+      status: OrderExecutionStatus;
+      side: Direction;
+      winner: Direction | null;
+      slot_t: number;
+      created_at_ms: number;
+    }>();
+
+  let matched = 0,
+    unfilled = 0,
+    unknown = 0,
+    settled = 0,
+    won = 0,
+    lost = 0;
+  for (const r of results) {
+    if (r.status === "filled" || r.status === "partial") {
+      matched++;
+      if (r.winner === 1 || r.winner === -1) {
+        settled++;
+        if (r.winner === r.side) won++;
+        else lost++;
+      }
+    } else if (r.status === "rejected" || r.status === "canceled" || r.status === "aborted") {
+      unfilled++;
+    } else {
+      unknown++;
+    }
+  }
+  return {
+    days: safeDays,
+    from: fromSec,
+    to: endSec,
+    total: {
+      attempts: results.length,
+      matched,
+      unfilled,
+      unknown,
+      settled,
+      won,
+      lost,
+    },
+    windows: [
+      { key: "preopen", attempts: results.length, matched, won, lost },
+      { key: "2-30", attempts: 0, matched: 0, won: 0, lost: 0 },
+      { key: "30-55", attempts: 0, matched: 0, won: 0, lost: 0 },
+      { key: "55-120", attempts: 0, matched: 0, won: 0, lost: 0 },
+      { key: "120-180", attempts: 0, matched: 0, won: 0, lost: 0 },
+    ],
+    steps: Array.from({ length: 8 }, (_, i) => ({
+      step: i + 1,
+      attempts: i === 0 ? results.length : 0,
+      matched: i === 0 ? matched : 0,
+      won: i === 0 ? won : 0,
+      lost: i === 0 ? lost : 0,
+    })),
+  };
+}

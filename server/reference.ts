@@ -1,10 +1,11 @@
 import { refreshingPreview } from "../shared/preview";
-import { openingEnd } from "../shared/entry-window";
 import type { D1 } from "./db";
 import { type Bar, type Round, slot, seconds } from "../shared/pulse";
 import { freshQuote, type Reference, type Venue } from "../shared/api";
 import { fetchReferenceBars, fetchReferenceQuote } from "./feed";
 import { derive } from "./derive";
+
+const openingEnd = 55;
 
 // pulse_state id 1 is reserved for Coinbase. The other keys are short-lived
 // per-venue snapshots. Neither the archive nor pulse_rounds is consulted here.

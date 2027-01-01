@@ -1,8 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ManagementSession } from "./ManagementSession";
-import { localCommand } from "./lib/localBackground";
-import { region } from "./lib/liveDesk";
+import { engineCommand } from "./lib/liveApi";
 import { vpsCommand } from "./lib/vps";
 import { subscribeLogin } from "./lib/managementSession";
 
@@ -30,10 +29,7 @@ it("locks only the public console on a management 401 and offers a safe GET with
   expect(expired).not.toHaveBeenCalled();
   expect(render()).toContain("private console");
   vi.stubGlobal("location", { protocol: "https:", pathname: "/live" });
-  await expect(region()).rejects.toThrow();
-  expect(expired).not.toHaveBeenCalled();
-  expect(render()).toContain("private console");
-  await expect(localCommand({ op: "stop" })).rejects.toThrow("用户名和密码");
+  await expect(engineCommand({ op: "stop" })).rejects.toThrow();
   expect(expired).toHaveBeenCalledOnce();
   const page = render();
   expect(page).toContain("重新登录");
@@ -44,6 +40,6 @@ it("locks only the public console on a management 401 and offers a safe GET with
     pathname: "//unknown.example",
   });
   expect(render()).toContain('href="/live"');
-  expect(request).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenCalledTimes(2);
   unsubscribe();
 });

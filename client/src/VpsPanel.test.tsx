@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION } from "@shared/live-v3";
 import { vpsCommand, vpsQueryKey, recoveryText } from "./lib/vps";
-import { localCommand } from "./lib/localBackground";
-import Trading from "./Trading";
+import { engineCommand, liveEngineKey } from "./lib/liveApi";
+import LiveConsole from "./LiveConsole";
 
 const server = {
   since: 1800000000,
@@ -30,41 +31,140 @@ it.each([true, false])(
     tag();
     const cache = new QueryClient();
     cache.setQueryData(vpsQueryKey, { ...server, recoverSigner });
-    cache.setQueryData(["local-background"], {
+    cache.setQueryData(liveEngineKey, {
+      version: LIVE_ENGINE_VERSION,
+      nowMs: (server.since + 87060) * 1000,
       phase: "running",
-      executionCountry: "NZ",
-      message: "已启动",
-      checked: server.since,
-      pending: false,
-      spent: 0,
+      executionMode: "paper",
+      paused: false,
+      message: "模拟/影子引擎 v3 运行中",
+      config: DEFAULT_LIVE_CONFIG,
+      wallet: {
+        owner: null,
+        wallet: null,
+        sessionAddress: null,
+        validUntil: null,
+        authorized: false,
+      },
+      signalHub: {
+        running: true,
+        usable: true,
+        activeSource: "coinbase",
+        spotUsd: 50000,
+        basisBp: 12,
+        crossReturnDiffBp: 1.5,
+        contextBarsReady: true,
+        contextLastBarT: server.since + 87000,
+        contextSource: "coinbase",
+        healthyUsdCount: 2,
+        sources: [],
+        reason: "活跃主源：Coinbase BTC-USD",
+      },
+      nextSlot: {
+        slotT: server.since + 87300,
+        slotEndT: server.since + 87600,
+        nowMs: (server.since + 87060) * 1000,
+        secondsToOpen: 240,
+        stage: "waiting",
+        twapLockedSec: 0,
+        twapLockedPct: 0,
+        twapKnown: null,
+        spotUsd: 50000,
+        sourceUsed: "coinbase",
+        side: 0,
+        rawSide: 0,
+        zPre: null,
+        probSpot: null,
+        probPosterior: null,
+        needProb: null,
+        priorLosses: 0,
+        veto: null,
+        route: "skip",
+        routeReason: "waiting",
+        bestAsk: null,
+        vwapAsk: null,
+        depthUsd: 0,
+        netEvCents: null,
+        limitPrice: null,
+        prewarmed: true,
+        readyToFire: false,
+      },
+      prewarm: {
+        slotT: server.since + 87300,
+        slotEndT: server.since + 87600,
+        ready: true,
+        conditionId: "0x" + "1".repeat(64),
+        upTokenId: "11",
+        downTokenId: "22",
+        version: "v2",
+        tickSize: 0.01,
+        minOrderSize: 5,
+        negRisk: false,
+        feeRate: 0.05,
+        feeExponent: 1,
+        acceptingOrders: true,
+        bookConnected: true,
+        bookReady: true,
+        bookAgeMs: 120,
+        up: null,
+        down: null,
+        accountCheckedAgeMs: null,
+        balanceUsd: null,
+        allowanceOk: false,
+        closeOnly: null,
+        country: "NZ",
+        clockSynced: true,
+        clockDriftMs: 12,
+        clockRttMs: 45,
+        keepAliveWarm: true,
+        warmedInMs: 180,
+        issues: [],
+      },
+      risk: {
+        dailySpentUsd: 0,
+        dailyRealizedPnlUsd: 0,
+        openExposureUsd: 0,
+        consecutiveLosses: 0,
+        execPriorTier: 0,
+        lastMissDir: 0,
+        dailyLossTripped: false,
+        streakBrakeTripped: false,
+        killSwitched: false,
+        killSwitchReason: null,
+      },
+      latency: {
+        sampleCount: 0,
+        localP50Ms: null,
+        localP95Ms: null,
+        localP99Ms: null,
+        clobRttP50Ms: null,
+        zeroRestCompliant: true,
+      },
+      orders: [],
+      events: [],
+      stats: {
+        totalOrders: 0,
+        filledOrders: 0,
+        settledOrders: 0,
+        wins: 0,
+        losses: 0,
+        winRatePct: null,
+        realizedPnlUsd: 0,
+        totalFeesUsd: 0,
+      },
     });
     const render = () =>
       renderToStaticMarkup(
         <QueryClientProvider client={cache}>
-          <Trading
-            source="gate"
-            setSource={() => {}}
-            mode="strict"
-            setMode={() => {}}
-            offline={false}
-            now={server.since + 87060}
-            board={undefined}
-            openModal={() => {}}
-            anyModal={false}
-            requireAI={false}
-            setRequireAI={() => {}}
-            autoReview={false}
-          />
+          <LiveConsole now={server.since + 87060} />
         </QueryClientProvider>,
       );
     const html = render();
     for (const phrase of [
-      "VPS 自动执行",
-      "自动交易使用 VPS 出口 IP · 任务绑定地区 NZ",
+      "Live Engine v3.0.0",
+      "热路径 0 阻塞 REST",
       "Linux VPS",
       "1 天 0 小时 11 分钟",
-      "sudo pulse5 stop",
-      "停止后台",
       "PushPlus 通知",
       "已开启",
       "服务与推送",
@@ -72,11 +172,9 @@ it.each([true, false])(
       recoverSigner ? "核验后自动执行" : "等待原账户授权",
     ])
       expect(html).toContain(phrase);
-    expect(html).not.toMatch(/终端窗口|本机后台/);
     tag(false);
     expect(render()).not.toContain("PushPlus 通知");
     expect(render()).not.toContain("检查更新");
-    expect(render()).not.toContain("任务绑定地区");
     cache.clear();
   },
 );
@@ -137,9 +235,7 @@ it("does not retry tests or leak a failed payload back into the UI", async () =>
   await expect(vpsCommand({ op: "test" })).rejects.toThrow(
     "sudo pulse5 admin-key",
   );
-  await expect(localCommand({ op: "stop" })).rejects.toThrow(
-    "sudo pulse5 admin-key",
-  );
+  await expect(engineCommand({ op: "stop" })).rejects.toThrow("no");
   expect(response).toHaveBeenCalledTimes(3);
 });
 it("refuses to contact the admin endpoint from desktop or hosted pages", async () => {

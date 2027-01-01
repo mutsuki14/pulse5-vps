@@ -1,5 +1,5 @@
 import { onVps, vpsStop } from "../lib/vps";
-import { useBackground, isRunning } from "../lib/localBackground";
+import { useLiveEngine, isEngineActive } from "../lib/liveApi";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
@@ -70,7 +70,7 @@ import {
   pct,
   title,
 } from "@/ui";
-const Trading = lazy(() => import("@/Trading"));
+const LiveConsole = lazy(() => import("@/LiveConsole"));
 const nav = [
   { url: "/", text: "实时监测", Icon: ChartCandlestick },
   { url: "/live", text: "实盘", Icon: Wallet },
@@ -256,7 +256,6 @@ function AI({
 }
 export default function Home() {
   const [path] = useLocation();
-  const [armedWeb, setArmedWeb] = useState(false);
   const [mode, setMode] = local<Mode>("mode", defaultMode);
   const [modal, showModal] = useState<Modal>(() =>
     new URLSearchParams(window.location.search).get("gemini") === "1"
@@ -277,7 +276,7 @@ export default function Home() {
   };
   const vps = onVps();
   const selfHost = !!document.querySelector("meta[name=pulse-private]");
-  const background = useBackground(selfHost && path !== "/live");
+  const liveEngine = useLiveEngine(selfHost && path !== "/live", false);
   const [preference, chooseSource] = local<Source>("source", "auto");
   const source =
     isVenue(preference) || preference === "coinbase" ? preference : "auto";
@@ -416,11 +415,7 @@ export default function Home() {
         openModal: (value) => openModal(value, venue),
       }
     : content;
-  const [manualAI, setManualAI] = useState(false);
-  const review = useReview(
-    forecast,
-    path === "/" || (path === "/live" && manualAI),
-  );
+  const review = useReview(forecast, path === "/");
   const generated = useMemo(() => notices(b, mode, now), [b, mode, slot(now)]);
   const [inbox, save] = local<Notice[]>("inbox", []);
   const ready = useRef(false);
@@ -520,19 +515,17 @@ export default function Home() {
       <main className="workbench">
         {selfHost &&
           path !== "/live" &&
-          (isRunning(background.data) || background.isError) && (
+          (isEngineActive(liveEngine.data) || liveEngine.isError) && (
             <div className="referenceInfo" role="status">
               <Wallet aria-hidden />
               <span>
                 {vps
-                  ? background.isError
-                    ? "VPS 任务状态未知，请检查连接。" + vpsStop
-                    : background.data?.waiting === "authorization"
-                      ? "VPS 保留了原任务，请用原账户重新授权。"
-                      : "VPS 已保留自动执行任务。关闭页面不会停止，工作台设置不会更改已确认的方案。"
-                  : background.isError
-                    ? "本机后台状态未知。终端输入 S 回车可停止新订单，输入 O 回车重新登录。"
-                    : "本机后台交易正在运行。关闭页面不会停止，当前监测设置不会更改已确认的方案。"}
+                  ? liveEngine.isError
+                    ? "VPS Live Engine v3 状态未知，请检查连接。" + vpsStop
+                    : `VPS Live Engine v3（${liveEngine.data?.executionMode === "live" ? "实盘" : "模拟"}）运行中，关闭页面不会停止。`
+                  : liveEngine.isError
+                    ? "本机 Live Engine v3 状态未知。终端输入 S 回车可停止新订单。"
+                    : `本机 Live Engine v3（${liveEngine.data?.executionMode === "live" ? "实盘" : "模拟"}）运行中。`}
               </span>
               <Link href="/live">查看和停止</Link>
             </div>
@@ -596,40 +589,12 @@ export default function Home() {
             </button>
           </div>
         )}
-        {armedWeb && path !== "/live" && (
-          <div className="outage">
-            <Radio />
-            自动执行已保留，返回实盘页后核验并继续。
-            <Link href="/live">返回实盘</Link>
-          </div>
-        )}
-        {(path === "/live" || armedWeb) && (
-          <div hidden={path !== "/live"}>
-            <Suspense
-              fallback={<div className="surface">正在加载实盘工作台…</div>}
-            >
-              <Trading
-                {...forecast}
-                foreground={path === "/live"}
-                onArmedChange={setArmedWeb}
-                signalUpdatedAt={
-                  requested
-                    ? backup.dataUpdatedAt
-                    : Math.min(board.dataUpdatedAt, ticker.dataUpdatedAt)
-                }
-                refreshSignal={refresh}
-                autoReview={review.auto}
-                source={source}
-                setSource={(v) => {
-                  chooseSource(v);
-                  setPin(null);
-                }}
-                requireAI={manualAI}
-                setRequireAI={setManualAI}
-                anyModal={modal !== null}
-              />
-            </Suspense>
-          </div>
+        {path === "/live" && (
+          <Suspense
+            fallback={<div className="surface">正在加载 Live Engine v3.0 控制台…</div>}
+          >
+            <LiveConsole now={now} />
+          </Suspense>
         )}
         {path === "/live" ? null : path === "/history" ? (
           <HistoryView {...content} />
@@ -673,12 +638,7 @@ export default function Home() {
             预测仅供参考。实盘默认关闭，交易可能损失全部投入。
           </span>
           {!selfHost && (
-            <a
-              href="/deploy"
-              target={armedWeb ? "_blank" : undefined}
-              rel="noopener"
-              className="private-install"
-            >
+            <a href="/deploy" rel="noopener" className="private-install">
               <CloudDownload size={15} />
               下载本机版
             </a>
@@ -846,12 +806,7 @@ export default function Home() {
                   <ChevronRight />
                 </a>
               ) : (
-                <a
-                  className="line"
-                  href="/deploy"
-                  target={armedWeb ? "_blank" : undefined}
-                  rel="noopener"
-                >
+                <a className="line" href="/deploy" rel="noopener">
                   <span>
                     <CloudDownload />
                     下载本机版

@@ -1,11 +1,4 @@
-import { loadLiveMarket, MarketError } from "./live-market";
-import { liveLedger } from "./live-ledger";
-import {
-  checkEvGate,
-  checkIntent,
-  signalError,
-  type OrderIntent,
-} from "../shared/live-order";
+import { fetchPublicMarketSnapshot } from "./live/prewarmer";
 import { refreshingPreview } from "../shared/preview";
 import type { D1 } from "./db";
 import { collect, settleHistory } from "./collect";
@@ -339,14 +332,11 @@ async function route(req: Request, env: Env, ctx: Context) {
       });
     if (path === "/api/live/market") {
       try {
-        return reply(
-          await loadLiveMarket(seconds(), url.searchParams.get("view") === "1"),
-        );
-      } catch (error) {
-        return fail(
-          error instanceof MarketError ? error.message : "公开盘口暂不可用",
-          503,
-        );
+        const snap = await fetchPublicMarketSnapshot(slot(seconds()));
+        if (!snap) return fail("公开盘口暂不可用", 503);
+        return reply(snap);
+      } catch {
+        return fail("公开盘口暂不可用", 503);
       }
     }
     if (path === "/api/ticker") {
@@ -391,61 +381,23 @@ async function route(req: Request, env: Env, ctx: Context) {
       return fail("请在本站内操作", 403);
     const body = await req.text();
     if (body.length > 3000) return fail("请求过长");
-    let input;
+    let input: Record<string, unknown> | null = null;
     try {
       input = JSON.parse(body);
     } catch {
       return fail("请求无效");
     }
-    if (input?.op === "reserve") {
-      const i = input as OrderIntent;
-      if (
-        !modes.includes(i.mode) ||
-        !(isVenue(i.venue) || i.venue === "coinbase") ||
-        i.t !== slot(seconds()) ||
-        ![1, -1].includes(i.side) ||
-        typeof i.automated !== "boolean" ||
-        i.late !== undefined ||
-        i.evGate !== undefined ||
-        i.gtd !== undefined ||
-        i.hybrid !== undefined ||
-        i.gtdUntil !== undefined ||
-        typeof i.requireAI !== "boolean" ||
-        (i.automated && i.requireAI) ||
-        seconds() - i.t < 2 ||
-        seconds() - i.t >= 55
-      )
-        return fail("实盘场次或参数无效", 409);
-      // No signing credentials reach this endpoint. Re-read both the public book
-      // and the site's own frozen opening before claiming the daily budget.
-      const [decision, opening, book] = await Promise.all([
-        i.requireAI ? reviewAt(env.DB, i.t, seconds()) : null,
-        i.venue === "coinbase"
-          ? reviewCoinbase(env.DB, i.t, true)
-          : reviewReference(env.DB, i.venue, i.t),
-        loadLiveMarket(seconds()).catch(() => null),
-      ]);
-      if (!opening || opening.picks[i.mode]?.side !== i.side || !book)
-        return fail("当前信号或盘口无法确认", 409);
-      if (decision && decision.slot.venue !== i.venue)
-        return fail("复核行情来源已变化", 409);
-      const msg = signalError(
-        { ...opening, ai: decision?.decision ?? null },
-        i.mode,
-        seconds(),
-        i.requireAI,
-      );
-      if (msg) return fail(msg, 409);
-      try {
-        const checkedAt = seconds();
-        checkIntent(i, book, checkedAt);
-        // A browser reservation has no independently confirmed override.
-        checkEvGate(opening, i.mode, book, checkedAt, i.amount, i.limit);
-      } catch {
-        return fail("市场、报价、净期望或额度未通过核验", 409);
-      }
+    if (input?.op === "list") {
+      return reply({
+        rows: [],
+        today: 0,
+        ...(typeof input.account === "string" &&
+        /^[a-f0-9]{64}$/.test(input.account)
+          ? { sequence: { status: "ready", step: 1, revision: "" } }
+          : {}),
+      });
     }
-    return liveLedger(env.DB, owner, input, seconds());
+    return fail("旧版浏览器实盘接口已由 Live Engine v3.0 替代，请使用 /api/live/engine", 409);
   }
   if (path === "/api/reference") {
     const venue = url.searchParams.get("venue") ?? "auto";

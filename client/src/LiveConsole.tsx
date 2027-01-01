@@ -1,0 +1,960 @@
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  AlertOctagon,
+  CheckCircle2,
+  Clock,
+  Pause,
+  Play,
+  Radio,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Zap,
+} from "lucide-react";
+import type {
+  EngineSnapshot,
+  LiveEngineConfig,
+  LivePreset,
+} from "@shared/live-v3";
+import { presetDefaults } from "@shared/live-v3";
+import {
+  engineCommand,
+  liveEngineKey,
+  onDevice,
+  useLiveEngine,
+} from "./lib/liveApi";
+import { authorizeVpsSession, connectOwnerAddress } from "./lib/okxAuth";
+import { discoverWallet } from "./lib/discoverWallet";
+import { onVps, useVpsStatus } from "./lib/vps";
+import { VpsPanel } from "./VpsPanel";
+import { dateTime, num, Side } from "./ui";
+import "./live-console.css";
+
+const phaseLabel: Record<EngineSnapshot["phase"], string> = {
+  idle: "待命（只读监测）",
+  preparing: "准备会话中",
+  prepared: "等待 OKX 授权",
+  running: "运行中",
+  paused: "已暂停",
+  killed: "紧急停机 (Kill-Switch)",
+  stopped: "已停止",
+};
+
+const fmtCents = (p: number | null | undefined) =>
+  p == null ? "—" : `${(p * 100).toFixed(1)}¢`;
+const fmtUsd = (v: number | null | undefined) =>
+  v == null ? "—" : `$${num(v, 2)}`;
+const fmtMs = (v: number | null | undefined) =>
+  v == null ? "—" : `${Math.round(v)}ms`;
+
+export default function LiveConsole({ now }: { now: number }) {
+  const selfHost = onDevice();
+  const vps = onVps();
+  const qc = useQueryClient();
+  const vpsQuery = useVpsStatus(vps);
+  const engineQuery = useLiveEngine(selfHost, true);
+  const snap = engineQuery.data;
+
+  const [draft, setDraft] = useState<LiveEngineConfig | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [depositWallet, setDepositWallet] = useState("");
+  const [relayerKey, setRelayerKey] = useState("");
+  const [liveConfirmChecked, setLiveConfirmChecked] = useState(false);
+  const [activeDialog, setActiveDialog] = useState<
+    "kill" | "live-auth" | null
+  >(null);
+
+  const killDialogRef = useRef<HTMLDialogElement>(null);
+  const liveDialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    if (snap && !draft) setDraft(snap.config);
+  }, [snap, draft]);
+
+  useEffect(() => {
+    if (activeDialog === "kill") killDialogRef.current?.showModal();
+    else if (activeDialog === "live-auth") liveDialogRef.current?.showModal();
+  }, [activeDialog]);
+
+  const cfg = draft ?? snap?.config;
+
+  async function runCmd(fn: () => Promise<unknown>) {
+    setErr("");
+    setBusy(true);
+    try {
+      await fn();
+      await qc.invalidateQueries({ queryKey: liveEngineKey });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "操作失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function updateDraft(patch: Partial<LiveEngineConfig>) {
+    if (!cfg) return;
+    setDraft({ ...cfg, ...patch });
+  }
+
+  function selectPreset(preset: LivePreset) {
+    if (!cfg) return;
+    setDraft({ ...cfg, ...presetDefaults(preset), preset });
+  }
+
+  async function handleStartPaper() {
+    if (!cfg) return;
+    await runCmd(() =>
+      engineCommand({
+        op: "start",
+        executionMode: "paper",
+        config: { ...cfg, executionMode: "paper" },
+        confirmed: true,
+      }),
+    );
+  }
+
+  async function handleSaveConfig() {
+    if (!cfg) return;
+    await runCmd(() =>
+      engineCommand({
+        op: "configure",
+        config: cfg,
+      }),
+    );
+  }
+
+  async function handleKillConfirm() {
+    killDialogRef.current?.close("kill");
+    setActiveDialog(null);
+    await runCmd(() =>
+      engineCommand({
+        op: "kill_switch",
+        reason: "用户在 Live Console v3.0 触发一键紧急停机",
+      }),
+    );
+  }
+
+  async function handleAuthorizeAndStartLive() {
+    if (!cfg || !liveConfirmChecked) return;
+    await runCmd(async () => {
+      const owner = await connectOwnerAddress();
+      const ticket = await engineCommand<{
+        address: string;
+        token: string;
+        country: string;
+      }>({
+        op: "prepare",
+        owner,
+        wallet: depositWallet.trim(),
+      });
+      const auth = await authorizeVpsSession({
+        walletAddress: depositWallet.trim(),
+        sessionAddress: ticket.address,
+        relayerApiKey: relayerKey.trim(),
+      });
+      await engineCommand({
+        op: "start",
+        executionMode: "live",
+        config: { ...cfg, executionMode: "live" },
+        token: ticket.token,
+        validUntil: auth.validUntil,
+        confirmed: true,
+      });
+      setRelayerKey("");
+      setLiveConfirmChecked(false);
+      liveDialogRef.current?.close("authorized");
+      setActiveDialog(null);
+    });
+  }
+
+  if (!selfHost) {
+    return (
+      <section className="v3-card">
+        <h2>
+          <Zap size={18} />
+          Live Engine v3.0 仅在本地 / Linux VPS 运行
+        </h2>
+        <p className="pm-meta">
+          为确保热路径零阻塞（0 次触发期 REST 核验）、多源 WebSocket 实时行情与
+          CLOB L2 盘口长连接稳定运行，v3.0 实盘引擎完全运行在 VPS / 本机进程内，
+          不再在浏览器端执行下单循环。
+        </p>
+      </section>
+    );
+  }
+
+  if (!snap || !cfg) {
+    return (
+      <section className="v3-card">
+        <p>正在连接 Live Engine v3.0…</p>
+        {engineQuery.isError && (
+          <p className="down">
+            {engineQuery.error instanceof Error
+              ? engineQuery.error.message
+              : "引擎暂不可用"}
+          </p>
+        )}
+      </section>
+    );
+  }
+
+  const next = snap.nextSlot;
+  const pre = snap.prewarm;
+  const isRunning = snap.phase === "running";
+  const isPaused = snap.phase === "paused";
+  const isKilled = snap.phase === "killed";
+
+  return (
+    <div className="v3-shell">
+      {vps && <VpsPanel query={vpsQuery} now={now} />}
+
+      {/* 1. Top Run Status & Control Bar */}
+      <header className="v3-header-bar">
+        <div>
+          <div className="v3-badges">
+            <span className="v3-badge">
+              <Zap size={13} />
+              Live Engine v{snap.version}
+            </span>
+            <span
+              className={`v3-badge ${snap.executionMode === "live" ? "live" : "paper"}`}
+            >
+              {snap.executionMode === "live" ? "实盘 LIVE" : "模拟 / 影子 PAPER"}
+            </span>
+            <span
+              className={`v3-badge ${isKilled ? "err" : isRunning ? "ok" : "warn"}`}
+            >
+              {phaseLabel[snap.phase]}
+            </span>
+            <span
+              className={`v3-badge ${snap.latency.zeroRestCompliant ? "ok" : "err"}`}
+            >
+              {snap.latency.zeroRestCompliant
+                ? "热路径 0 阻塞 REST ✓"
+                : "检测到异常 REST"}
+            </span>
+          </div>
+          <p style={{ marginTop: 8, color: "var(--sub)", fontSize: 13 }}>
+            {snap.message}
+          </p>
+        </div>
+
+        <div className="v3-actions">
+          {!isRunning && !isPaused && !isKilled && (
+            <>
+              <button
+                type="button"
+                className="v3-btn primary"
+                disabled={busy}
+                onClick={() => void handleStartPaper()}
+              >
+                <Play size={14} />
+                启动模拟/影子运行
+              </button>
+              <button
+                type="button"
+                className="v3-btn"
+                disabled={busy}
+                onClick={() => setActiveDialog("live-auth")}
+              >
+                <ShieldCheck size={14} />
+                授权并启动实盘
+              </button>
+            </>
+          )}
+          {isRunning && (
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() => void runCmd(() => engineCommand({ op: "pause" }))}
+            >
+              <Pause size={14} />
+              暂停新单
+            </button>
+          )}
+          {isPaused && (
+            <button
+              type="button"
+              className="v3-btn primary"
+              disabled={busy}
+              onClick={() =>
+                void runCmd(() =>
+                  engineCommand({ op: "resume", confirmed: true }),
+                )
+              }
+            >
+              <Play size={14} />
+              确认恢复
+            </button>
+          )}
+          {isKilled && (
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() =>
+                void runCmd(() =>
+                  engineCommand({ op: "clear_kill_switch", confirmed: true }),
+                )
+              }
+            >
+              解除 Kill-Switch
+            </button>
+          )}
+          {(isRunning || isPaused || snap.phase === "prepared") && (
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() => void runCmd(() => engineCommand({ op: "stop" }))}
+            >
+              <Square size={14} />
+              停止并清会话
+            </button>
+          )}
+          <button
+            type="button"
+            className="v3-btn danger"
+            disabled={busy || isKilled}
+            onClick={() => setActiveDialog("kill")}
+          >
+            <AlertOctagon size={14} />
+            紧急停机 Kill-Switch
+          </button>
+        </div>
+      </header>
+
+      {err && (
+        <div
+          role="alert"
+          style={{
+            padding: "10px 14px",
+            borderRadius: 10,
+            background: "rgba(255,110,131,0.14)",
+            border: "1px solid rgba(255,110,131,0.45)",
+            color: "#ffb4bf",
+          }}
+        >
+          {err}
+        </div>
+      )}
+
+      {/* 2. Hero: Advance Next-Slot Prediction & Pre-Warm Status */}
+      <div className="v3-grid-2">
+        <section className="v3-card" aria-label="下个时段提前预测">
+          <div className="v3-card-head">
+            <h2>
+              <Clock size={17} />
+              下轮提前预测 · {dateTime(next.slotT)} UTC+8
+            </h2>
+            <span className="v3-hero-countdown">T-{next.secondsToOpen}s</span>
+          </div>
+
+          <div>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                fontSize: 12,
+                color: "var(--sub)",
+                marginBottom: 5,
+              }}
+            >
+              <span>60s-TWAP 窗口锁定进度</span>
+              <span className="mono">
+                {next.twapLockedSec}/60s ({next.twapLockedPct.toFixed(1)}%)
+              </span>
+            </div>
+            <div className="v3-progress-track">
+              <div
+                className="v3-progress-fill"
+                style={{ width: `${Math.min(100, next.twapLockedPct)}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="v3-kpi-row">
+            <div className="v3-kpi">
+              <small>下轮预测方向</small>
+              <strong>
+                <Side value={next.side} />
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>校准胜率 / 后验</small>
+              <strong>
+                {next.probSpot != null
+                  ? `${(next.probSpot * 100).toFixed(1)}%`
+                  : "—"}
+                {" / "}
+                {next.probPosterior != null
+                  ? `${(next.probPosterior * 100).toFixed(1)}%`
+                  : "—"}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>z_pre / 路由</small>
+              <strong>
+                {next.zPre != null ? next.zPre.toFixed(2) : "—"} ·{" "}
+                {next.route.toUpperCase()}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>扣费净期望 EV</small>
+              <strong
+                style={{
+                  color:
+                    next.netEvCents != null && next.netEvCents >= 0
+                      ? "var(--up)"
+                      : "var(--gold)",
+                }}
+              >
+                {next.netEvCents != null
+                  ? `${next.netEvCents >= 0 ? "+" : ""}${next.netEvCents.toFixed(2)}¢`
+                  : "—"}
+              </strong>
+            </div>
+          </div>
+
+          <p style={{ fontSize: 12, color: "var(--muted)" }}>
+            轮次 UTC：{new Date(next.slotT * 1000).toISOString().slice(11, 19)}Z
+            → {new Date(next.slotEndT * 1000).toISOString().slice(11, 19)}Z ·{" "}
+            {next.veto ? `否决：${next.veto}` : `路由状态：${next.routeReason}`}
+          </p>
+        </section>
+
+        {/* Pre-Warm Plane & In-Memory L2 Orderbook */}
+        <section className="v3-card" aria-label="盘前预热与内存盘口">
+          <div className="v3-card-head">
+            <h2>
+              <CheckCircle2 size={17} />
+              预热平面 & 内存 L2 盘口（触发期 0 REST）
+            </h2>
+            <span className={`v3-badge ${pre.ready ? "ok" : "warn"}`}>
+              {pre.ready ? "热路径已就绪" : "预热/核验中"}
+            </span>
+          </div>
+
+          <div className="v3-badges">
+            <span className={`v3-badge ${pre.conditionId ? "ok" : "warn"}`}>
+              Gamma 规则 {pre.conditionId ? "✓" : "…"}
+            </span>
+            <span className={`v3-badge ${pre.bookReady ? "ok" : "warn"}`}>
+              L2 WS 盘口 {pre.bookReady ? `✓ ${fmtMs(pre.bookAgeMs)}` : "…"}
+            </span>
+            <span className={`v3-badge ${pre.keepAliveWarm ? "ok" : "warn"}`}>
+              Keep-Alive 长连接 {pre.keepAliveWarm ? "✓" : "…"}
+            </span>
+            <span className={`v3-badge ${pre.clockSynced ? "ok" : "err"}`}>
+              时钟漂移 {pre.clockDriftMs != null ? `${pre.clockDriftMs}ms` : "…"}
+            </span>
+            {snap.executionMode === "live" && (
+              <span className={`v3-badge ${pre.allowanceOk ? "ok" : "warn"}`}>
+                余额 {fmtUsd(pre.balanceUsd)} · 授权 {pre.allowanceOk ? "✓" : "✗"}
+              </span>
+            )}
+          </div>
+
+          <div className="v3-kpi-row">
+            <div className="v3-kpi">
+              <small>Up 卖一 / 买一</small>
+              <strong style={{ color: "var(--up)" }}>
+                {fmtCents(pre.up?.bestAsk)} / {fmtCents(pre.up?.bestBid)}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>Up 前3档深度</small>
+              <strong>{fmtUsd(pre.up?.top3AskDepthUsd)}</strong>
+            </div>
+            <div className="v3-kpi">
+              <small>Down 卖一 / 买一</small>
+              <strong style={{ color: "var(--red)" }}>
+                {fmtCents(pre.down?.bestAsk)} / {fmtCents(pre.down?.bestBid)}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>Down 前3档深度</small>
+              <strong>{fmtUsd(pre.down?.top3AskDepthUsd)}</strong>
+            </div>
+          </div>
+
+          {pre.issues.length > 0 && (
+            <p style={{ fontSize: 12, color: "var(--gold)" }}>
+              预热待就绪项：{pre.issues.join(" · ")}
+            </p>
+          )}
+        </section>
+      </div>
+
+      {/* 3. Multi-Source Signal Hub & Latency Telemetry */}
+      <section className="v3-card" aria-label="多源信号稳定性与延迟遥测">
+        <div className="v3-card-head">
+          <h2>
+            <Radio size={17} />
+            多源行情高可用矩阵 & 毫秒级热路径遥测
+          </h2>
+          <div className="v3-badges">
+            <span className="v3-badge">
+              本地 p50/p95/p99: {fmtMs(snap.latency.localP50Ms)} /{" "}
+              {fmtMs(snap.latency.localP95Ms)} / {fmtMs(snap.latency.localP99Ms)}
+            </span>
+            <span className="v3-badge">
+              CLOB RTT p50: {fmtMs(snap.latency.clobRttP50Ms)}
+            </span>
+            <span className="v3-badge">
+              USDT/USD 基差:{" "}
+              {snap.signalHub.basisBp != null
+                ? `${snap.signalHub.basisBp > 0 ? "+" : ""}${snap.signalHub.basisBp}bp`
+                : "—"}
+            </span>
+          </div>
+        </div>
+
+        <div className="v3-feed-grid">
+          {snap.signalHub.sources.map((src) => (
+            <div
+              key={src.id}
+              className={`v3-feed-item ${snap.signalHub.activeSource === src.id ? "active" : ""}`}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <strong style={{ fontSize: 13 }}>{src.label}</strong>
+                <span className={`v3-dot ${src.status}`} />
+              </div>
+              <div className="mono" style={{ fontSize: 14 }}>
+                {src.price != null ? `$${num(src.price, 2)}` : "等待报价"}
+              </div>
+              <small style={{ color: "var(--muted)" }}>
+                龄期 {fmtMs(src.lastTickAgeMs)} · 重连 {src.reconnects} · 杀僵尸{" "}
+                {src.zombieKills}
+              </small>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 4. Strategy Preset, Hard Risk Limits & Daily Accounting */}
+      <div className="v3-grid-2">
+        <section className="v3-card" aria-label="策略预设与硬风控配置">
+          <div className="v3-card-head">
+            <h2>
+              <Activity size={17} />
+              策略预设与硬风控（等额单注 · 绝无马丁加码）
+            </h2>
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy || isRunning}
+              onClick={() => void handleSaveConfig()}
+            >
+              保存参数
+            </button>
+          </div>
+
+          <div className="v3-preset-bar">
+            {(
+              [
+                [
+                  "fast-hybrid",
+                  "Route-3b 极速混合（默认）",
+                  "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel) + T1纯FOK回落",
+                ],
+                [
+                  "early20s",
+                  "Early20s 提前20秒早鸟",
+                  "t∈[-20s,-1s] 1Hz扫描 · 时间衰减门槛 + -5pp未锁折价",
+                ],
+                [
+                  "fast-fak",
+                  "Fast-FAK 极速直吃",
+                  "t=-3s..-1s · 免排队等待 · ≤76¢ 直接 FAK/FOK 成交优先",
+                ],
+              ] as const
+            ).map(([id, title, desc]) => (
+              <button
+                key={id}
+                type="button"
+                disabled={isRunning}
+                className={`v3-preset ${cfg.preset === id ? "selected" : ""}`}
+                onClick={() => selectPreset(id)}
+              >
+                <b>{title}</b>
+                <small>{desc}</small>
+              </button>
+            ))}
+          </div>
+
+          <div className="v3-form-grid">
+            <label className="v3-field">
+              <span>提前下单窗口 (1–20s)</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                disabled={isRunning}
+                value={cfg.leadSec}
+                onChange={(e) => updateDraft({ leadSec: Number(e.target.value) })}
+              />
+            </label>
+            <label className="v3-field">
+              <span>等额单笔本金 (USD)</span>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                disabled={isRunning}
+                value={cfg.stakeUsd}
+                onChange={(e) => updateDraft({ stakeUsd: Number(e.target.value) })}
+              />
+            </label>
+            <label className="v3-field">
+              <span>盘前浅深度上限 (USD)</span>
+              <input
+                type="number"
+                min={5}
+                max={500}
+                disabled={isRunning}
+                value={cfg.preOpenMaxNotionalUsd}
+                onChange={(e) =>
+                  updateDraft({ preOpenMaxNotionalUsd: Number(e.target.value) })
+                }
+              />
+            </label>
+            <label className="v3-field">
+              <span>最高买价上限 (0.50–0.85)</span>
+              <input
+                type="number"
+                step={0.01}
+                min={0.5}
+                max={0.85}
+                disabled={isRunning}
+                value={cfg.maxBuyPrice}
+                onChange={(e) =>
+                  updateDraft({ maxBuyPrice: Number(e.target.value) })
+                }
+              />
+            </label>
+            <label className="v3-field">
+              <span>单日支出上限 (USD)</span>
+              <input
+                type="number"
+                min={5}
+                disabled={isRunning}
+                value={cfg.dailySpendCapUsd}
+                onChange={(e) =>
+                  updateDraft({ dailySpendCapUsd: Number(e.target.value) })
+                }
+              />
+            </label>
+            <label className="v3-field">
+              <span>单日亏损硬止损 (USD)</span>
+              <input
+                type="number"
+                min={5}
+                disabled={isRunning}
+                value={cfg.dailyLossLimitUsd}
+                onChange={(e) =>
+                  updateDraft({ dailyLossLimitUsd: Number(e.target.value) })
+                }
+              />
+            </label>
+          </div>
+        </section>
+
+        <section className="v3-card" aria-label="风控与收益实时统计">
+          <div className="v3-card-head">
+            <h2>
+              <ShieldAlert size={17} />
+              风控敞口与实测账本汇总
+            </h2>
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() =>
+                void runCmd(() => engineCommand({ op: "reconcile" }))
+              }
+            >
+              <RefreshCw size={13} />
+              立即对账
+            </button>
+          </div>
+
+          <div className="v3-kpi-row">
+            <div className="v3-kpi">
+              <small>今日已支出 / 上限</small>
+              <strong>
+                {fmtUsd(snap.risk.dailySpentUsd)} / {fmtUsd(cfg.dailySpendCapUsd)}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>今日已实现 PnL</small>
+              <strong
+                style={{
+                  color:
+                    snap.risk.dailyRealizedPnlUsd >= 0
+                      ? "var(--up)"
+                      : "var(--red)",
+                }}
+              >
+                {snap.risk.dailyRealizedPnlUsd >= 0 ? "+" : ""}
+                {fmtUsd(snap.risk.dailyRealizedPnlUsd)}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>未结算敞口</small>
+              <strong>{fmtUsd(snap.risk.openExposureUsd)}</strong>
+            </div>
+            <div className="v3-kpi">
+              <small>执行态连错 / 熔断</small>
+              <strong>
+                {snap.risk.execPriorTier} 级 · 连亏 {snap.risk.consecutiveLosses}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>已结算胜率</small>
+              <strong>
+                {snap.stats.winRatePct != null
+                  ? `${snap.stats.winRatePct}% (${snap.stats.wins}/${snap.stats.settledOrders})`
+                  : "—"}
+              </strong>
+            </div>
+            <div className="v3-kpi">
+              <small>累计手续费</small>
+              <strong>{fmtUsd(snap.stats.totalFeesUsd)}</strong>
+            </div>
+          </div>
+
+          <h3 style={{ fontSize: 13, color: "var(--sub)" }}>最近运行事件</h3>
+          <ul className="v3-event-list">
+            {snap.events.length === 0 ? (
+              <li style={{ color: "var(--muted)" }}>暂无运行事件</li>
+            ) : (
+              snap.events.slice(0, 12).map((ev) => (
+                <li key={ev.id}>
+                  <span>{ev.message}</span>
+                  <span className="mono" style={{ color: "var(--muted)" }}>
+                    {dateTime(Math.floor(ev.atMs / 1000))}
+                  </span>
+                </li>
+              ))
+            )}
+          </ul>
+        </section>
+      </div>
+
+      {/* 5. Responsive Order, Fill & Latency Ledger */}
+      <section className="v3-card" aria-label="逐轮订单与延迟账本">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-labelledby="v3-orders-caption"
+          className="v3-table-wrap"
+        >
+          <table className="v3-table">
+            <caption id="v3-orders-caption">
+              Live Engine v3.0 订单、回执与毫秒级延迟明细（UTC+8 展示 · UTC 轮次保存）
+            </caption>
+            <thead>
+              <tr>
+                <th>轮次 (UTC+8)</th>
+                <th>模式</th>
+                <th>方向</th>
+                <th>通道 / 类型</th>
+                <th>限价 / 成交价</th>
+                <th>金额 / 费用</th>
+                <th>状态</th>
+                <th>本地 / RTT / REST</th>
+                <th>官方结算 PnL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {snap.orders.length === 0 ? (
+                <tr>
+                  <td colSpan={9} style={{ color: "var(--muted)" }}>
+                    暂无订单记录（启动模拟或实盘后，每轮决策与毫秒延迟将自动记录）
+                  </td>
+                </tr>
+              ) : (
+                snap.orders.map((o) => (
+                  <tr key={o.id}>
+                    <th title={`UTC ${new Date(o.slotT * 1000).toISOString()}`}>
+                      {dateTime(o.slotT)}
+                    </th>
+                    <td data-label="模式">
+                      {o.mode === "live" ? "实盘" : "模拟"}
+                    </td>
+                    <td data-label="方向">
+                      <Side value={o.side} />
+                    </td>
+                    <td data-label="通道">
+                      {o.channel} · {o.orderType}
+                      {o.postOnly ? " (PO)" : ""}
+                    </td>
+                    <td data-label="价格" className="mono">
+                      {fmtCents(o.limitPrice)} / {fmtCents(o.fillPrice)}
+                    </td>
+                    <td data-label="金额/费" className="mono">
+                      {fmtUsd(o.filledUsd > 0 ? o.filledUsd : o.requestedUsd)} /{" "}
+                      {fmtUsd(o.feeUsd)}
+                    </td>
+                    <td data-label="状态">{o.status}</td>
+                    <td data-label="延迟" className="mono">
+                      {o.latency.localTotalMs}ms / {fmtMs(o.latency.clobRttMs)} /{" "}
+                      {o.latency.hotPathRestCalls} REST
+                    </td>
+                    <td data-label="PnL" className="mono">
+                      {o.pnlUsd != null
+                        ? `${o.pnlUsd >= 0 ? "+" : ""}$${o.pnlUsd.toFixed(2)}`
+                        : "待结算"}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Native <dialog> 1: Emergency Kill-Switch Confirmation */}
+      <dialog
+        ref={killDialogRef}
+        className="v3-dialog"
+        aria-labelledby="v3-kill-title"
+        onClose={() => {
+          if (killDialogRef.current) killDialogRef.current.returnValue = "";
+          setActiveDialog(null);
+        }}
+      >
+        <h1 id="v3-kill-title" style={{ fontSize: 18, marginBottom: 10 }}>
+          确认触发紧急停机 (Kill-Switch)？
+        </h1>
+        <p style={{ color: "var(--sub)", fontSize: 13 }}>
+          触发后将立即禁止全部新下单、请求撤销当前活动挂单，并自动执行一次全量仓位与订单对账。已成交仓位不会被自动平仓，解除前不会恢复下单。
+        </p>
+        <div className="v3-dialog-actions">
+          <form method="dialog">
+            <button type="submit" value="cancel" className="v3-btn" autoFocus>
+              取消
+            </button>
+          </form>
+          <button
+            type="button"
+            className="v3-btn danger"
+            disabled={busy}
+            onClick={() => void handleKillConfirm()}
+          >
+            确认立即停机
+          </button>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> 2: Explicit Live Mode Session Authorization */}
+      <dialog
+        ref={liveDialogRef}
+        className="v3-dialog"
+        aria-labelledby="v3-live-auth-title"
+        onClose={() => {
+          if (liveDialogRef.current) liveDialogRef.current.returnValue = "";
+          setActiveDialog(null);
+        }}
+      >
+        <h1 id="v3-live-auth-title" style={{ fontSize: 18, marginBottom: 10 }}>
+          授权并启动实盘（Live Mode）
+        </h1>
+        <p style={{ color: "var(--sub)", fontSize: 13, marginBottom: 14 }}>
+          VPS 仅生成本地临时 CLOB 会话密钥，不会接触你的 OKX 私钥或助记词。当前策略：
+          <b>{cfg.preset}</b> · 等额 <b>${cfg.stakeUsd}</b>/笔 · 单日亏损硬止损{" "}
+          <b>${cfg.dailyLossLimitUsd}</b>（绝无马丁加码）。
+        </p>
+
+        <div style={{ display: "grid", gap: 10 }}>
+          <label className="v3-field">
+            <span>Polymarket Deposit Wallet 地址</span>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                style={{ flex: 1 }}
+                placeholder="0x…"
+                value={depositWallet}
+                onChange={(e) => setDepositWallet(e.target.value)}
+              />
+              <button
+                type="button"
+                className="v3-btn"
+                onClick={() =>
+                  void runCmd(async () => {
+                    const addr = await discoverWallet();
+                    setDepositWallet(addr);
+                  })
+                }
+              >
+                OKX 识别
+              </button>
+            </div>
+          </label>
+
+          <label className="v3-field">
+            <span>Relayer API Key（仅用于本次会话授权，不发给 VPS）</span>
+            <input
+              type="password"
+              autoComplete="off"
+              placeholder="粘贴 Polymarket Relayer API Key"
+              value={relayerKey}
+              onChange={(e) => setRelayerKey(e.target.value)}
+            />
+          </label>
+
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: 8,
+              fontSize: 12,
+              color: "var(--sub)",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={liveConfirmChecked}
+              onChange={(e) => setLiveConfirmChecked(e.target.checked)}
+            />
+            <span>
+              我已核对策略参数、限额与止损条件，确认使用真实资金启动 Live Engine v3.0。
+            </span>
+          </label>
+        </div>
+
+        <div className="v3-dialog-actions">
+          <form method="dialog">
+            <button type="submit" value="cancel" className="v3-btn" autoFocus>
+              取消
+            </button>
+          </form>
+          <button
+            type="button"
+            className="v3-btn primary"
+            disabled={
+              busy ||
+              !liveConfirmChecked ||
+              !depositWallet.trim() ||
+              !relayerKey.trim()
+            }
+            onClick={() => void handleAuthorizeAndStartLive()}
+          >
+            前往 OKX 签名并启动实盘
+          </button>
+        </div>
+      </dialog>
+    </div>
+  );
+}

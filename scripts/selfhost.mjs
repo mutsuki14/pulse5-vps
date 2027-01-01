@@ -32,7 +32,7 @@ export async function buildSelfhost(html, last, vpsOnly = false) {
   add("app.mjs", app.outputFiles[0].contents);
   // Node-only dependency graph. No background controller is imported by the hosted Worker.
   const background = await bundle({
-    entryPoints: ["server/background.ts"],
+    entryPoints: ["server/live/entry.ts"],
     bundle: true,
     format: "esm",
     platform: "node",
