@@ -8,6 +8,7 @@ import {
 import {
   cents,
   resolveEvGate,
+  resolvePreOpenPlan,
   type EvGate,
   defaultPreOpenPlan,
   type PreOpenPlan,
@@ -66,9 +67,23 @@ export function entrySummary(
   preOpen?: PreOpenPlan,
 ) {
   if (preOpen?.enabled) {
+    const resolved = resolvePreOpenPlan(preOpen);
     const route =
-      preOpen.preset === "route1a" ? "Route-1a 纯 FOK" : "Route-3b 混合";
-    return `开盘前 ${preOpen.leadSec} 秒评估 ${route}，盘前未预留时按常规混合路由核验`;
+      resolved.preset === "route1a"
+        ? "Route-1a 纯 FOK"
+        : resolved.preset === "early20s"
+          ? "early20s 盘前早鸟扫描"
+          : "Route-3b 混合";
+    const fb = resolved.fallbackHybrid
+      ? "常规混合路由"
+      : `V2.2-T1 纯 FOK（≥${resolved.fallbackMinNetEv / 100}¢）`;
+    const srcTag =
+      resolved.streakSource === "spot"
+        ? "现货防连错"
+        : resolved.streakSource === "dual"
+          ? "双锁防连错"
+          : `执行态防连错（${Math.round(((resolved.execStreakDecaySlots * 5) / 60) * 10) / 10}h 衰减）`;
+    return `开盘前 ${resolved.leadSec} 秒${resolved.preset === "early20s" ? "起每秒扫描" : "评估"} ${route}（${srcTag}），盘前未预留时按 ${fb} 核验`;
   }
   if (hybrid) {
     const { makerOffset, makerTtlSec } = resolveEvGate(evGate);
@@ -126,37 +141,59 @@ export function HybridTerms({ evGate }: { evGate?: EvGate }) {
 }
 
 export function PreOpenTerms({ plan }: { plan: PreOpenPlan }) {
-  const isRoute1a = plan.preset === "route1a";
+  const resolved = resolvePreOpenPlan(plan);
+  const isRoute1a = resolved.preset === "route1a";
+  const isEarly20s = resolved.preset === "early20s";
+  const srcDesc =
+    resolved.streakSource === "spot"
+      ? "现货信号防连错（沿用上一场 Coinbase 信号连错状态）"
+      : resolved.streakSource === "dual"
+        ? `双锁防连错（现货与执行态取严，执行态每 ${Math.round(((resolved.execStreakDecaySlots * 5) / 60) * 10) / 10} 小时衰减 1 级）`
+        : `执行态防连错（仅统计实际已成交订单，每 ${Math.round(((resolved.execStreakDecaySlots * 5) / 60) * 10) / 10} 小时自动衰减 1 级，避免未成交高价场次误清零连错保护）`;
   return (
     <>
       <p className="pm-meta pm-caution">
-        实验性盘前实盘 · {isRoute1a ? "Route-1a" : "Route-3b"} 在开盘前{" "}
-        {plan.leadSec} 秒尝试下单。 盘前固定使用 Coinbase BTC-USD
+        实验性盘前实盘 ·{" "}
+        {isRoute1a
+          ? "Route-1a"
+          : isEarly20s
+            ? `early20s（提前 ${resolved.leadSec} 秒起每秒扫描）`
+            : "Route-3b"}{" "}
+        在开盘前 {resolved.leadSec} 秒{isEarly20s ? "起" : ""}尝试下单。
+        盘前固定使用 Coinbase BTC-USD
         秒线和独立模型，所选行情源和三种模式的常规门槛不适用于盘前。
         可能出现负净期望，无法保证成交或提高胜率。
       </p>
       <p className="pm-meta">
-        盘前单笔本金最多 ${plan.maxNotionalCents / 100}，仍受每份最高买价限制。
-        盘口隐含概率至少 {plan.minMarketProb / 100}%，模型概率高出盘口不超过{" "}
-        {plan.maxDivergence / 100} 个百分点。 FOK 要求卖一不高于{" "}
-        {plan.fokCap / 100}¢，扫单上限 {plan.fokSweepCap / 100}¢。
+        盘前单笔本金最多 ${resolved.maxNotionalCents / 100}
+        ，仍受每份最高买价限制。 盘口隐含概率至少 {resolved.minMarketProb / 100}
+        %，模型概率高出盘口不超过 {resolved.maxDivergence / 100} 个百分点。 FOK
+        要求卖一不高于 {resolved.fokCap / 100}¢，扫单上限{" "}
+        {resolved.fokSweepCap / 100}¢。
         {isRoute1a
           ? "盘前只用 FOK，不设扣费后净期望门槛。"
-          : `每份 FOK 扣费后净期望须 ≥ ${plan.minFokEdge / 100}¢。`}
+          : isEarly20s
+            ? `[-${resolved.leadSec}s,-3s] 早鸟段启用时间衰减高门槛与 -5pp TWAP 未锁折价，FOK 每份扣费净期望须 ≥ ${resolved.earlyMinFokEdge / 100}¢（t=-2s..-1s 须 ≥ ${resolved.minFokEdge / 100}¢）。提示：[-20s,-15s] 盘口较浅且历史回测易回撤，稳健默认仍推荐 Route-3b（t=-2s）。`
+            : `每份 FOK 扣费后净期望须 ≥ ${resolved.minFokEdge / 100}¢。`}
       </p>
-      {plan.enableMaker && (
+      {resolved.enableMaker && (
         <p className="pm-meta">
           FOK
-          条件不满足且信号连错少于两次时，可改用只挂单（PostOnly），报价至少比卖一低{" "}
-          {plan.makerOffset / 100}¢，最高 74¢。 开盘后{" "}
-          {plan.makerCancelAfterOpenSec} 秒请求撤单
-          {plan.spotCancelTenthsBp > 0 &&
-            `，现货反向波动达到 ${plan.spotCancelTenthsBp / 10} 个基点时提前请求撤单`}
+          条件不满足且连错少于两次时，可改用只挂单（PostOnly），报价至少比卖一低{" "}
+          {resolved.makerOffset / 100}¢，最高 74¢。 开盘后{" "}
+          {resolved.makerCancelAfterOpenSec} 秒请求撤单
+          {resolved.spotCancelTenthsBp > 0 &&
+            `，现货反向波动达到 ${resolved.spotCancelTenthsBp / 10} 个基点时提前请求撤单`}
+          {resolved.postCancelSilent && "，触发撤单后本场保持静默不再重复下单"}
           。确认撤单前仍可能成交。
         </p>
       )}
       <p className="pm-meta">
-        盘前未预留时才会在开盘后尝试常规混合路由。以下规则仅适用于常规开局。
+        当前采用{srcDesc}。盘前未预留时才会在开盘后按
+        {resolved.fallbackHybrid
+          ? "常规混合路由"
+          : `高纯度 V2.2-T1 纯 FOK（Bayes45 每份扣费净期望 ≥ ${resolved.fallbackMinNetEv / 100}¢，停用开盘后被动挂单以压低回撤）`}
+        重新核验。
       </p>
     </>
   );
@@ -235,12 +272,17 @@ export function EntryWindow({
     preOpen?.enabled && !fixedShares
       ? preOpen.preset === "route1a"
         ? "preopen1a"
-        : "preopen3b"
+        : preOpen.preset === "early20s"
+          ? "preopen20s"
+          : "preopen3b"
       : hybrid && !fixedShares
         ? "hybrid"
         : gtd
           ? "gtd"
           : "fok";
+  const resolvedPreOpen = preOpen?.enabled
+    ? resolvePreOpenPlan(preOpen)
+    : undefined;
   return (
     <div className="pm-entry">
       {onGtdChange && (supportsGtd || gtd || hybrid || preOpen?.enabled) && (
@@ -248,6 +290,7 @@ export function EntryWindow({
           下单模式
           <select
             disabled={disabled || fixedShares}
+            name="entryMode"
             value={modeValue}
             onChange={(e) => {
               const next = e.target.value;
@@ -255,10 +298,13 @@ export function EntryWindow({
               onHybridChange?.(
                 next === "hybrid" ||
                   next === "preopen3b" ||
+                  next === "preopen20s" ||
                   next === "preopen1a",
               );
               if (next === "preopen3b")
                 onPreOpenChange?.(defaultPreOpenPlan("route3b"));
+              else if (next === "preopen20s")
+                onPreOpenChange?.(defaultPreOpenPlan("early20s"));
               else if (next === "preopen1a")
                 onPreOpenChange?.(defaultPreOpenPlan("route1a"));
               else onPreOpenChange?.(undefined);
@@ -279,16 +325,83 @@ export function EntryWindow({
                   value="preopen3b"
                   disabled={!supportsPreOpen || fixedShares}
                 >
-                  盘前混合 · Route-3b（提前 2 秒，实验）
+                  盘前混合 · Route-3b（提前 2 秒，推荐 · T1 纯 FOK 回落）
+                </option>
+                <option
+                  value="preopen20s"
+                  disabled={!supportsPreOpen || fixedShares}
+                >
+                  盘前早鸟扫描 · early20s（提前 1–20 秒，实验 · T1 纯 FOK 回落）
                 </option>
                 <option
                   value="preopen1a"
                   disabled={!supportsPreOpen || fixedShares}
                 >
-                  盘前纯 FOK · Route-1a（提前 3 秒，实验）
+                  盘前纯 FOK · Route-1a（提前 3 秒，实验 · T1 纯 FOK 回落）
                 </option>
               </>
             )}
+          </select>
+        </label>
+      )}
+      {preOpen?.enabled &&
+        preOpen.preset === "early20s" &&
+        !fixedShares &&
+        onPreOpenChange && (
+          <label className="pm-input pm-signal-options">
+            盘前提前启动秒数（1–20s）
+            <select
+              name="preOpenLeadSec"
+              disabled={disabled}
+              value={String(preOpen.leadSec)}
+              onChange={(e) => {
+                const leadSec = Number(e.target.value);
+                if (
+                  Number.isSafeInteger(leadSec) &&
+                  leadSec >= 1 &&
+                  leadSec <= 20
+                ) {
+                  onPreOpenChange({ ...preOpen, leadSec });
+                }
+              }}
+            >
+              <option value="20">
+                提前 20 秒起扫描（t=-20s..-1s · 完整早鸟窗口）
+              </option>
+              <option value="15">
+                提前 15 秒起扫描（t=-15s..-1s · 避开最早期 5s 反转）
+              </option>
+              <option value="14">
+                提前 14 秒起扫描（t=-14s..-1s · 避开 -20..-15s 噪声区）
+              </option>
+              <option value="10">
+                提前 10 秒起扫描（t=-10s..-1s · TWAP 锁 ≥83%）
+              </option>
+              <option value="5">
+                提前 5 秒起扫描（t=-5s..-1s · TWAP 锁 ≥92%）
+              </option>
+            </select>
+          </label>
+        )}
+      {preOpen?.enabled && !fixedShares && onPreOpenChange && (
+        <label className="pm-input pm-signal-options">
+          防连错统计口径
+          <select
+            name="preOpenStreakSource"
+            disabled={disabled}
+            value={resolvedPreOpen?.streakSource ?? "exec"}
+            onChange={(e) => {
+              const src = e.target.value as "exec" | "spot" | "dual";
+              onPreOpenChange({
+                ...preOpen,
+                streakSource: src,
+                execStreakDecaySlots: src === "dual" ? 12 : 24,
+              });
+            }}
+          >
+            <option value="exec">执行态防连错（2h 衰减 · 推荐）</option>
+            <option value="spot">现货信号防连错（极低连错档）</option>
+            <option value="dual">双锁防连错（现货与执行态取严）</option>
           </select>
         </label>
       )}
@@ -296,7 +409,9 @@ export function EntryWindow({
         supportsPreOpen ? (
           <>
             <PreOpenTerms plan={preOpen} />
-            <HybridTerms evGate={evGate} />
+            {resolvedPreOpen?.fallbackHybrid && (
+              <HybridTerms evGate={evGate} />
+            )}
           </>
         ) : (
           <p className="pm-field-error" role="alert">
