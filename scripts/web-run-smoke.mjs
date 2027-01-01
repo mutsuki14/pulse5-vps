@@ -54,7 +54,7 @@ try {
       React.createElement(LiveConsole, { now: 1800000280 }),
     ),
   );
-  assert.match(hostedHtml, /Live Engine v3\.0 仅在本地 \/ Linux VPS 运行/);
+  assert.match(hostedHtml, /Live Engine v3 仅在本地 \/ Linux VPS 运行/);
 
   // 2. Self-host mode renders full next-slot prediction, prewarm badges, feed matrix,
   // responsive accessible table & native <dialog> Kill-Switch + Live Auth modals.
@@ -194,7 +194,7 @@ try {
     ),
   );
   for (const expected of [
-    "Live Engine v3.1.0",
+    "Live Engine v3.2.0",
     "信号引擎选择",
     "LowStreak-20D",
     "TianjinTRNG",
@@ -218,6 +218,8 @@ try {
   ]) {
     assert.ok(html.includes(expected), "Missing UI element: " + expected);
   }
+  assert.ok(!html.includes("T1纯FOK回落"), "Removed V2.2-T1 fallback copy must not appear");
+  assert.ok(!html.includes("V2.2"), "Removed V2.2 copy must not appear in LiveConsole");
   assert.ok(!html.includes('role="dialog"'), "Native <dialog> must not carry redundant role=dialog");
   assert.ok(!html.includes('aria-modal="true"'), "Native <dialog> must not carry manual aria-modal");
   console.log("Web Console v3 smoke passed: hosted notice + full pre-open prediction + responsive table + native <dialog>");

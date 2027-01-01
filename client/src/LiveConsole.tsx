@@ -310,12 +310,12 @@ export default function LiveConsole({ now }: { now: number }) {
       <section className="v3-card">
         <h2>
           <Zap size={18} />
-          Live Engine v3.0 仅在本地 / Linux VPS 运行
+          Live Engine v3 仅在本地 / Linux VPS 运行
         </h2>
         <p className="pm-meta">
           为确保热路径零阻塞（0 次触发期 REST 核验）、多源 WebSocket 实时行情与
-          CLOB L2 盘口长连接稳定运行，v3.0 实盘引擎完全运行在 VPS / 本机进程内，
-          不再在浏览器端执行下单循环。
+          CLOB L2 盘口长连接稳定运行，实盘引擎完全运行在 VPS / 本机进程内，
+          仅保留 V2.4 盘前主力、LowStreak-20D 与 TianjinTRNG 三套引擎。
         </p>
       </section>
     );
@@ -324,7 +324,7 @@ export default function LiveConsole({ now }: { now: number }) {
   if (!snap || !cfg) {
     return (
       <section className="v3-card">
-        <p>正在连接 Live Engine v3.0…</p>
+        <p>正在连接 Live Engine v3…</p>
         {engineQuery.isError && (
           <p className="down">
             {engineQuery.error instanceof Error
@@ -1009,7 +1009,7 @@ export default function LiveConsole({ now }: { now: number }) {
                   [
                     "fast-hybrid",
                     "Route-3b 极速混合（默认）",
-                    "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel) + T1纯FOK回落",
+                    "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel)",
                   ],
                   [
                     "early20s",
@@ -1130,7 +1130,7 @@ export default function LiveConsole({ now }: { now: number }) {
                   ⚠ 风险提示：你已设置递增档位。盲测中本策略曾出现 4–6
                   连错，递增金额会显著放大尾部回撤；若高档位超过盘前浅深度上限（
                   {fmtUsd(cfg.preOpenMaxNotionalUsd)}
-                  ），将自动跳过盘前并回落至开盘后深度评估。请务必配合单日亏损硬止损与最大敞口上限使用。
+                  ），将跳过本轮盘前下单（可按需调高上限）。请务必配合单日亏损硬止损与最大敞口上限使用。
                 </div>
               )}
             </fieldset>
@@ -1528,7 +1528,7 @@ export default function LiveConsole({ now }: { now: number }) {
               onChange={(e) => setLiveConfirmChecked(e.target.checked)}
             />
             <span>
-              我已核对策略参数、限额与止损条件，确认使用真实资金启动 Live Engine v3.0。
+              我已核对策略参数、限额与止损条件，确认使用真实资金启动 Live Engine v3。
             </span>
           </label>
         </div>

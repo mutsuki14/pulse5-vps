@@ -1,11 +1,11 @@
-import type { Direction, Mode, Signal, StreakSource } from "./pulse";
+import type { Direction, Signal, StreakSource } from "./pulse";
 import type { LowStreakPreset } from "./lowstreak-20d";
 import type { TrngStatusSnapshot } from "./tianjin-trng";
 
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
 
-export const LIVE_ENGINE_VERSION = "3.1.0" as const;
+export const LIVE_ENGINE_VERSION = "3.2.0" as const;
 
 export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
 
@@ -45,7 +45,6 @@ export type OrderChannel =
   | "preopen_fok"
   | "preopen_fak"
   | "preopen_maker"
-  | "fallback_fok"
   | "shield_fok";
 
 export type OrderExecutionStatus =
@@ -82,8 +81,6 @@ export type LiveEngineConfig = {
   /** Dedicated max buy price for TianjinTRNG true-random orders (0.50..0.85, default 0.55). */
   trngMaxBuyPrice: number;
   preset: LivePreset;
-  /** Signal tier for post-open fallback (pre-open uses V2.4 calibrated 1s-TWAP model). */
-  mode: Mode;
   /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
   leadSec: number;
   /**
@@ -92,7 +89,7 @@ export type LiveEngineConfig = {
    * On official win -> reset to Step 1; on official loss -> advance to next step.
    */
   stakesUsd: EightTierStakes;
-  /** Legacy mirror of stakesUsd[0] kept for backwards compatibility with v3.0.0 callers. */
+  /** Convenience alias mirroring Step 1 (`stakesUsd[0]`). */
   stakeUsd: number;
   /** Whether a loss at Step 8 automatically cycles back to Step 1 (default false: lock & pause). */
   cycleAfterEight: boolean;
@@ -112,8 +109,6 @@ export type LiveEngineConfig = {
   streakSource: StreakSource;
   /** Idle decay slots for execution streak (default 24 = 2 hours). */
   execStreakDecaySlots: number;
-  /** Enable clean V2.2-T1 FOK-only fallback right after open if pre-open didn't fire. */
-  enablePostOpenFallback: boolean;
   /** Pre-open FOK aggressive cap (default 0.70 for hybrid, 0.76 for fast-fak). */
   fokCap: number;
   /** Pre-open FOK sweep cap (default 0.74 for hybrid, 0.78 for fast-fak). */
@@ -147,7 +142,6 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   shieldMaxBuyPrice: 0.9,
   trngMaxBuyPrice: 0.55,
   preset: "fast-hybrid",
-  mode: "base",
   leadSec: 2,
   stakesUsd: [...DEFAULT_EIGHT_TIER_STAKES] as EightTierStakes,
   stakeUsd: 10,
@@ -160,7 +154,6 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   maxConsecutiveLosses: 8,
   streakSource: "exec",
   execStreakDecaySlots: 24,
-  enablePostOpenFallback: true,
   fokCap: 0.7,
   fokSweepCap: 0.74,
   enableMaker: true,
@@ -262,7 +255,6 @@ export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
       makerOffset: 0.02,
       makerCancelAfterOpenSec: 20,
       spotCancelBp: 2.0,
-      enablePostOpenFallback: true,
     };
   }
   if (preset === "fast-fak") {
@@ -272,7 +264,6 @@ export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
       fokCap: 0.76,
       fokSweepCap: 0.78,
       enableMaker: false,
-      enablePostOpenFallback: true,
     };
   }
   return {
@@ -284,7 +275,6 @@ export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
     makerOffset: 0.02,
     makerCancelAfterOpenSec: 20,
     spotCancelBp: 2.0,
-    enablePostOpenFallback: true,
   };
 }
 
@@ -319,10 +309,6 @@ export function normalizeLiveConfig(
   const trngMaxBuyPrice = Number(
     clamp(merged.trngMaxBuyPrice, 0.5, 0.85, 0.55).toFixed(2),
   );
-  const mode: Mode =
-    merged.mode === "strict" || merged.mode === "normal" || merged.mode === "base"
-      ? merged.mode
-      : "base";
   const streakSource: StreakSource =
     merged.streakSource === "spot" ||
     merged.streakSource === "dual" ||
@@ -374,7 +360,6 @@ export function normalizeLiveConfig(
     shieldMaxBuyPrice,
     trngMaxBuyPrice,
     preset,
-    mode,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
     stakesUsd,
     stakeUsd,
@@ -397,7 +382,6 @@ export function normalizeLiveConfig(
     execStreakDecaySlots: Math.round(
       clamp(merged.execStreakDecaySlots, 0, 288, 24),
     ),
-    enablePostOpenFallback: Boolean(merged.enablePostOpenFallback),
     fokCap,
     fokSweepCap,
     enableMaker: Boolean(merged.enableMaker),
@@ -516,7 +500,6 @@ export type NextSlotPrediction = {
     | "accumulating"
     | "preview"
     | "actionable"
-    | "open_fallback"
     | "shield_wait"
     | "shield_actionable";
   lowStreakLeg?: "open0" | "rev60" | null;

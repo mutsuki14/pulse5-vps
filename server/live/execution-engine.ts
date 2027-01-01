@@ -170,7 +170,7 @@ export class ExecutionEngine {
         this.emitSkipOnce(
           nextSlotT,
           "preopen_stake_exceeds_shallow_cap",
-          `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，跳过盘前腿并交由开盘后深度评估`,
+          `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，本轮跳过（可在设置中按需调高上限）`,
         );
         return null;
       }
@@ -259,13 +259,12 @@ export class ExecutionEngine {
       return null;
     }
 
-    // Spillover: if current tier exceeds pre-open shallow-book cap, skip pre-open cleanly
-    // (without muting the slot!) so the deeper post-open V2.2-T1 FOK leg can evaluate at open.
+    // Shallow-book cap guard: skip pre-open cleanly if active tier exceeds configured cap.
     if (ladder.currentStakeUsd > params.config.preOpenMaxNotionalUsd) {
       this.emitSkipOnce(
         nextSlotT,
         "preopen_stake_exceeds_shallow_cap",
-        `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，跳过盘前腿并交由开盘后深度评估`,
+        `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，本轮跳过（可在设置中按需调高上限）`,
       );
       return null;
     }
@@ -364,142 +363,7 @@ export class ExecutionEngine {
   }
 
   /**
-   * Hot Path #2: High-purity V2.2-T1 FOK-only post-open fallback (runs once at t + 0..6s
-   * ONLY if pre-open did not fire/mute, still with ZERO blocking REST calls!).
-   */
-  async tryExecutePostOpenFallback(params: {
-    owner: string;
-    paused: boolean;
-    config: LiveEngineConfig;
-    ladder?: LadderState;
-    risk: RiskSummary;
-    streakMeta: StreakMeta;
-    clob: FastClobExecutor | null;
-  }): Promise<LiveOrderRecord | null> {
-    if (this.firing || !params.config.enablePostOpenFallback) return null;
-    const tSignalPerf = performance.now();
-    const signalAtMs = this.nowMs();
-    const nowSec = Math.floor(signalAtMs / 1000);
-    const curSlotT = Math.floor(nowSec / 300) * 300;
-    const elapsed = nowSec - curSlotT;
-
-    // Only check during [t+0s, t+6s] right after open (avoids late chasing).
-    if (elapsed < 0 || elapsed > 6) return null;
-    if (this.firedSlots.has(curSlotT) || this.mutedSlots.has(curSlotT))
-      return null;
-
-    const ladder = params.ladder ?? defaultLadderState(params.config);
-    const slotCtx = this.prewarmer.getSlotContext(curSlotT);
-    const bookSnap = this.bookCache.getMarketSnapshot(curSlotT, signalAtMs);
-    const prewarmSnap = this.prewarmer.snapshotForSlot(
-      curSlotT,
-      params.config.executionMode,
-      params.config.maxBookAgeMs,
-    );
-    const hubSnap = this.signalHub.snapshot();
-    if (!slotCtx || !bookSnap) return null;
-
-    const fb = this.predictor.evaluatePostOpenFallback(
-      curSlotT,
-      params.config,
-      params.streakMeta,
-      bookSnap.market,
-      ladder.currentStakeUsd,
-      signalAtMs,
-    );
-    const routeMs = Number((performance.now() - tSignalPerf).toFixed(3));
-
-    let side: Direction | null = null;
-    let limitPrice = params.config.maxBuyPrice;
-    let orderType: "FOK" | "FAK" = "FOK";
-    let reasonSuffix = "";
-
-    if (params.config.signalEngine === "tianjin-trng") {
-      if (!fb.trngFallback || fb.trngFallback.route.route === "skip") {
-        return null;
-      }
-      side = fb.trngFallback.record.side;
-      limitPrice = fb.trngFallback.route.limitPrice;
-      orderType = fb.trngFallback.route.route === "fak" ? "FAK" : "FOK";
-      reasonSuffix = `TianjinTRNG 开局回落 (+${elapsed}s) 天津最高${fb.trngFallback.record.tianjinForecastMaxTempC ?? "—"}°C #${fb.trngFallback.record.audit.digestHex.slice(0, 8)}`;
-    } else if (params.config.signalEngine === "lowstreak-20d") {
-      if (!fb.lowStreakFallback) return null;
-      side = fb.lowStreakFallback.side;
-      limitPrice = fb.lowStreakFallback.limitPrice;
-      reasonSuffix = `LowStreak(${params.config.lowStreakPreset}) 开局回落 (+${elapsed}s) p=${((fb.lowStreakFallback.decision.prob ?? 0) * 100).toFixed(1)}% ev=${fb.lowStreakFallback.netEvCents !== null ? fb.lowStreakFallback.netEvCents.toFixed(2) + "¢" : "ok"}`;
-    } else {
-      if (!fb.opening || !fb.route || fb.route.route !== "fok" || fb.route.side === 0) {
-        return null;
-      }
-      side = fb.route.side as Direction;
-      reasonSuffix = `开局 T1 纯 FOK 回落 (+${elapsed}s) post=${((fb.route.posteriorProb ?? 0) * 100).toFixed(1)}% ev=${fb.route.fokEval?.netEdgeTaker != null ? (fb.route.fokEval.netEdgeTaker * 100).toFixed(2) + "¢" : "ok"}`;
-    }
-
-    const tGuardStart = performance.now();
-    const guard = evaluateHotGuard({
-      nowMs: signalAtMs,
-      slotT: curSlotT,
-      isPreOpen: false,
-      limitPrice,
-      paused: params.paused,
-      config: params.config,
-      ladder,
-      risk: params.risk,
-      prewarm: prewarmSnap,
-      signalHub: hubSnap,
-      firedSlots: this.firedSlots,
-      sessionValidUntil: params.clob?.validUntil ?? null,
-    });
-    const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
-    if (!guard.ok) {
-      if (
-        guard.code === "ladder_settling" ||
-        guard.code === "ladder_locked" ||
-        guard.code === "daily_spend_cap" ||
-        guard.code === "max_exposure_cap"
-      ) {
-        this.emitSkipOnce(curSlotT, guard.code, guard.reason);
-      }
-      return null;
-    }
-
-    const tokenId =
-      side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
-    const stakeUsd = guard.stakeUsd;
-    const shares = Number((stakeUsd / limitPrice).toFixed(4));
-    if (shares < slotCtx.meta.minOrderSize) return null;
-
-    return this.dispatchLocked({
-      owner: params.owner,
-      mode: params.config.executionMode,
-      signalEngine: params.config.signalEngine,
-      slotT: curSlotT,
-      side,
-      step: guard.step,
-      preset: params.config.preset,
-      channel: "fallback_fok",
-      orderType,
-      postOnly: false,
-      limitPrice,
-      stakeUsd,
-      maxSpendUsd: guard.estimatedCostUsd,
-      shares,
-      meta: slotCtx.meta,
-      tokenId,
-      decisionReason: `第${guard.step}档 $${stakeUsd} · ${reasonSuffix}`,
-      anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
-      spotCancelBp: params.config.spotCancelBp,
-      cancelAtSec: curSlotT + 20,
-      clob: params.clob,
-      signalAtMs,
-      tSignalPerf,
-      guardMs,
-      routeMs,
-    });
-  }
-
-  /**
-   * Hot Path #3: LowStreak-20D HybridGuard K=2 1-Minute Confirmation Shield (`t + 60..68s`).
+   * Hot Path #2: LowStreak-20D HybridGuard K=2 1-Minute Confirmation Shield (`t + 60..68s`).
    * Runs ONLY when `signalEngine === "lowstreak-20d"` and `prior >= 2`, strictly in memory (0 REST!).
    */
   async tryExecuteLowStreakShield(params: {

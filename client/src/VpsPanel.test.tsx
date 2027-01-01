@@ -185,7 +185,7 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.1.0",
+      "Live Engine v3.2.0",
       "信号引擎选择",
       "LowStreak-20D",
       "TianjinTRNG",
@@ -201,6 +201,8 @@ it.each([true, false])(
       recoverSigner ? "核验后自动执行" : "等待原账户授权",
     ])
       expect(html).toContain(phrase);
+    expect(html).not.toContain("T1纯FOK回落");
+    expect(html).not.toContain("V2.2");
     tag(false);
     expect(render()).not.toContain("PushPlus 通知");
     expect(render()).not.toContain("检查更新");

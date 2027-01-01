@@ -1,9 +1,6 @@
 import {
-  bayesianPosteriorProb,
-  opening,
   polymarketTakerFee,
   preOpenOpening,
-  routeOrder,
   routePreOpenOrder,
 } from "../../shared/engine";
 import {
@@ -16,7 +13,6 @@ import {
 import type {
   Direction,
   MarketSnapshot,
-  Opening,
   PreOpenPreset,
   PreOpenRouteDecision,
   PreOpenSignal,
@@ -162,10 +158,10 @@ function evaluateTrngBookRoute(
 }
 
 /**
- * Advance Next-Slot Predictor (Live Engine v3.1):
- * Supports all 3 first-class signal engines strictly in memory (<0.2ms, ZERO network calls):
+ * Advance Next-Slot Predictor (Live Engine v3.2):
+ * Strictly limited to the 3 first-class live engines (all in-memory <0.2ms, ZERO network calls):
  *   1. `v24`: V2.4_ExecGuard calibrated 1s running 60s-TWAP + Guarded EV-Gate (default).
- *   2. `lowstreak-20d`: Pulse5-LowStreak-20D HybridGuard K=2 (prior<2 opening/pre-open, prior>=2 t+60s shield).
+ *   2. `lowstreak-20d`: Pulse5-LowStreak-20D HybridGuard K=2 (prior<2 pre-open, prior>=2 t+60s shield).
  *   3. `tianjin-trng`: Pulse5-TianjinTRNG slot-locked true-random (minute clock + Tianjin max temp + prewarmed drand/BTC + 256-bit OS CSPRNG).
  */
 export class AdvancePredictor {
@@ -720,139 +716,6 @@ export class AdvancePredictor {
       signal: sig,
       routeDecision,
     };
-  }
-
-  /**
-   * Post-open single-shot FOK fallback (evaluated strictly once at t + 0..6s if pre-open did not fire,
-   * using already pre-warmed BookCache with ZERO blocking REST calls).
-   */
-  evaluatePostOpenFallback(
-    slotT: number,
-    config: LiveEngineConfig,
-    streakMeta: StreakMeta,
-    market: MarketSnapshot | null,
-    activeStakeUsd = config.stakeUsd,
-    nowMs = Date.now(),
-  ): {
-    opening: Opening | null;
-    route: ReturnType<typeof routeOrder> | null;
-    lowStreakFallback?: {
-      decision: LowStreakDecision;
-      side: Direction;
-      limitPrice: number;
-      netEvCents: number | null;
-      reason: string;
-    } | null;
-    trngFallback?: {
-      record: TrngSignalRecord;
-      route: TrngRouteDecision;
-    } | null;
-  } {
-    if (config.signalEngine === "tianjin-trng") {
-      if (!this.trngPrewarmer) return { opening: null, route: null };
-      const spot = this.signalHub.latestSpot();
-      const record = this.trngPrewarmer.getOrLockSlotSignal(slotT, nowMs, spot);
-      const trngRoute = evaluateTrngBookRoute(
-        record.side,
-        market,
-        config,
-        activeStakeUsd,
-      );
-      return {
-        opening: null,
-        route: null,
-        trngFallback: { record, route: trngRoute },
-      };
-    }
-
-    if (config.signalEngine === "lowstreak-20d") {
-      const rule = LOWSTREAK_PRESETS[config.lowStreakPreset];
-      if (streakMeta.prior >= rule.switchPrior) {
-        // Defer to evaluateLowStreakShield60 at t + 60s!
-        return { opening: null, route: null };
-      }
-      const bars61 = this.signalHub.getOpening61Bars(slotT);
-      if (!bars61 || !market) return { opening: null, route: null };
-      const decision = evaluateLowStreakSlot({
-        t: slotT,
-        priorBars: bars61,
-        streakState: toLowStreakState(streakMeta),
-        preset: config.lowStreakPreset,
-      });
-      if (decision.side === 0 || !decision.opening) {
-        return { opening: null, route: null };
-      }
-      const side = decision.side as Direction;
-      const sideBook = side === 1 ? market.up : market.down;
-      const bestAsk = sideBook.asks[0]?.price ?? null;
-      const bestBid = sideBook.bids[0]?.price ?? null;
-      if (bestAsk === null || bestAsk > config.maxBuyPrice + 1e-9) {
-        return { opening: null, route: null };
-      }
-      const marketProb =
-        bestBid !== null ? 0.5 * (bestBid + bestAsk) : bestAsk;
-      if (marketProb < 0.54 || decision.opening.prob - marketProb > 0.12) {
-        return { opening: null, route: null };
-      }
-      const sweep = estimateSweepFromAsks(
-        sideBook.asks,
-        activeStakeUsd,
-        config.maxBuyPrice,
-      );
-      if (!sweep.fillable || sweep.vwapAsk === null) {
-        return { opening: null, route: null };
-      }
-      const feeRate = market.fee?.rate ?? 0.05;
-      const posterior = bayesianPosteriorProb(
-        decision.opening.prob,
-        marketProb,
-        0.45,
-      );
-      const netEdge =
-        posterior - sweep.vwapAsk - polymarketTakerFee(sweep.vwapAsk, feeRate);
-      if (netEdge < 0) return { opening: null, route: null };
-      return {
-        opening: null,
-        route: null,
-        lowStreakFallback: {
-          decision,
-          side,
-          limitPrice: config.maxBuyPrice,
-          netEvCents: Number((netEdge * 100).toFixed(2)),
-          reason: "lowstreak_open_fok_ok",
-        },
-      };
-    }
-
-    const bars61 = this.signalHub.getOpening61Bars(slotT);
-    if (!bars61) return { opening: null, route: null };
-    const snap = opening(
-      slotT,
-      bars61,
-      {
-        strict: streakMeta.prior,
-        normal: streakMeta.prior,
-        base: streakMeta.prior,
-      },
-      {
-        strict: streakMeta,
-        normal: streakMeta,
-        base: streakMeta,
-      },
-    );
-    if (!snap || snap.picks[config.mode].side === 0) {
-      return { opening: snap, route: null };
-    }
-    const route = routeOrder(snap, config.mode, market, {
-      routerMode: "fok",
-      stakeUsd: activeStakeUsd,
-      maxBuyPrice: config.maxBuyPrice,
-      minEdgeFok: 0.0,
-      minMarketProb: 0.54,
-      maxModelDivergence: 0.12,
-      maxBookAgeSec: Math.max(2, config.maxBookAgeMs / 1000),
-    });
-    return { opening: snap, route };
   }
 
   /**

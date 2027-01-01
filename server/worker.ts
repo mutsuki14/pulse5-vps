@@ -397,7 +397,7 @@ async function route(req: Request, env: Env, ctx: Context) {
           : {}),
       });
     }
-    return fail("旧版浏览器实盘接口已由 Live Engine v3.0 替代，请使用 /api/live/engine", 409);
+    return fail("旧版浏览器实盘接口已移除，请使用 Live Engine v3 (/api/live/engine)", 409);
   }
   if (path === "/api/reference") {
     const venue = url.searchParams.get("venue") ?? "auto";

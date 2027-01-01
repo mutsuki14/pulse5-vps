@@ -179,12 +179,13 @@ globalThis.fetch = async (url, init) => {
   // Duplicate instance must exit(1)
   await boot("1", true);
 
-  // Live Engine v3.1 status, stats, and server-side geoblock check on prepare
+  // Live Engine v3.2 status, stats, and server-side geoblock check on prepare
   const snap = await get("engine");
-  assert.equal(snap.version, "3.1.0");
+  assert.equal(snap.version, "3.2.0");
   assert.equal(snap.phase, "idle");
   assert.equal(snap.executionMode, "paper");
   assert.equal(snap.config.signalEngine, "v24");
+  assert.equal("enablePostOpenFallback" in snap.config, false);
 
   for (const days of [1, 7, 30]) {
     const stats = await (
@@ -242,7 +243,7 @@ globalThis.fetch = async (url, init) => {
   assert.equal(vault.load(), null);
   assert.equal((await get("engine")).phase, "stopped");
 
-  // Legacy v1 vault checkpoint safely restores into paused paper mode (never silent live!)
+  // Deprecated non-v3 vault checkpoints are cleanly ignored -> safe idle paper mode (never silent live!)
   await shutdown();
   vault.save({
     version: 1,
@@ -253,7 +254,7 @@ globalThis.fetch = async (url, init) => {
   await boot();
   await login();
   const legacyRestored = await get("engine");
-  assert.equal(legacyRestored.phase, "paused");
+  assert.equal(legacyRestored.phase, "idle");
   assert.equal(legacyRestored.executionMode, "paper");
   await shutdown();
 
@@ -262,7 +263,7 @@ globalThis.fetch = async (url, init) => {
     !log.includes(readFileSync(join(state, "local-key.txt"), "utf8").trim()),
   );
   console.log(
-    "VPS package v3.0 passed: auth, single-instance lock, mock PushPlus, server geoblock, Live Engine v3.0 vault crash recovery, SIGUSR2 halt & safe v1->v3 upgrade",
+    "VPS package v3.2 passed: auth, single-instance lock, mock PushPlus, server geoblock, Live Engine v3.2 vault crash recovery, SIGUSR2 halt & non-v3 vault isolation",
   );
 } finally {
   for (const p of children) p.kill("SIGKILL");

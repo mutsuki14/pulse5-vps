@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "version": "3.1.0",
-  "sha256": "534a2a14f5fed0c1246bfb1d9c960056efe680b5a2fd0035fd81c4dd29870125",
-  "notes": "3.1.0 在 Live Engine v3 零阻塞热路径（触发 0 次额外 REST、本地决策+签名 ~1ms）基础上新增三大能力：1）用户自定义八档本金阶梯（默认八档等额 $10×8，命中回第 1 档、未命中进下一档、零成交不变、未结算拦截防错档、第 8 档再错默认锁定暂停且可选循环，受单日支出与最大敞口硬上限约束，Paper/Live 严格隔离）；2）新增 LowStreak-20D（HybridGuard K=2）信号引擎：支持 hybrid-quality（默认）/hybrid-floor20/hybrid-balanced，常规走开局，2 连错起自动切入 +60s 1 分钟确认护盾；3）新增 TianjinTRNG 真随机信号引擎：后台异步预热今日天津预报最高温、drand、BTC 块哈希，融合精确到分钟时间与 OS 256 位真随机经 HKDF-SHA512 锁轮输出，附只读试算预览。旧 v3.0.0 SQLite 库自动无损升级，默认保持 V2.4 引擎与模拟模式。"
+  "version": "3.2.0",
+  "sha256": "5b282decb9e0b028ca196e46156904eafe1b1d6e2c6a38407b73dd5437051818",
+  "notes": "3.2.0 彻底清除旧版 v1/v2 实盘兼容代码、V2.2-T1 盘后回落与旧文案，实盘引擎纯净聚焦三套热路径 0 阻塞 REST 信号引擎：1）V2.4 盘前主力（默认，1s 运行 60s-TWAP + Guarded EV-Gate，支持 fast-hybrid / early20s / fast-fak）；2）LowStreak-20D 低连错引擎（HybridGuard K=2，常规走盘前，2 连错自动切 +60s 确认护盾）；3）TianjinTRNG 天津天气多因子真随机引擎（精确到分钟时间 + 今日天津预报最高温 + drand + BTC 块哈希 + OS 256 位真随机）。完整保留八档本金阶梯、官方 Chainlink 结算推进、第 8 档默认锁定与模拟模式默认待命；v3.0/v3.1 旧配置字段静默忽略平滑升级。"
 }

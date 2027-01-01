@@ -591,7 +591,7 @@ export default function Home() {
         )}
         {path === "/live" && (
           <Suspense
-            fallback={<div className="surface">正在加载 Live Engine v3.0 控制台…</div>}
+            fallback={<div className="surface">正在加载 Live Engine 控制台…</div>}
           >
             <LiveConsole now={now} />
           </Suspense>
@@ -719,11 +719,11 @@ export default function Home() {
                   ? "的概率和 |Z| 门槛最高。同向连错时加严，两错起暂停一场。"
                   : mode === "normal"
                     ? "按五级门槛平衡筛选强度与频次，两错起暂停一场。"
-                    : "常规开局沿用 V2.2 扩展筛选范围，起始概率门槛 60%，两错起暂停一场。"}
+                    : "研究看板起始概率门槛 60%，两错起暂停一场。"}
               </p>
               <p>
-                实盘采用 Bayes45，默认结合现货信号和盘口。FOK 每份扣费后净期望门槛为
-                −0.5¢，允许小幅负期望。VPS 可另选 FOK 与短时挂单的混合路由。
+                实盘独立运行于 /live 控制台（Live Engine v3），仅保留三套零阻塞引擎：
+                V2.4 盘前主力、LowStreak-20D 低连错与 TianjinTRNG 真随机，并配八档本金阶梯。
               </p>
               <div className="statline">
                 均线 MA7 / MA25

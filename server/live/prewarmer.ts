@@ -435,7 +435,7 @@ export class SlotPrewarmer {
   }
 
   /**
-   * Warm current slot (for fallback) AND next slot (up to 180s ahead).
+   * Warm current slot (for LowStreak-20D +60s shield & active makers) AND next slot (up to 180s ahead).
    */
   async warmUpcomingSlots(): Promise<void> {
     const nowSec = Math.floor(this.nowMs() / 1000);

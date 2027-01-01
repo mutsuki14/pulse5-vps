@@ -299,25 +299,6 @@ export class LiveEngineController {
       return;
     }
 
-    if (this.config.enablePostOpenFallback) {
-      const fb = await this.execution.tryExecutePostOpenFallback({
-        owner: ownerKey,
-        paused: this.paused,
-        config: this.config,
-        ladder,
-        risk,
-        streakMeta,
-        clob: this.clob,
-      });
-      if (fb) {
-        await this.reconciler.refreshLadderCache(
-          this.config.executionMode,
-          this.config,
-        );
-        return;
-      }
-    }
-
     if (this.config.signalEngine === "lowstreak-20d") {
       const shield = await this.execution.tryExecuteLowStreakShield({
         owner: ownerKey,
@@ -414,18 +395,8 @@ export class LiveEngineController {
           this.message = "实盘会话已过期或未保存私钥，请重新授权后继续";
         }
       }
-    } else if (raw.version === 1) {
-      // Safe read-only recognition of legacy v1/v2 vault checkpoint: NEVER silently fire live orders!
-      this.owner = typeof raw.owner === "string" ? raw.owner : null;
-      this.wallet = typeof raw.wallet === "string" ? raw.wallet : null;
-      this.executionCountry =
-        typeof raw.country === "string" ? raw.country : null;
-      this.phase = "paused";
-      this.paused = true;
-      this.config = normalizeLiveConfig({ executionMode: "paper" });
-      this.message =
-        "检测到旧版 v2 任务存档，已安全切换为暂停/模拟状态，请核对 v3 配置后再授权启动";
     }
+    // Non-v3 vault records are cleanly ignored; engine stays safely idle in paper mode.
   }
 
   private async reconnectLiveClob(

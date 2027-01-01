@@ -566,8 +566,7 @@ export class LiveStore {
   }
 
   /**
-   * Seamlessly reads both live_v3_orders and legacy v2.4 pulse_live_orders (read-only)
-   * when computing execution-state anti-streak on upgrade.
+   * Computes execution-state anti-streak strictly from Live Engine v3 (`live_v3_orders`).
    */
   async computeExecStreak(
     mode: ExecutionMode,
@@ -601,9 +600,7 @@ export class LiveStore {
       }>();
 
     const outcomes: ExecOrderOutcome[] = [];
-    const seenT = new Set<number>();
     for (const r of v3Rows) {
-      seenT.add(r.t);
       if (hasFill(r)) {
         outcomes.push({
           t: r.t,
@@ -619,39 +616,6 @@ export class LiveStore {
           assumed: true,
           winner: r.winner,
         });
-      }
-    }
-
-    // Read-only legacy continuity for live mode upgrade from v2.4.
-    if (mode === "live") {
-      try {
-        const { results: legacy } = await this.db
-          .prepare(
-            `SELECT t, side, status, winner, assumed_winner
-             FROM pulse_live_orders
-             WHERE t < ? AND t >= ? AND status IN ('matched','unknown','submitted','reserved')
-             ORDER BY t ASC`,
-          )
-          .bind(nowT, nowT - 86400)
-          .all<{
-            t: number;
-            side: Direction;
-            status: string;
-            winner: Direction | null;
-            assumed_winner: Direction | null;
-          }>();
-        for (const r of legacy) {
-          if (seenT.has(r.t)) continue;
-          outcomes.push({
-            t: r.t,
-            side: r.side,
-            status: r.status === "matched" ? "matched" : "unknown",
-            assumed: r.status !== "matched",
-            winner: r.winner ?? r.assumed_winner ?? null,
-          });
-        }
-      } catch {
-        // Legacy table absent in standalone test DBs — safe to skip.
       }
     }
 

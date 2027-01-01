@@ -120,10 +120,12 @@ try {
 
   // Initial standby snapshot
   const init = await cmd({ op: "snapshot" });
-  assert.equal(init.version, "3.1.0");
+  assert.equal(init.version, "3.2.0");
   assert.equal(init.phase, "idle");
   assert.equal(init.executionMode, "paper");
   assert.equal(init.config.signalEngine, "v24");
+  assert.equal("enablePostOpenFallback" in init.config, false);
+  assert.equal("mode" in init.config, false);
 
   // Verify read-only GET /api/live/trng/preview works cleanly with verified HKDF-SHA512 digest.
   controller.trngPrewarmer.seedWarmFactors({

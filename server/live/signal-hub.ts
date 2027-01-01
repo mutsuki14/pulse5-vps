@@ -460,7 +460,7 @@ export class SignalHub {
     return out;
   }
 
-  /** Return strictly contiguous 61 closed 1m bars in [targetT - 3660, targetT) for post-open V2.4 opening(). */
+  /** Return strictly contiguous 61 closed 1m bars in [targetT - 3660, targetT) for LowStreak-20D +60s confirmation shield. */
   getOpening61Bars(targetT: number): Bar[] | null {
     this.rollupCompletedMinuteFromSeconds();
     const out: Bar[] = [];

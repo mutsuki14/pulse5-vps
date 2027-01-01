@@ -275,12 +275,12 @@ describe("RiskGuard, Reconciler, Kill-Switch & v2.4->v3.0 SQLite/Vault Migration
     db.close();
   });
 
-  it("reads legacy v2.4 pulse_live_orders read-only for streak continuity & safely pauses legacy v1 vault on upgrade", async () => {
+  it("ignores deprecated v1/v2 pulse_live_orders & v1 vault records cleanly, strips removed v3.1 fallback fields, and enforces Kill-Switch", async () => {
     const db = openDatabase(":memory:");
     const store = new LiveStore(db);
     await store.init();
 
-    // Seed 2 legacy v2.4 losses into pulse_live_orders.
+    // Seed deprecated pulse_live_orders rows: v3.2 LiveStore MUST strictly ignore them!
     for (let i = 0; i < 2; i++) {
       const t = slotT - (2 - i) * 300;
       await db
@@ -310,10 +310,20 @@ describe("RiskGuard, Reconciler, Kill-Switch & v2.4->v3.0 SQLite/Vault Migration
     }
 
     const streak = await store.computeExecStreak("live", slotT, 24);
-    expect(streak.prior).toBe(2);
-    expect(streak.lastMissDir).toBe(1);
+    expect(streak.prior).toBe(0);
+    expect(streak.lastMissDir).toBe(0);
 
-    // Verify legacy v1/v2 vault checkpoint safely boots into paused/paper mode (NEVER silently fires live orders).
+    // Verify v3.1 saved configs carrying removed fields (`enablePostOpenFallback`, `mode`) deserialize cleanly without crashing.
+    const upgradedCfg = normalizeLiveConfig({
+      executionMode: "paper",
+      signalEngine: "lowstreak-20d",
+      ...({ enablePostOpenFallback: true, mode: "strict" } as Record<string, unknown>),
+    });
+    expect(upgradedCfg.signalEngine).toBe("lowstreak-20d");
+    expect("enablePostOpenFallback" in upgradedCfg).toBe(false);
+    expect("mode" in upgradedCfg).toBe(false);
+
+    // Verify deprecated non-v3 vault checkpoints are cleanly ignored (stays safely idle in paper mode).
     let savedVault: unknown = null;
     const ctrl = new LiveEngineController(
       db,
@@ -331,7 +341,7 @@ describe("RiskGuard, Reconciler, Kill-Switch & v2.4->v3.0 SQLite/Vault Migration
       },
     );
     const snap = await ctrl.getSnapshot();
-    expect(snap.phase).toBe("paused");
+    expect(snap.phase).toBe("idle");
     expect(snap.executionMode).toBe("paper");
 
     // Verify Kill-Switch blocks start until explicitly cleared.
@@ -627,7 +637,7 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
     db.close();
   });
 
-  it("spills over pre-open when active tier exceeds preOpenMaxNotionalUsd and fills cleanly via post-open T1 FOK with 0 hot-path REST", async () => {
+  it("enforces preOpenMaxNotionalUsd strictly (with V2.2 post-open fallback fully removed) and fires cleanly once cap is raised", async () => {
     const db = openDatabase(":memory:");
     const store = new LiveStore(db);
     await store.init();
@@ -648,11 +658,15 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       { nowMs: () => now },
     );
 
+    // Assert V2.2 post-open fallback methods have been completely removed.
+    expect("tryExecutePostOpenFallback" in engine).toBe(false);
+    expect("evaluatePostOpenFallback" in predictor).toBe(false);
+
     const meta: SlotTokenMeta = {
       slotT: t,
       conditionId: cid,
-      upTokenId: "up-spill",
-      downTokenId: "dn-spill",
+      upTokenId: "up-cap",
+      downTokenId: "dn-cap",
       version: "v2",
       tickSize: 0.01,
       minOrderSize: 5,
@@ -660,17 +674,8 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       fee: { rate: 0.05, exponent: 1, takerOnly: true },
     };
     const p60 = makePrior60(t);
-    // Also provide the 61st opening bar (t - 60) with a strong bullish move for post-open T1 FOK.
     const lastC = p60[59].c;
-    const openBar: Bar = {
-      t: t - 60,
-      o: lastC,
-      h: lastC + 36,
-      l: lastC - 1,
-      c: lastC + 35,
-      v: 40,
-    };
-    hub.seedContextBars([...p60, openBar], "test");
+    hub.seedContextBars(p60, "test");
     for (const b of makeBullishSecBars(t, 58, lastC)) {
       now = b.t * 1000 + 100;
       hub.ingestTick("coinbase", b.c, now, { o: b.o, h: b.h, l: b.l, v: b.v });
@@ -687,7 +692,6 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       clock: { synced: true, driftMs: 5, rttMs: 20, checkedAtMs: now, source: "binance" },
       keepAliveWarm: true,
     });
-    // Deep book ($2,400+) at 61¢ (inside market agreement, maxModelDivergence=0.12 & positive post-fee EV).
     cache.seedBookSnapshot(t, meta.upTokenId, [{ price: 0.60, size: 1000 }], [{ price: 0.61, size: 4000 }]);
     cache.seedBookSnapshot(t, meta.downTokenId, [{ price: 0.38, size: 1000 }], [{ price: 0.40, size: 4000 }]);
 
@@ -698,7 +702,6 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       preOpenMaxNotionalUsd: 150,
       maxOpenExposureUsd: 300,
       dailySpendCapUsd: 1000,
-      enablePostOpenFallback: true,
     });
     const ladderStep2 = {
       ...defaultLadderState(cfg),
@@ -718,9 +721,9 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       killSwitchReason: null,
     };
 
-    // 1. Pre-open MUST skip cleanly without muting the slot!
-    const preRec = await engine.tryExecutePreOpen({
-      owner: "paper-spill",
+    // 1. Pre-open blocks Step 2 ($200 > $150 cap) cleanly.
+    const blockedRec = await engine.tryExecutePreOpen({
+      owner: "paper-cap",
       paused: false,
       config: cfg,
       ladder: ladderStep2,
@@ -728,37 +731,27 @@ describe("Eight-Tier Principal Ladder (stakesUsd[1..8]) & Strict Official-Settle
       streakMeta: { prior: 1, lastMissDir: -1, lastMissAt: t - 300 },
       clob: null,
     });
-    expect(preRec).toBeNull();
+    expect(blockedRec).toBeNull();
     expect(events).toContain("preopen_stake_exceeds_shallow_cap");
     expect(engine.hasFired(t)).toBe(false);
 
-    // 2. Post-open (t + 1s) executes Step 2 ($200) cleanly via V2.2-T1 FOK with 0 hot-path REST!
-    // Complete final 2 seconds of the 60s window so the 61st 1m bar rolls up cleanly.
-    for (let i = 58; i < 60; i++) {
-      const secT = t - 60 + i;
-      const o = lastC + i * 0.58;
-      const c = o + 0.58;
-      now = secT * 1000 + 100;
-      hub.ingestTick("coinbase", c, now, { o, h: c + 0.05, l: o - 0.05, v: 2 });
-    }
-    now = (t + 1) * 1000;
-    cache.seedBookSnapshot(t, meta.upTokenId, [{ price: 0.60, size: 1000 }], [{ price: 0.61, size: 4000 }]);
-    cache.seedBookSnapshot(t, meta.downTokenId, [{ price: 0.38, size: 1000 }], [{ price: 0.40, size: 4000 }]);
-    const fbRec = await engine.tryExecutePostOpenFallback({
-      owner: "paper-spill",
+    // 2. Once user explicitly raises preOpenMaxNotionalUsd to $250, Step 2 ($200) fills on pre-open with 0 hot-path REST!
+    const raisedCfg = normalizeLiveConfig({ ...cfg, preOpenMaxNotionalUsd: 250 });
+    const filledRec = await engine.tryExecutePreOpen({
+      owner: "paper-cap",
       paused: false,
-      config: cfg,
+      config: raisedCfg,
       ladder: ladderStep2,
       risk,
       streakMeta: { prior: 1, lastMissDir: -1, lastMissAt: t - 300 },
       clob: null,
     });
-    expect(fbRec).not.toBeNull();
-    expect(fbRec!.channel).toBe("fallback_fok");
-    expect(fbRec!.step).toBe(2);
-    expect(fbRec!.requestedUsd).toBe(200);
-    expect(fbRec!.status).toBe("filled");
-    expect(fbRec!.latency.hotPathRestCalls).toBe(0);
+    expect(filledRec).not.toBeNull();
+    expect(filledRec!.channel).toBe("preopen_fok");
+    expect(filledRec!.step).toBe(2);
+    expect(filledRec!.requestedUsd).toBe(200);
+    expect(filledRec!.status).toBe("filled");
+    expect(filledRec!.latency.hotPathRestCalls).toBe(0);
 
     await engine.cancelAllActive(null);
     db.close();
