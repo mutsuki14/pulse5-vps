@@ -3,12 +3,15 @@ import {
   shouldSpotCancel,
 } from "../../shared/engine";
 import type { Direction, StreakMeta } from "../../shared/pulse";
-import type {
-  LatencyBreakdownMs,
-  LiveEngineConfig,
-  LiveOrderRecord,
-  OrderChannel,
-  RiskSummary,
+import {
+  defaultLadderState,
+  type LadderState,
+  type LadderStep,
+  type LatencyBreakdownMs,
+  type LiveEngineConfig,
+  type LiveOrderRecord,
+  type OrderChannel,
+  type RiskSummary,
 } from "../../shared/live-v3";
 import { estimateSweepFromAsks, type BookCache } from "./book-cache";
 import type { FastClobExecutor } from "./clob-fast";
@@ -38,6 +41,7 @@ type ActiveMaker = {
 
 export type ExecutionCallbacks = {
   onTrade?: (record: LiveOrderRecord) => void;
+  onOrderStateChange?: (slotT: number) => void;
   onEvent?: (
     level: "info" | "warn" | "error" | "trade",
     kind: string,
@@ -56,6 +60,7 @@ export type ExecutionCallbacks = {
 export class ExecutionEngine {
   private readonly firedSlots = new Set<number>();
   private readonly mutedSlots = new Set<number>();
+  private readonly skipNotified = new Set<string>();
   private readonly activeMakers = new Map<number, ActiveMaker>();
   private readonly nowMs: () => number;
   private firing = false;
@@ -85,6 +90,21 @@ export class ExecutionEngine {
     }
   }
 
+  private emitSkipOnce(
+    slotT: number,
+    code: string,
+    message: string,
+  ): void {
+    const key = `${slotT}:${code}`;
+    if (this.skipNotified.has(key)) return;
+    this.skipNotified.add(key);
+    if (this.skipNotified.size > 40) {
+      const first = this.skipNotified.values().next().value;
+      if (first) this.skipNotified.delete(first);
+    }
+    this.callbacks.onEvent?.("warn", code, message, slotT);
+  }
+
   /**
    * Hot Path #1: Pre-open execution inside `[t_next - leadSec, t_next)`.
    * Returns a LiveOrderRecord if an order was dispatched (paper or live), else null.
@@ -93,6 +113,7 @@ export class ExecutionEngine {
     owner: string;
     paused: boolean;
     config: LiveEngineConfig;
+    ladder?: LadderState;
     risk: RiskSummary;
     streakMeta: StreakMeta;
     clob: FastClobExecutor | null;
@@ -108,6 +129,7 @@ export class ExecutionEngine {
     if (this.firedSlots.has(nextSlotT) || this.mutedSlots.has(nextSlotT))
       return null;
 
+    const ladder = params.ladder ?? defaultLadderState(params.config);
     const slotCtx = this.prewarmer.getSlotContext(nextSlotT);
     const bookSnap = this.bookCache.getMarketSnapshot(nextSlotT, signalAtMs);
     const prewarmSnap = this.prewarmer.snapshotForSlot(
@@ -117,20 +139,43 @@ export class ExecutionEngine {
     );
     const hubSnap = this.signalHub.snapshot();
 
-    // 1. Pure in-memory advance prediction & routing (~0.15ms).
+    // 1. Pure in-memory advance prediction & routing (~0.15ms) using active ladder tier stake.
     const evaluated = this.predictor.evaluateNextSlot(
       signalAtMs,
       params.config,
       params.streakMeta,
       bookSnap?.market ?? null,
       prewarmSnap.ready,
+      ladder.currentStakeUsd,
     );
     const tRouteDone = performance.now();
     const routeMs = Number((tRouteDone - tSignalPerf).toFixed(3));
 
     const sig = evaluated.signal;
     const rd = evaluated.routeDecision;
-    if (!sig || !rd || sig.pick.side === 0 || rd.route === "skip") {
+    if (!sig || sig.pick.side === 0) return null;
+
+    if (ladder.status !== "ready") {
+      this.emitSkipOnce(
+        nextSlotT,
+        ladder.status === "settling" ? "ladder_settling" : "ladder_locked",
+        ladder.reason,
+      );
+      return null;
+    }
+
+    // Spillover: if current tier exceeds pre-open shallow-book cap, skip pre-open cleanly
+    // (without muting the slot!) so the deeper post-open V2.2-T1 FOK leg can evaluate at open.
+    if (ladder.currentStakeUsd > params.config.preOpenMaxNotionalUsd) {
+      this.emitSkipOnce(
+        nextSlotT,
+        "preopen_stake_exceeds_shallow_cap",
+        `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，跳过盘前腿并交由开盘后深度评估`,
+      );
+      return null;
+    }
+
+    if (!rd || rd.route === "skip") {
       return null;
     }
     if (!slotCtx || !bookSnap) return null;
@@ -160,6 +205,7 @@ export class ExecutionEngine {
       limitPrice,
       paused: params.paused,
       config: params.config,
+      ladder,
       risk: params.risk,
       prewarm: prewarmSnap,
       signalHub: hubSnap,
@@ -167,11 +213,22 @@ export class ExecutionEngine {
       sessionValidUntil: params.clob?.validUntil ?? null,
     });
     const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
-    if (!guard.ok) return null;
+    if (!guard.ok) {
+      if (
+        guard.code === "ladder_settling" ||
+        guard.code === "ladder_locked" ||
+        guard.code === "preopen_stake_exceeds_shallow_cap" ||
+        guard.code === "daily_spend_cap" ||
+        guard.code === "max_exposure_cap"
+      ) {
+        this.emitSkipOnce(nextSlotT, guard.code, guard.reason);
+      }
+      return null;
+    }
 
     const tokenId =
       side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
-    const stakeUsd = params.config.stakeUsd;
+    const stakeUsd = guard.stakeUsd;
     const shares = isMaker
       ? Math.floor((stakeUsd / limitPrice) * 100) / 100
       : Number((stakeUsd / limitPrice).toFixed(4));
@@ -182,6 +239,7 @@ export class ExecutionEngine {
       mode: params.config.executionMode,
       slotT: nextSlotT,
       side,
+      step: guard.step,
       preset: params.config.preset,
       channel,
       orderType,
@@ -192,7 +250,7 @@ export class ExecutionEngine {
       shares,
       meta: slotCtx.meta,
       tokenId,
-      decisionReason: `盘前 ${params.config.preset} (t-${secToOpen}s) z=${sig.zPre.toFixed(2)} p=${(sig.prob * 100).toFixed(1)}% post=${((rd.posteriorProb ?? sig.prob) * 100).toFixed(1)}% ev=${rd.fokNetEdge !== null ? (rd.fokNetEdge * 100).toFixed(2) + "¢" : "maker"}`,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · 盘前 ${params.config.preset} (t-${secToOpen}s) z=${sig.zPre.toFixed(2)} p=${(sig.prob * 100).toFixed(1)}% post=${((rd.posteriorProb ?? sig.prob) * 100).toFixed(1)}% ev=${rd.fokNetEdge !== null ? (rd.fokNetEdge * 100).toFixed(2) + "¢" : "maker"}`,
       anchorSpot: sig.spotNow,
       spotCancelBp: params.config.spotCancelBp,
       cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
@@ -205,13 +263,14 @@ export class ExecutionEngine {
   }
 
   /**
-   * Hot Path #2: High-purity V2.2-T1 FOK-only post-open fallback (runs once at t + 0..3s
+   * Hot Path #2: High-purity V2.2-T1 FOK-only post-open fallback (runs once at t + 0..6s
    * ONLY if pre-open did not fire/mute, still with ZERO blocking REST calls!).
    */
   async tryExecutePostOpenFallback(params: {
     owner: string;
     paused: boolean;
     config: LiveEngineConfig;
+    ladder?: LadderState;
     risk: RiskSummary;
     streakMeta: StreakMeta;
     clob: FastClobExecutor | null;
@@ -228,6 +287,7 @@ export class ExecutionEngine {
     if (this.firedSlots.has(curSlotT) || this.mutedSlots.has(curSlotT))
       return null;
 
+    const ladder = params.ladder ?? defaultLadderState(params.config);
     const slotCtx = this.prewarmer.getSlotContext(curSlotT);
     const bookSnap = this.bookCache.getMarketSnapshot(curSlotT, signalAtMs);
     const prewarmSnap = this.prewarmer.snapshotForSlot(
@@ -243,6 +303,7 @@ export class ExecutionEngine {
       params.config,
       params.streakMeta,
       bookSnap.market,
+      ladder.currentStakeUsd,
     );
     const routeMs = Number((performance.now() - tSignalPerf).toFixed(3));
     if (!snap || !route || route.route !== "fok" || route.side === 0) {
@@ -259,6 +320,7 @@ export class ExecutionEngine {
       limitPrice,
       paused: params.paused,
       config: params.config,
+      ladder,
       risk: params.risk,
       prewarm: prewarmSnap,
       signalHub: hubSnap,
@@ -266,11 +328,21 @@ export class ExecutionEngine {
       sessionValidUntil: params.clob?.validUntil ?? null,
     });
     const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
-    if (!guard.ok) return null;
+    if (!guard.ok) {
+      if (
+        guard.code === "ladder_settling" ||
+        guard.code === "ladder_locked" ||
+        guard.code === "daily_spend_cap" ||
+        guard.code === "max_exposure_cap"
+      ) {
+        this.emitSkipOnce(curSlotT, guard.code, guard.reason);
+      }
+      return null;
+    }
 
     const tokenId =
       side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
-    const stakeUsd = params.config.stakeUsd;
+    const stakeUsd = guard.stakeUsd;
     const shares = Number((stakeUsd / limitPrice).toFixed(4));
     if (shares < slotCtx.meta.minOrderSize) return null;
 
@@ -279,6 +351,7 @@ export class ExecutionEngine {
       mode: params.config.executionMode,
       slotT: curSlotT,
       side,
+      step: guard.step,
       preset: params.config.preset,
       channel: "fallback_fok",
       orderType: "FOK",
@@ -289,7 +362,7 @@ export class ExecutionEngine {
       shares,
       meta: slotCtx.meta,
       tokenId,
-      decisionReason: `开局 T1 纯 FOK 回落 (+${elapsed}s) post=${((route.posteriorProb ?? 0) * 100).toFixed(1)}% ev=${route.fokEval?.netEdgeTaker != null ? (route.fokEval.netEdgeTaker * 100).toFixed(2) + "¢" : "ok"}`,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · 开局 T1 纯 FOK 回落 (+${elapsed}s) post=${((route.posteriorProb ?? 0) * 100).toFixed(1)}% ev=${route.fokEval?.netEdgeTaker != null ? (route.fokEval.netEdgeTaker * 100).toFixed(2) + "¢" : "ok"}`,
       anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
       spotCancelBp: params.config.spotCancelBp,
       cancelAtSec: curSlotT + 20,
@@ -306,6 +379,7 @@ export class ExecutionEngine {
     mode: "paper" | "live";
     slotT: number;
     side: Direction;
+    step: LadderStep;
     preset: LiveEngineConfig["preset"];
     channel: OrderChannel;
     orderType: "FOK" | "FAK" | "GTD";
@@ -354,6 +428,7 @@ export class ExecutionEngine {
         slotT: args.slotT,
         slotEndT: args.slotT + 300,
         side: args.side,
+        step: args.step,
         preset: args.preset,
         channel: args.channel,
         orderType: args.orderType,
@@ -479,7 +554,7 @@ export class ExecutionEngine {
       this.callbacks.onEvent?.(
         "trade",
         "live_order",
-        `[实盘] ${args.side === 1 ? "Up" : "Down"} ${args.orderType} 限价 ${(args.limitPrice * 100).toFixed(1)}¢ · 本地 ${localTotalMs}ms / RTT ${res.clobRttMs}ms · ${record.status}`,
+        `[实盘·第${args.step}档] ${args.side === 1 ? "Up" : "Down"} ${args.orderType} $${args.stakeUsd} 限价 ${(args.limitPrice * 100).toFixed(1)}¢ · 本地 ${localTotalMs}ms / RTT ${res.clobRttMs}ms · ${record.status}`,
         args.slotT,
       );
       return record;
@@ -598,7 +673,7 @@ export class ExecutionEngine {
     this.callbacks.onEvent?.(
       "trade",
       "paper_order",
-      `[模拟] ${args.side === 1 ? "Up" : "Down"} ${args.orderType} 限价 ${(args.limitPrice * 100).toFixed(1)}¢ · 本地 ${localTotalMs}ms · ${record.status}`,
+      `[模拟·第${record.step}档] ${args.side === 1 ? "Up" : "Down"} ${args.orderType} $${args.stakeUsd} 限价 ${(args.limitPrice * 100).toFixed(1)}¢ · 本地 ${localTotalMs}ms · ${record.status}`,
       args.slotT,
     );
     return record;
@@ -633,6 +708,7 @@ export class ExecutionEngine {
           decisionReason: reason,
         });
       }
+      this.callbacks.onOrderStateChange?.(params.slotT);
       this.callbacks.onEvent?.(
         "warn",
         "spot_cancel",
@@ -675,13 +751,15 @@ export class ExecutionEngine {
               const filledUsd = Number(
                 (params.shares * params.limitPrice).toFixed(4),
               );
-              void this.store.updateOrder(params.recordId, {
-                status: "filled",
-                fillPrice: params.limitPrice,
-                filledShares: params.shares,
-                filledUsd,
-                feeUsd: 0,
-              });
+              void this.store
+                .updateOrder(params.recordId, {
+                  status: "filled",
+                  fillPrice: params.limitPrice,
+                  filledShares: params.shares,
+                  filledUsd,
+                  feeUsd: 0,
+                })
+                .then(() => this.callbacks.onOrderStateChange?.(params.slotT));
               this.callbacks.onEvent?.(
                 "trade",
                 "paper_maker_fill",

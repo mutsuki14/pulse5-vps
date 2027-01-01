@@ -254,6 +254,23 @@ async function handle(req, env, ctx) {
       return fail(400);
     return env.VPS(input);
   }
+  if (path === "/api/live/ladder/reset") {
+    if (!post || !env.BACKGROUND) return fail(404);
+    const body = await req.text();
+    if (body.length > 1024) return fail(413);
+    let input = {};
+    if (body.trim()) {
+      try {
+        input = JSON.parse(body);
+      } catch {
+        return fail(400);
+      }
+    }
+    return env.BACKGROUND.handle({
+      op: "reset_ladder",
+      confirmed: input?.confirmed !== false,
+    });
+  }
   if (path === "/api/live/background" || path === "/api/live/engine") {
     if (!post || !env.BACKGROUND) return fail(404);
     const body = await req.text();

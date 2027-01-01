@@ -1,7 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION } from "@shared/live-v3";
+import {
+  DEFAULT_LIVE_CONFIG,
+  LIVE_ENGINE_VERSION,
+  defaultLadderState,
+} from "@shared/live-v3";
 import { vpsCommand, vpsQueryKey, recoveryText } from "./lib/vps";
 import { engineCommand, liveEngineKey } from "./lib/liveApi";
 import LiveConsole from "./LiveConsole";
@@ -120,6 +124,7 @@ it.each([true, false])(
         warmedInMs: 180,
         issues: [],
       },
+      ladder: defaultLadderState(DEFAULT_LIVE_CONFIG),
       risk: {
         dailySpentUsd: 0,
         dailyRealizedPnlUsd: 0,
@@ -162,6 +167,8 @@ it.each([true, false])(
     const html = render();
     for (const phrase of [
       "Live Engine v3.0.0",
+      "当前第 1/8 档",
+      "八档本金设置",
       "热路径 0 阻塞 REST",
       "Linux VPS",
       "1 天 0 小时 11 分钟",

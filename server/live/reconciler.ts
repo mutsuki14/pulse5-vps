@@ -1,6 +1,13 @@
 import { fetchOfficial } from "../feed";
 import type { Direction, Official, StreakMeta } from "../../shared/pulse";
-import type { ExecutionMode, RiskSummary } from "../../shared/live-v3";
+import {
+  DEFAULT_LIVE_CONFIG,
+  defaultLadderState,
+  type ExecutionMode,
+  type LadderState,
+  type LiveEngineConfig,
+  type RiskSummary,
+} from "../../shared/live-v3";
 import type { FastClobExecutor } from "./clob-fast";
 import type { LiveStore } from "./store";
 
@@ -16,11 +23,12 @@ type OfficialFetcher = (
  *    (timeout ALWAYS queries before updating state — NEVER blindly retries!).
  * 2. Settles completed slots strictly against official Chainlink Gamma resolution
  *    (NEVER uses spot proxy for official PnL!).
- * 3. Keeps an in-memory RiskSummary & StreakMeta cache warm so Hot Path reads in 0.01ms.
+ * 3. Keeps in-memory RiskSummary, StreakMeta & 8-tier LadderState warm so Hot Path reads in <0.05ms.
  */
 export class Reconciler {
   private readonly fetchOfficialFn: OfficialFetcher;
   private readonly nowMs: () => number;
+  private readonly onLadderLocked?: (ladder: LadderState) => void;
   private running = false;
   private busy = false;
   private timer?: ReturnType<typeof setInterval>;
@@ -42,16 +50,19 @@ export class Reconciler {
     lastMissDir: 0,
     lastMissAt: null,
   };
+  private cachedLadder: LadderState = defaultLadderState(DEFAULT_LIVE_CONFIG);
 
   constructor(
     private readonly store: LiveStore,
     options?: {
       fetchOfficialImpl?: OfficialFetcher;
       nowMs?: () => number;
+      onLadderLocked?: (ladder: LadderState) => void;
     },
   ) {
     this.fetchOfficialFn = options?.fetchOfficialImpl ?? fetchOfficial;
     this.nowMs = options?.nowMs ?? (() => Date.now());
+    this.onLadderLocked = options?.onLadderLocked;
   }
 
   getRiskSummary(): RiskSummary {
@@ -60,6 +71,23 @@ export class Reconciler {
 
   getStreakMeta(): StreakMeta {
     return { ...this.cachedStreak };
+  }
+
+  getLadderState(): LadderState {
+    return { ...this.cachedLadder };
+  }
+
+  async refreshLadderCache(
+    mode: ExecutionMode,
+    config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">,
+  ): Promise<LadderState> {
+    const ladder = await this.store.computeLadderState(mode, config);
+    const wasLocked = this.cachedLadder.status === "locked";
+    this.cachedLadder = ladder;
+    if (!wasLocked && ladder.status === "locked") {
+      this.onLadderLocked?.(ladder);
+    }
+    return { ...ladder };
   }
 
   setKillSwitch(active: boolean, reason: string | null = null): void {
@@ -73,6 +101,7 @@ export class Reconciler {
   start(
     getContext: () => {
       mode: ExecutionMode;
+      config?: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">;
       dailyLossLimitUsd: number;
       maxConsecutiveLosses: number;
       decaySlots: number;
@@ -98,6 +127,7 @@ export class Reconciler {
 
   async reconcileOnce(params: {
     mode: ExecutionMode;
+    config?: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">;
     dailyLossLimitUsd: number;
     maxConsecutiveLosses: number;
     decaySlots: number;
@@ -149,7 +179,10 @@ export class Reconciler {
       // 2. Settle finished slots using official Polymarket Gamma Chainlink outcomes.
       const toSettle = pending.filter(
         (r) =>
-          (r.status === "filled" || r.status === "partial") &&
+          (r.status === "filled" ||
+            r.status === "partial" ||
+            (r.status === "canceled" &&
+              (r.filledShares > 0 || r.filledUsd > 0))) &&
           r.winner === null &&
           nowSec >= r.slotEndT + 15,
       );
@@ -180,14 +213,18 @@ export class Reconciler {
         }
       }
 
-      // 3. Refresh in-memory RiskSummary & execution-state anti-streak cache.
+      // 3. Refresh in-memory RiskSummary, execution-state anti-streak & 8-tier LadderState cache.
       const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
-      const [totals, streak] = await Promise.all([
+      const ladderCfg = params.config ?? DEFAULT_LIVE_CONFIG;
+      const [totals, streak, ladder] = await Promise.all([
         this.store.dailyRiskTotals(params.mode, nowSec),
         this.store.computeExecStreak(params.mode, nextSlotT, params.decaySlots),
+        this.store.computeLadderState(params.mode, ladderCfg),
       ]);
 
+      const wasLocked = this.cachedLadder.status === "locked";
       this.cachedStreak = streak;
+      this.cachedLadder = ladder;
       this.cachedRisk = {
         ...this.cachedRisk,
         dailySpentUsd: totals.dailySpentUsd,
@@ -201,6 +238,9 @@ export class Reconciler {
           params.maxConsecutiveLosses > 0 &&
           totals.consecutiveLosses >= params.maxConsecutiveLosses,
       };
+      if (!wasLocked && ladder.status === "locked") {
+        this.onLadderLocked?.(ladder);
+      }
     } finally {
       this.busy = false;
     }

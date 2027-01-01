@@ -1,15 +1,21 @@
 import type { D1 } from "../db";
 import type { Direction, ExecOrderOutcome, StreakMeta } from "../../shared/pulse";
 import { execPriorState } from "../../shared/engine";
-import type {
-  EngineEvent,
-  ExecutionMode,
-  LatencyBreakdownMs,
-  LatencySummary,
-  LiveOrderRecord,
-  LivePreset,
-  OrderChannel,
-  OrderExecutionStatus,
+import {
+  clampLadderStep,
+  defaultLadderState,
+  stakeForStep,
+  type EngineEvent,
+  type ExecutionMode,
+  type LadderState,
+  type LadderStep,
+  type LatencyBreakdownMs,
+  type LatencySummary,
+  type LiveEngineConfig,
+  type LiveOrderRecord,
+  type LivePreset,
+  type OrderChannel,
+  type OrderExecutionStatus,
 } from "../../shared/live-v3";
 
 const SCHEMA_SQL = [
@@ -20,6 +26,7 @@ const SCHEMA_SQL = [
     slot_t INTEGER NOT NULL CHECK(slot_t > 0 AND slot_t % 300 = 0),
     slot_end_t INTEGER NOT NULL,
     side INTEGER NOT NULL CHECK(side IN (-1,1)),
+    step INTEGER NOT NULL DEFAULT 1 CHECK(step BETWEEN 1 AND 8),
     preset TEXT NOT NULL,
     channel TEXT NOT NULL,
     order_type TEXT NOT NULL CHECK(order_type IN ('FOK','FAK','GTD')),
@@ -37,6 +44,7 @@ const SCHEMA_SQL = [
     decision_reason TEXT NOT NULL,
     winner INTEGER CHECK(winner IS NULL OR winner IN (-1,1)),
     pnl_usd REAL,
+    reset_at_ms INTEGER,
     latency_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -66,6 +74,7 @@ type RawOrderRow = {
   slot_t: number;
   slot_end_t: number;
   side: Direction;
+  step?: number;
   preset: LivePreset;
   channel: OrderChannel;
   order_type: "FOK" | "FAK" | "GTD";
@@ -83,10 +92,27 @@ type RawOrderRow = {
   decision_reason: string;
   winner: Direction | null;
   pnl_usd: number | null;
+  reset_at_ms?: number | null;
   latency_json: string;
   created_at_ms: number;
   updated_at_ms: number;
 };
+
+function hasFill(r: { status: OrderExecutionStatus; filled_shares: number; filled_usd: number }): boolean {
+  return (
+    r.status === "filled" ||
+    r.status === "partial" ||
+    (r.status === "canceled" && (r.filled_shares > 0 || r.filled_usd > 0))
+  );
+}
+
+function isCleanNonFill(r: { status: OrderExecutionStatus; filled_shares: number; filled_usd: number }): boolean {
+  return (
+    (r.status === "rejected" || r.status === "aborted" || r.status === "canceled") &&
+    r.filled_shares <= 0 &&
+    r.filled_usd <= 0
+  );
+}
 
 function parseOrder(r: RawOrderRow): LiveOrderRecord {
   let latency: LatencyBreakdownMs;
@@ -112,6 +138,7 @@ function parseOrder(r: RawOrderRow): LiveOrderRecord {
     slotT: r.slot_t,
     slotEndT: r.slot_end_t,
     side: r.side,
+    step: clampLadderStep(r.step ?? 1),
     preset: r.preset,
     channel: r.channel,
     orderType: r.order_type,
@@ -170,6 +197,22 @@ export class LiveStore {
         for (const sql of SCHEMA_SQL) {
           await this.db.prepare(sql).run();
         }
+        // Safe idempotent schema upgrade for existing v3.0.0 SQLite DBs.
+        const cols = await this.db
+          .prepare("PRAGMA table_info(live_v3_orders)")
+          .all<{ name: string }>()
+          .then((r) => new Set(r.results.map((c) => c.name)))
+          .catch(() => new Set<string>());
+        if (cols.size > 0 && !cols.has("step")) {
+          await this.db
+            .prepare("ALTER TABLE live_v3_orders ADD COLUMN step INTEGER NOT NULL DEFAULT 1")
+            .run();
+        }
+        if (cols.size > 0 && !cols.has("reset_at_ms")) {
+          await this.db
+            .prepare("ALTER TABLE live_v3_orders ADD COLUMN reset_at_ms INTEGER")
+            .run();
+        }
         this.initialized = true;
       })();
     }
@@ -188,11 +231,11 @@ export class LiveStore {
     const res = await this.db
       .prepare(
         `INSERT OR IGNORE INTO live_v3_orders (
-          id, owner, mode, slot_t, slot_end_t, side, preset, channel, order_type, post_only,
+          id, owner, mode, slot_t, slot_end_t, side, step, preset, channel, order_type, post_only,
           limit_price, fill_price, requested_usd, filled_shares, filled_usd, fee_usd,
           status, order_id, condition_id, token_id, decision_reason, winner, pnl_usd,
           latency_json, created_at_ms, updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .bind(
         record.id,
@@ -201,6 +244,7 @@ export class LiveStore {
         record.slotT,
         record.slotEndT,
         record.side,
+        clampLadderStep(record.step),
         record.preset,
         record.channel,
         record.orderType,
@@ -309,12 +353,199 @@ export class LiveStore {
          WHERE mode=? AND (
            status IN ('intent','submitted','resting','partial','unknown')
            OR (status='filled' AND winner IS NULL)
+           OR (status='canceled' AND (filled_shares > 0 OR filled_usd > 0) AND winner IS NULL)
          )
          ORDER BY slot_t ASC LIMIT 50`,
       )
       .bind(mode)
       .all<RawOrderRow>();
     return results.map(parseOrder);
+  }
+
+  /**
+   * Computes deterministic 8-tier ladder state for `mode` (Paper and Live strictly isolated).
+   * - Clean non-fill (rejected/aborted/canceled with 0 fill): keeps exact same `step`.
+   * - Any pending/filled/partial/unknown order without official Chainlink winner: `settling` (blocks next order).
+   * - Official win: resets to Step 1.
+   * - Official loss (step < 8): advances to `step + 1`.
+   * - Official loss (step === 8): `locked` by default, or cycles to Step 1 only if `cycleAfterEight` is enabled.
+   */
+  async computeLadderState(
+    mode: ExecutionMode,
+    config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">,
+  ): Promise<LadderState> {
+    await this.init();
+    const row = await this.db
+      .prepare(
+        `SELECT id, slot_t, side, step, status, filled_shares, filled_usd, winner, reset_at_ms
+         FROM live_v3_orders
+         WHERE mode=?
+         ORDER BY slot_t DESC, created_at_ms DESC
+         LIMIT 1`,
+      )
+      .bind(mode)
+      .first<{
+        id: string;
+        slot_t: number;
+        side: Direction;
+        step: number;
+        status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
+        winner: Direction | null;
+        reset_at_ms: number | null;
+      }>();
+
+    if (!row) return defaultLadderState(config);
+    const step = clampLadderStep(row.step ?? 1);
+    const outcome: LadderState["lastOutcome"] =
+      row.winner === 1 || row.winner === -1
+        ? row.winner === row.side
+          ? "win"
+          : "loss"
+        : isCleanNonFill(row)
+          ? null
+          : "pending";
+
+    if (row.reset_at_ms !== null && row.reset_at_ms !== undefined) {
+      return {
+        status: "ready",
+        currentStep: 1,
+        currentStakeUsd: stakeForStep(config, 1),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: step,
+        lastOutcome: outcome,
+        reason: "已手动重置 · 第 1 档就绪",
+      };
+    }
+
+    if (isCleanNonFill(row)) {
+      return {
+        status: "ready",
+        currentStep: step,
+        currentStakeUsd: stakeForStep(config, step),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: step,
+        lastOutcome: null,
+        reason: `上笔零成交/撤单，保持第 ${step} 档`,
+      };
+    }
+
+    if (row.winner !== 1 && row.winner !== -1) {
+      return {
+        status: "settling",
+        currentStep: step,
+        currentStakeUsd: stakeForStep(config, step),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: step,
+        lastOutcome: "pending",
+        reason: `第 ${step} 档订单尚未官方结算，暂缓推进档位与新下单`,
+      };
+    }
+
+    if (row.winner === row.side) {
+      return {
+        status: "ready",
+        currentStep: 1,
+        currentStakeUsd: stakeForStep(config, 1),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: step,
+        lastOutcome: "win",
+        reason: `上笔（第 ${step} 档）命中，已回到第 1 档`,
+      };
+    }
+
+    if (step < 8) {
+      const nextStep = (step + 1) as LadderStep;
+      return {
+        status: "ready",
+        currentStep: nextStep,
+        currentStakeUsd: stakeForStep(config, nextStep),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: step,
+        lastOutcome: "loss",
+        reason: `上笔（第 ${step} 档）未命中，已推进至第 ${nextStep} 档`,
+      };
+    }
+
+    if (config.cycleAfterEight) {
+      return {
+        status: "ready",
+        currentStep: 1,
+        currentStakeUsd: stakeForStep(config, 1),
+        lastOrderId: row.id,
+        lastSlotT: row.slot_t,
+        lastStep: 8,
+        lastOutcome: "loss",
+        reason: "第 8 档未命中，按设置循环回到第 1 档",
+      };
+    }
+
+    return {
+      status: "locked",
+      currentStep: 8,
+      currentStakeUsd: stakeForStep(config, 8),
+      lastOrderId: row.id,
+      lastSlotT: row.slot_t,
+      lastStep: 8,
+      lastOutcome: "loss",
+      reason: "第 8 档未命中，档位已锁定并暂停新单，请核对后手动重置回第 1 档",
+    };
+  }
+
+  /**
+   * Manually resets ladder back to Step 1 for `mode`.
+   * Refuses reset while an order is still unsettled (`settling`) to prevent concurrent exposure.
+   */
+  async resetLadder(
+    mode: ExecutionMode,
+    nowMs = Date.now(),
+  ): Promise<{ ok: boolean; reason: string; previousOrderId: string | null }> {
+    await this.init();
+    const row = await this.db
+      .prepare(
+        `SELECT id, status, filled_shares, filled_usd, winner, reset_at_ms
+         FROM live_v3_orders
+         WHERE mode=?
+         ORDER BY slot_t DESC, created_at_ms DESC
+         LIMIT 1`,
+      )
+      .bind(mode)
+      .first<{
+        id: string;
+        status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
+        winner: Direction | null;
+        reset_at_ms: number | null;
+      }>();
+
+    if (!row) {
+      return { ok: true, reason: "当前已在第 1 档", previousOrderId: null };
+    }
+    if (row.reset_at_ms === null && !isCleanNonFill(row) && row.winner === null) {
+      return {
+        ok: false,
+        reason: "上一笔订单尚未官方结算，暂不允许重置档位",
+        previousOrderId: row.id,
+      };
+    }
+    await this.db
+      .prepare(
+        "UPDATE live_v3_orders SET reset_at_ms=?, updated_at_ms=? WHERE id=?",
+      )
+      .bind(nowMs, nowMs, row.id)
+      .run();
+    return {
+      ok: true,
+      reason: "已手动重置回第 1 档",
+      previousOrderId: row.id,
+    };
   }
 
   /**
@@ -336,7 +567,7 @@ export class LiveStore {
     await this.init();
     const { results: v3Rows } = await this.db
       .prepare(
-        `SELECT slot_t AS t, side, status, winner
+        `SELECT slot_t AS t, side, status, filled_shares, filled_usd, winner
          FROM live_v3_orders
          WHERE mode=? AND slot_t < ? AND slot_t >= ?
          ORDER BY slot_t ASC`,
@@ -346,6 +577,8 @@ export class LiveStore {
         t: number;
         side: Direction;
         status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
         winner: Direction | null;
       }>();
 
@@ -353,7 +586,7 @@ export class LiveStore {
     const seenT = new Set<number>();
     for (const r of v3Rows) {
       seenT.add(r.t);
-      if (r.status === "filled" || r.status === "partial") {
+      if (hasFill(r)) {
         outcomes.push({
           t: r.t,
           side: r.side,
@@ -420,7 +653,7 @@ export class LiveStore {
     const dayStart = bjtDayStartSec(nowSec);
     const { results } = await this.db
       .prepare(
-        `SELECT slot_t, side, status, requested_usd, filled_usd, fee_usd, winner, pnl_usd
+        `SELECT slot_t, side, status, requested_usd, filled_shares, filled_usd, fee_usd, winner, pnl_usd
          FROM live_v3_orders
          WHERE mode=? AND slot_t >= ?
          ORDER BY slot_t ASC`,
@@ -431,6 +664,7 @@ export class LiveStore {
         side: Direction;
         status: OrderExecutionStatus;
         requested_usd: number;
+        filled_shares: number;
         filled_usd: number;
         fee_usd: number;
         winner: Direction | null;
@@ -444,8 +678,7 @@ export class LiveStore {
 
     for (const r of results) {
       const committed =
-        r.status === "filled" ||
-        r.status === "partial" ||
+        hasFill(r) ||
         r.status === "submitted" ||
         r.status === "resting" ||
         r.status === "unknown" ||
@@ -467,10 +700,7 @@ export class LiveStore {
         openExposureUsd +=
           r.filled_usd > 0 ? r.filled_usd + r.fee_usd : r.requested_usd;
       }
-      if (
-        (r.status === "filled" || r.status === "partial") &&
-        (r.winner === 1 || r.winner === -1)
-      ) {
+      if (hasFill(r) && (r.winner === 1 || r.winner === -1)) {
         if (r.winner === r.side) consecutiveLosses = 0;
         else consecutiveLosses++;
       }
@@ -524,7 +754,7 @@ export class LiveStore {
     await this.init();
     const { results } = await this.db
       .prepare(
-        `SELECT status, side, winner, pnl_usd, fee_usd
+        `SELECT status, side, filled_shares, filled_usd, winner, pnl_usd, fee_usd
          FROM live_v3_orders
          WHERE mode=? AND slot_t >= ?`,
       )
@@ -532,6 +762,8 @@ export class LiveStore {
       .all<{
         status: OrderExecutionStatus;
         side: Direction;
+        filled_shares: number;
+        filled_usd: number;
         winner: Direction | null;
         pnl_usd: number | null;
         fee_usd: number;
@@ -543,7 +775,7 @@ export class LiveStore {
     let realizedPnlUsd = 0;
     let totalFeesUsd = 0;
     for (const r of results) {
-      if (r.status === "filled" || r.status === "partial") {
+      if (hasFill(r)) {
         filledOrders++;
         totalFeesUsd += r.fee_usd;
         if (r.winner === 1 || r.winner === -1) {
@@ -644,7 +876,7 @@ export async function runStatsV3(
   const fromSec = endSec - safeDays * 86400;
   const { results } = await db
     .prepare(
-      `SELECT status, side, winner, slot_t, created_at_ms
+      `SELECT status, side, step, filled_shares, filled_usd, winner, slot_t, created_at_ms
        FROM live_v3_orders
        WHERE mode='live' AND slot_t >= ? AND slot_t < ?`,
     )
@@ -652,6 +884,9 @@ export async function runStatsV3(
     .all<{
       status: OrderExecutionStatus;
       side: Direction;
+      step: number;
+      filled_shares: number;
+      filled_usd: number;
       winner: Direction | null;
       slot_t: number;
       created_at_ms: number;
@@ -663,15 +898,30 @@ export async function runStatsV3(
     settled = 0,
     won = 0,
     lost = 0;
+  const steps = Array.from({ length: 8 }, (_, i) => ({
+    step: i + 1,
+    attempts: 0,
+    matched: 0,
+    won: 0,
+    lost: 0,
+  }));
   for (const r of results) {
-    if (r.status === "filled" || r.status === "partial") {
+    const bucket = steps[clampLadderStep(r.step ?? 1) - 1];
+    bucket.attempts++;
+    if (hasFill(r)) {
       matched++;
+      bucket.matched++;
       if (r.winner === 1 || r.winner === -1) {
         settled++;
-        if (r.winner === r.side) won++;
-        else lost++;
+        if (r.winner === r.side) {
+          won++;
+          bucket.won++;
+        } else {
+          lost++;
+          bucket.lost++;
+        }
       }
-    } else if (r.status === "rejected" || r.status === "canceled" || r.status === "aborted") {
+    } else if (isCleanNonFill(r)) {
       unfilled++;
     } else {
       unknown++;
@@ -697,12 +947,6 @@ export async function runStatsV3(
       { key: "55-120", attempts: 0, matched: 0, won: 0, lost: 0 },
       { key: "120-180", attempts: 0, matched: 0, won: 0, lost: 0 },
     ],
-    steps: Array.from({ length: 8 }, (_, i) => ({
-      step: i + 1,
-      attempts: i === 0 ? results.length : 0,
-      matched: i === 0 ? matched : 0,
-      won: i === 0 ? won : 0,
-      lost: i === 0 ? lost : 0,
-    })),
+    steps,
   };
 }

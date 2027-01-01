@@ -48,6 +48,7 @@ export class AdvancePredictor {
     streakMeta: StreakMeta,
     prewarmedMarket: MarketSnapshot | null,
     prewarmReady: boolean,
+    activeStakeUsd = config.stakeUsd,
   ): EvaluatedPreOpen {
     const nowSec = Math.floor(nowMs / 1000);
     const curSlotT = Math.floor(nowSec / 300) * 300;
@@ -201,7 +202,7 @@ export class AdvancePredictor {
 
     const routeDecision = routePreOpenOrder(sig, prewarmedMarket, {
       preset: enginePreset,
-      stakeUsd: config.stakeUsd,
+      stakeUsd: activeStakeUsd,
       maxNotionalUsd: config.preOpenMaxNotionalUsd,
       maxBuyPrice: config.maxBuyPrice,
       fokCap: config.fokCap,
@@ -275,6 +276,7 @@ export class AdvancePredictor {
     config: LiveEngineConfig,
     streakMeta: StreakMeta,
     market: MarketSnapshot | null,
+    activeStakeUsd = config.stakeUsd,
   ): {
     opening: Opening | null;
     route: ReturnType<typeof routeOrder> | null;
@@ -296,7 +298,7 @@ export class AdvancePredictor {
     }
     const route = routeOrder(snap, config.mode, market, {
       routerMode: "fok", // V2.4 proven T1 FOK-only fallback (no 45s GTD drag!)
-      stakeUsd: config.stakeUsd,
+      stakeUsd: activeStakeUsd,
       maxBuyPrice: config.maxBuyPrice,
       minEdgeFok: 0.0,
       minMarketProb: 0.54,

@@ -12,7 +12,7 @@ const output = await build({
   stdin: {
     contents: `
       export { default as LiveConsole } from "./client/src/LiveConsole.tsx";
-      export { DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION } from "./shared/live-v3.ts";
+      export { DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION, defaultLadderState } from "./shared/live-v3.ts";
       export { liveEngineKey } from "./client/src/lib/liveApi.ts";
     `,
     resolveDir: root,
@@ -38,7 +38,7 @@ const output = await build({
 const tmp = new URL("./live-console-smoke-" + process.pid + ".mjs", import.meta.url);
 writeFileSync(tmp, output.outputFiles[0].contents);
 try {
-  const { LiveConsole, DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION, liveEngineKey } =
+  const { LiveConsole, DEFAULT_LIVE_CONFIG, LIVE_ENGINE_VERSION, defaultLadderState, liveEngineKey } =
     await import(tmp.href);
   const React = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
@@ -149,6 +149,7 @@ try {
       warmedInMs: 112,
       issues: [],
     },
+    ladder: defaultLadderState(DEFAULT_LIVE_CONFIG),
     risk: {
       dailySpentUsd: 25,
       dailyRealizedPnlUsd: 12.4,
@@ -175,6 +176,11 @@ try {
   );
   for (const expected of [
     "Live Engine v3.0.0",
+    "当前第 1/8 档",
+    "八档本金设置",
+    "第 8 档",
+    "v3-cycle-after-eight",
+    "<th>档位</th>",
     "热路径 0 阻塞 REST",
     "T-2s",
     "58/60s (96.7%)",
@@ -185,7 +191,7 @@ try {
     "aria-labelledby=\"v3-orders-caption\"",
     "<dialog",
     "Kill-Switch",
-    "等额单注 · 绝无马丁加码",
+    "策略预设、八档本金与硬风控",
   ]) {
     assert.ok(html.includes(expected), "Missing UI element: " + expected);
   }

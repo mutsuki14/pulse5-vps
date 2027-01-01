@@ -2,6 +2,34 @@ import type { Direction, Mode, Signal, StreakSource } from "./pulse";
 
 export const LIVE_ENGINE_VERSION = "3.0.0" as const;
 
+export const LADDER_STEPS = 8 as const;
+
+export type LadderStep = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+export type EightTierStakes = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+
+export type LadderStatus = "ready" | "settling" | "locked";
+
+export type LadderState = {
+  status: LadderStatus;
+  currentStep: LadderStep;
+  currentStakeUsd: number;
+  lastOrderId: string | null;
+  lastSlotT: number | null;
+  lastStep: LadderStep | null;
+  lastOutcome: "win" | "loss" | "pending" | null;
+  reason: string;
+};
+
 export type ExecutionMode = "paper" | "live";
 
 export type LivePreset = "fast-hybrid" | "early20s" | "fast-fak";
@@ -42,8 +70,16 @@ export type LiveEngineConfig = {
   mode: Mode;
   /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
   leadSec: number;
-  /** Strictly flat USD stake per trade (ZERO martingale — never scales up after losses). */
+  /**
+   * Eight user-configurable principal tiers in USD (Step 1..8).
+   * Safe default is 8 equal tiers ($10 × 8) — never pre-configured to escalate on loss.
+   * On official win -> reset to Step 1; on official loss -> advance to next step.
+   */
+  stakesUsd: EightTierStakes;
+  /** Legacy mirror of stakesUsd[0] kept for backwards compatibility with v3.0.0 callers. */
   stakeUsd: number;
+  /** Whether a loss at Step 8 automatically cycles back to Step 1 (default false: lock & pause). */
+  cycleAfterEight: boolean;
   /** Hard pre-open shallow-book notional cap in USD (default $150). */
   preOpenMaxNotionalUsd: number;
   /** Maximum acceptable buy price (0.50..0.85, default 0.76). */
@@ -54,7 +90,7 @@ export type LiveEngineConfig = {
   dailyLossLimitUsd: number;
   /** Maximum unsettled concurrent open exposure in USD. */
   maxOpenExposureUsd: number;
-  /** Pause trading after N consecutive execution losses (0 = use model anti-streak only). */
+  /** Pause trading after N consecutive execution losses (0 = rely on Step-8 lock / model anti-streak). */
   maxConsecutiveLosses: number;
   /** Anti-streak source: execution receipts with 2h decay (default), spot, or dual-lock. */
   streakSource: StreakSource;
@@ -84,18 +120,24 @@ export type LiveEngineConfig = {
   maxBookAgeMs: number;
 };
 
+export const DEFAULT_EIGHT_TIER_STAKES: EightTierStakes = [
+  10, 10, 10, 10, 10, 10, 10, 10,
+];
+
 export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   executionMode: "paper",
   preset: "fast-hybrid",
   mode: "base",
   leadSec: 2,
-  stakeUsd: 25,
+  stakesUsd: [...DEFAULT_EIGHT_TIER_STAKES] as EightTierStakes,
+  stakeUsd: 10,
+  cycleAfterEight: false,
   preOpenMaxNotionalUsd: 150,
   maxBuyPrice: 0.76,
   dailySpendCapUsd: 500,
   dailyLossLimitUsd: 150,
   maxOpenExposureUsd: 150,
-  maxConsecutiveLosses: 4,
+  maxConsecutiveLosses: 8,
   streakSource: "exec",
   execStreakDecaySlots: 24,
   enablePostOpenFallback: true,
@@ -110,6 +152,84 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   maxClockDriftMs: 100,
   maxBookAgeMs: 1500,
 };
+
+export function clampLadderStep(step: number): LadderStep {
+  if (!Number.isFinite(step)) return 1;
+  const n = Math.trunc(step);
+  if (n <= 1) return 1;
+  if (n >= 8) return 8;
+  return n as LadderStep;
+}
+
+export function stakeForStep(
+  config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd">,
+  step: LadderStep,
+): number {
+  const idx = clampLadderStep(step) - 1;
+  const raw = config.stakesUsd?.[idx];
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+    return Number(raw.toFixed(2));
+  }
+  return Number((config.stakeUsd || 10).toFixed(2));
+}
+
+export function defaultLadderState(
+  config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd">,
+): LadderState {
+  return {
+    status: "ready",
+    currentStep: 1,
+    currentStakeUsd: stakeForStep(config, 1),
+    lastOrderId: null,
+    lastSlotT: null,
+    lastStep: null,
+    lastOutcome: null,
+    reason: "初始就绪 · 第 1 档",
+  };
+}
+
+export function isEscalatingStakes(stakes: readonly number[]): boolean {
+  for (let i = 1; i < stakes.length; i++) {
+    if (stakes[i] > stakes[i - 1] + 1e-9) return true;
+  }
+  return false;
+}
+
+export function validateStakesUsd(
+  stakes: unknown,
+  dailySpendCapUsd: number,
+  maxOpenExposureUsd: number,
+): string {
+  if (!Number.isFinite(dailySpendCapUsd) || dailySpendCapUsd < 1 || dailySpendCapUsd > 50000) {
+    return "请设置有效的单日支出上限（$1–$50,000）";
+  }
+  if (!Number.isFinite(maxOpenExposureUsd) || maxOpenExposureUsd < 1 || maxOpenExposureUsd > 50000) {
+    return "请设置有效的最大未结算敞口上限（$1–$50,000）";
+  }
+  if (!Array.isArray(stakes) || stakes.length !== LADDER_STEPS) {
+    return "请填写全部八档本金";
+  }
+  for (let i = 0; i < LADDER_STEPS; i++) {
+    if (!(i in stakes)) return `第 ${i + 1} 档本金未填写`;
+    const n = stakes[i];
+    if (
+      typeof n !== "number" ||
+      !Number.isFinite(n) ||
+      n < 1 ||
+      n > 50000 ||
+      Math.abs(n * 100 - Math.round(n * 100)) > 1e-6
+    ) {
+      return `第 ${i + 1} 档本金须在 $1–$50,000 之间且最多两位小数`;
+    }
+    if (n > dailySpendCapUsd + 1e-9) {
+      return `第 ${i + 1} 档本金 ($${n}) 不得超过单日支出上限 ($${dailySpendCapUsd})`;
+    }
+    if (n > maxOpenExposureUsd + 1e-9) {
+      return `第 ${i + 1} 档本金 ($${n}) 不得超过最大未结算敞口上限 ($${maxOpenExposureUsd})`;
+    }
+  }
+  return "";
+}
 
 export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
   if (preset === "early20s") {
@@ -185,29 +305,53 @@ export function normalizeLiveConfig(
       clamp(merged.fokSweepCap, fokCap, 0.88, 0.74),
     ).toFixed(2),
   );
-  const stakeUsd = Number(clamp(merged.stakeUsd, 1, 500, 25).toFixed(2));
+  const baseStakes: EightTierStakes =
+    Array.isArray(base.stakesUsd) && base.stakesUsd.length === LADDER_STEPS
+      ? (base.stakesUsd.map((v) =>
+          Number(clamp(Number(v), 1, 50000, 10).toFixed(2)),
+        ) as EightTierStakes)
+      : (Array.from({ length: LADDER_STEPS }, () =>
+          Number(clamp(Number(base.stakeUsd), 1, 50000, 10).toFixed(2)),
+        ) as EightTierStakes);
+
+  let stakesUsd: EightTierStakes;
+  if (Array.isArray(patch?.stakesUsd) && patch.stakesUsd.length === LADDER_STEPS) {
+    stakesUsd = patch.stakesUsd.map((v, idx) =>
+      Number(clamp(Number(v), 1, 50000, baseStakes[idx]).toFixed(2)),
+    ) as EightTierStakes;
+  } else if (patch && patch.stakeUsd !== undefined && patch.stakesUsd === undefined) {
+    // Legacy v3.0.0 migration: single stakeUsd expands cleanly into 8 equal tiers.
+    const flat = Number(clamp(Number(patch.stakeUsd), 1, 50000, baseStakes[0]).toFixed(2));
+    stakesUsd = Array.from({ length: LADDER_STEPS }, () => flat) as EightTierStakes;
+  } else {
+    stakesUsd = [...baseStakes] as EightTierStakes;
+  }
+
+  const stakeUsd = stakesUsd[0];
   const preOpenMaxNotionalUsd = Number(
-    clamp(merged.preOpenMaxNotionalUsd, 5, 500, 150).toFixed(2),
+    clamp(merged.preOpenMaxNotionalUsd, 5, 50000, 150).toFixed(2),
   );
   return {
     executionMode,
     preset,
     mode,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
+    stakesUsd,
     stakeUsd,
+    cycleAfterEight: Boolean(merged.cycleAfterEight),
     preOpenMaxNotionalUsd,
     maxBuyPrice,
     dailySpendCapUsd: Number(
-      clamp(merged.dailySpendCapUsd, stakeUsd, 50000, 500).toFixed(2),
+      clamp(merged.dailySpendCapUsd, 1, 50000, 500).toFixed(2),
     ),
     dailyLossLimitUsd: Number(
       clamp(merged.dailyLossLimitUsd, 5, 50000, 150).toFixed(2),
     ),
     maxOpenExposureUsd: Number(
-      clamp(merged.maxOpenExposureUsd, stakeUsd, 10000, 150).toFixed(2),
+      clamp(merged.maxOpenExposureUsd, 1, 50000, 150).toFixed(2),
     ),
     maxConsecutiveLosses: Math.round(
-      clamp(merged.maxConsecutiveLosses, 0, 10, 4),
+      clamp(merged.maxConsecutiveLosses, 0, 10, 8),
     ),
     streakSource,
     execStreakDecaySlots: Math.round(
@@ -358,6 +502,7 @@ export type LiveOrderRecord = {
   slotT: number;
   slotEndT: number;
   side: Direction;
+  step: LadderStep;
   preset: LivePreset;
   channel: OrderChannel;
   orderType: "FOK" | "FAK" | "GTD";
@@ -431,6 +576,7 @@ export type EngineSnapshot = {
   signalHub: SignalHubSnapshot;
   nextSlot: NextSlotPrediction;
   prewarm: PrewarmSnapshot;
+  ladder: LadderState;
   risk: RiskSummary;
   latency: LatencySummary;
   orders: LiveOrderRecord[];
@@ -464,6 +610,7 @@ export type EngineCommand =
   | { op: "resume"; confirmed: boolean }
   | { op: "kill_switch"; reason?: string }
   | { op: "clear_kill_switch"; confirmed: boolean }
+  | { op: "reset_ladder"; confirmed: boolean }
   | { op: "stop" }
   | { op: "reconcile" }
   | { op: "statistics"; days: number };

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -9,17 +9,24 @@ import {
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Square,
   Zap,
 } from "lucide-react";
 import type {
+  EightTierStakes,
   EngineSnapshot,
   LiveEngineConfig,
   LivePreset,
 } from "@shared/live-v3";
-import { presetDefaults } from "@shared/live-v3";
+import {
+  defaultLadderState,
+  isEscalatingStakes,
+  presetDefaults,
+  validateStakesUsd,
+} from "@shared/live-v3";
 import {
   engineCommand,
   liveEngineKey,
@@ -59,6 +66,11 @@ export default function LiveConsole({ now }: { now: number }) {
   const snap = engineQuery.data;
 
   const [draft, setDraft] = useState<LiveEngineConfig | null>(null);
+  const [tierInputs, setTierInputs] = useState<string[] | null>(null);
+  const [touchedTiers, setTouchedTiers] = useState<boolean[]>(() =>
+    Array.from({ length: 8 }, () => false),
+  );
+  const [submittedConfig, setSubmittedConfig] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [depositWallet, setDepositWallet] = useState("");
@@ -70,9 +82,13 @@ export default function LiveConsole({ now }: { now: number }) {
 
   const killDialogRef = useRef<HTMLDialogElement>(null);
   const liveDialogRef = useRef<HTMLDialogElement>(null);
+  const tierInputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   useEffect(() => {
-    if (snap && !draft) setDraft(snap.config);
+    if (snap && !draft) {
+      setDraft(snap.config);
+      setTierInputs(snap.config.stakesUsd.map((v) => String(v)));
+    }
   }, [snap, draft]);
 
   useEffect(() => {
@@ -81,6 +97,8 @@ export default function LiveConsole({ now }: { now: number }) {
   }, [activeDialog]);
 
   const cfg = draft ?? snap?.config;
+  const effectiveTierInputs =
+    tierInputs ?? (cfg ? cfg.stakesUsd.map((v) => String(v)) : []);
 
   async function runCmd(fn: () => Promise<unknown>) {
     setErr("");
@@ -100,13 +118,91 @@ export default function LiveConsole({ now }: { now: number }) {
     setDraft({ ...cfg, ...patch });
   }
 
+  function updateTierValue(idx: number, raw: string) {
+    if (!cfg) return;
+    const nextStrings = [...effectiveTierInputs];
+    nextStrings[idx] = raw;
+    setTierInputs(nextStrings);
+    const parsed = Number(raw);
+    const nextStakes = [...cfg.stakesUsd] as EightTierStakes;
+    nextStakes[idx] = raw.trim() === "" ? Number.NaN : parsed;
+    setDraft({
+      ...cfg,
+      stakesUsd: nextStakes,
+      stakeUsd: Number.isFinite(nextStakes[0]) ? nextStakes[0] : cfg.stakeUsd,
+    });
+  }
+
+  function applyFlatTiers() {
+    if (!cfg) return;
+    const base = Number.isFinite(cfg.stakesUsd[0]) && cfg.stakesUsd[0] >= 1
+      ? Number(cfg.stakesUsd[0].toFixed(2))
+      : 10;
+    const flat = Array.from({ length: 8 }, () => base) as EightTierStakes;
+    setTierInputs(flat.map((v) => String(v)));
+    setTouchedTiers(Array.from({ length: 8 }, () => false));
+    setDraft({ ...cfg, stakesUsd: flat, stakeUsd: base });
+  }
+
+  function tierError(idx: number): string {
+    if (!cfg) return "";
+    if (!submittedConfig && !touchedTiers[idx]) return "";
+    const raw = effectiveTierInputs[idx]?.trim() ?? "";
+    const n = Number(raw);
+    if (
+      !raw ||
+      !Number.isFinite(n) ||
+      n < 1 ||
+      n > 50000 ||
+      Math.abs(n * 100 - Math.round(n * 100)) > 1e-6
+    ) {
+      return "须为 $1–$50,000（最多两位小数）";
+    }
+    if (n > cfg.dailySpendCapUsd + 1e-9) {
+      return `不得超过单日上限 $${cfg.dailySpendCapUsd}`;
+    }
+    if (n > cfg.maxOpenExposureUsd + 1e-9) {
+      return `不得超过敞口上限 $${cfg.maxOpenExposureUsd}`;
+    }
+    return "";
+  }
+
   function selectPreset(preset: LivePreset) {
     if (!cfg) return;
     setDraft({ ...cfg, ...presetDefaults(preset), preset });
   }
 
+  function validateDraftOrFocus(): boolean {
+    if (!cfg) return false;
+    setSubmittedConfig(true);
+    const errMsg = validateStakesUsd(
+      cfg.stakesUsd,
+      cfg.dailySpendCapUsd,
+      cfg.maxOpenExposureUsd,
+    );
+    if (errMsg) {
+      setErr(errMsg);
+      for (let i = 0; i < 8; i++) {
+        const n = cfg.stakesUsd[i];
+        if (
+          !Number.isFinite(n) ||
+          n < 1 ||
+          n > 50000 ||
+          Math.abs(n * 100 - Math.round(n * 100)) > 1e-6 ||
+          n > cfg.dailySpendCapUsd + 1e-9 ||
+          n > cfg.maxOpenExposureUsd + 1e-9
+        ) {
+          tierInputRefs.current[i]?.focus();
+          break;
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
   async function handleStartPaper() {
-    if (!cfg) return;
+    if (!cfg || !validateDraftOrFocus()) return;
     await runCmd(() =>
       engineCommand({
         op: "start",
@@ -117,12 +213,25 @@ export default function LiveConsole({ now }: { now: number }) {
     );
   }
 
-  async function handleSaveConfig() {
-    if (!cfg) return;
-    await runCmd(() =>
-      engineCommand({
+  async function handleSaveConfig(e?: FormEvent) {
+    e?.preventDefault();
+    if (!cfg || !validateDraftOrFocus()) return;
+    await runCmd(async () => {
+      const updated = await engineCommand<EngineSnapshot>({
         op: "configure",
         config: cfg,
+      });
+      setDraft(updated.config);
+      setTierInputs(updated.config.stakesUsd.map((v) => String(v)));
+      setSubmittedConfig(false);
+    });
+  }
+
+  async function handleResetLadder() {
+    await runCmd(() =>
+      engineCommand({
+        op: "reset_ladder",
+        confirmed: true,
       }),
     );
   }
@@ -204,9 +313,29 @@ export default function LiveConsole({ now }: { now: number }) {
 
   const next = snap.nextSlot;
   const pre = snap.prewarm;
+  const ladder = snap.ladder ?? defaultLadderState(cfg);
   const isRunning = snap.phase === "running";
   const isPaused = snap.phase === "paused";
   const isKilled = snap.phase === "killed";
+  const validDraftStakes = cfg.stakesUsd.filter((v) => Number.isFinite(v) && v >= 0);
+  const tierTotalUsd = validDraftStakes.reduce((a, b) => a + b, 0);
+  const escalating = isEscalatingStakes(cfg.stakesUsd);
+  const canResetLadder =
+    !isRunning &&
+    ladder.status !== "settling" &&
+    (ladder.status === "locked" || ladder.currentStep > 1);
+  const ladderBadgeClass =
+    ladder.status === "locked"
+      ? "err"
+      : ladder.status === "settling"
+        ? "warn"
+        : "ok";
+  const ladderBadgeText =
+    ladder.status === "locked"
+      ? "第 8 档已锁定暂停"
+      : ladder.status === "settling"
+        ? `第 ${ladder.currentStep}/8 档 · 待官方结算`
+        : `当前第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`;
 
   return (
     <div className="v3-shell">
@@ -230,6 +359,9 @@ export default function LiveConsole({ now }: { now: number }) {
             >
               {phaseLabel[snap.phase]}
             </span>
+            <span className={`v3-badge ${ladderBadgeClass}`}>
+              {ladderBadgeText}
+            </span>
             <span
               className={`v3-badge ${snap.latency.zeroRestCompliant ? "ok" : "err"}`}
             >
@@ -244,12 +376,23 @@ export default function LiveConsole({ now }: { now: number }) {
         </div>
 
         <div className="v3-actions">
+          {canResetLadder && (
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() => void handleResetLadder()}
+            >
+              <RotateCcw size={14} />
+              重置回第 1 档
+            </button>
+          )}
           {!isRunning && !isPaused && !isKilled && (
             <>
               <button
                 type="button"
                 className="v3-btn primary"
-                disabled={busy}
+                disabled={busy || ladder.status === "locked"}
                 onClick={() => void handleStartPaper()}
               >
                 <Play size={14} />
@@ -258,8 +401,10 @@ export default function LiveConsole({ now }: { now: number }) {
               <button
                 type="button"
                 className="v3-btn"
-                disabled={busy}
-                onClick={() => setActiveDialog("live-auth")}
+                disabled={busy || ladder.status === "locked"}
+                onClick={() => {
+                  if (validateDraftOrFocus()) setActiveDialog("live-auth");
+                }}
               >
                 <ShieldCheck size={14} />
                 授权并启动实盘
@@ -281,7 +426,7 @@ export default function LiveConsole({ now }: { now: number }) {
             <button
               type="button"
               className="v3-btn primary"
-              disabled={busy}
+              disabled={busy || ladder.status === "locked"}
               onClick={() =>
                 void runCmd(() =>
                   engineCommand({ op: "resume", confirmed: true }),
@@ -543,132 +688,275 @@ export default function LiveConsole({ now }: { now: number }) {
         </div>
       </section>
 
-      {/* 4. Strategy Preset, Hard Risk Limits & Daily Accounting */}
+      {/* 4. Strategy Preset, Eight-Tier Principal Ladder & Hard Risk Limits */}
       <div className="v3-grid-2">
-        <section className="v3-card" aria-label="策略预设与硬风控配置">
-          <div className="v3-card-head">
-            <h2>
-              <Activity size={17} />
-              策略预设与硬风控（等额单注 · 绝无马丁加码）
-            </h2>
-            <button
-              type="button"
-              className="v3-btn"
-              disabled={busy || isRunning}
-              onClick={() => void handleSaveConfig()}
-            >
-              保存参数
-            </button>
-          </div>
-
-          <div className="v3-preset-bar">
-            {(
-              [
-                [
-                  "fast-hybrid",
-                  "Route-3b 极速混合（默认）",
-                  "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel) + T1纯FOK回落",
-                ],
-                [
-                  "early20s",
-                  "Early20s 提前20秒早鸟",
-                  "t∈[-20s,-1s] 1Hz扫描 · 时间衰减门槛 + -5pp未锁折价",
-                ],
-                [
-                  "fast-fak",
-                  "Fast-FAK 极速直吃",
-                  "t=-3s..-1s · 免排队等待 · ≤76¢ 直接 FAK/FOK 成交优先",
-                ],
-              ] as const
-            ).map(([id, title, desc]) => (
+        <section className="v3-card" aria-labelledby="v3-config-title">
+          <form
+            aria-labelledby="v3-config-title"
+            noValidate
+            onSubmit={(e) => void handleSaveConfig(e)}
+            style={{ display: "grid", gap: 14 }}
+          >
+            <div className="v3-card-head">
+              <h2 id="v3-config-title">
+                <Activity size={17} />
+                策略预设、八档本金与硬风控
+              </h2>
               <button
-                key={id}
-                type="button"
-                disabled={isRunning}
-                className={`v3-preset ${cfg.preset === id ? "selected" : ""}`}
-                onClick={() => selectPreset(id)}
+                type="submit"
+                className="v3-btn"
+                disabled={busy || isRunning}
               >
-                <b>{title}</b>
-                <small>{desc}</small>
+                保存参数
               </button>
-            ))}
-          </div>
+            </div>
 
-          <div className="v3-form-grid">
-            <label className="v3-field">
-              <span>提前下单窗口 (1–20s)</span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                disabled={isRunning}
-                value={cfg.leadSec}
-                onChange={(e) => updateDraft({ leadSec: Number(e.target.value) })}
-              />
-            </label>
-            <label className="v3-field">
-              <span>等额单笔本金 (USD)</span>
-              <input
-                type="number"
-                min={1}
-                max={500}
-                disabled={isRunning}
-                value={cfg.stakeUsd}
-                onChange={(e) => updateDraft({ stakeUsd: Number(e.target.value) })}
-              />
-            </label>
-            <label className="v3-field">
-              <span>盘前浅深度上限 (USD)</span>
-              <input
-                type="number"
-                min={5}
-                max={500}
-                disabled={isRunning}
-                value={cfg.preOpenMaxNotionalUsd}
-                onChange={(e) =>
-                  updateDraft({ preOpenMaxNotionalUsd: Number(e.target.value) })
-                }
-              />
-            </label>
-            <label className="v3-field">
-              <span>最高买价上限 (0.50–0.85)</span>
-              <input
-                type="number"
-                step={0.01}
-                min={0.5}
-                max={0.85}
-                disabled={isRunning}
-                value={cfg.maxBuyPrice}
-                onChange={(e) =>
-                  updateDraft({ maxBuyPrice: Number(e.target.value) })
-                }
-              />
-            </label>
-            <label className="v3-field">
-              <span>单日支出上限 (USD)</span>
-              <input
-                type="number"
-                min={5}
-                disabled={isRunning}
-                value={cfg.dailySpendCapUsd}
-                onChange={(e) =>
-                  updateDraft({ dailySpendCapUsd: Number(e.target.value) })
-                }
-              />
-            </label>
-            <label className="v3-field">
-              <span>单日亏损硬止损 (USD)</span>
-              <input
-                type="number"
-                min={5}
-                disabled={isRunning}
-                value={cfg.dailyLossLimitUsd}
-                onChange={(e) =>
-                  updateDraft({ dailyLossLimitUsd: Number(e.target.value) })
-                }
-              />
-            </label>
-          </div>
+            <div className="v3-preset-bar">
+              {(
+                [
+                  [
+                    "fast-hybrid",
+                    "Route-3b 极速混合（默认）",
+                    "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel) + T1纯FOK回落",
+                  ],
+                  [
+                    "early20s",
+                    "Early20s 提前20秒早鸟",
+                    "t∈[-20s,-1s] 1Hz扫描 · 时间衰减门槛 + -5pp未锁折价",
+                  ],
+                  [
+                    "fast-fak",
+                    "Fast-FAK 极速直吃",
+                    "t=-3s..-1s · 免排队等待 · ≤76¢ 直接 FAK/FOK 成交优先",
+                  ],
+                ] as const
+              ).map(([id, title, desc]) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={isRunning}
+                  className={`v3-preset ${cfg.preset === id ? "selected" : ""}`}
+                  onClick={() => selectPreset(id)}
+                >
+                  <b>{title}</b>
+                  <small>{desc}</small>
+                </button>
+              ))}
+            </div>
+
+            <fieldset className="v3-tier-fieldset">
+              <legend>八档本金设置（错一笔进下一档 · 命中回第 1 档 · 默认等额）</legend>
+
+              <div className="v3-tier-head">
+                <span style={{ fontSize: 12, color: "var(--sub)" }}>
+                  八档合计：<b className="mono">{fmtUsd(tierTotalUsd)}</b> ·
+                  状态：{ladder.reason}
+                </span>
+                <button
+                  type="button"
+                  className="v3-btn v3-btn-sm"
+                  disabled={isRunning}
+                  onClick={applyFlatTiers}
+                >
+                  全部设为第 1 档等额
+                </button>
+              </div>
+
+              <div className="v3-tier-grid">
+                {Array.from({ length: 8 }, (_, idx) => {
+                  const stepNum = idx + 1;
+                  const isActive = ladder.currentStep === stepNum;
+                  const fieldErr = tierError(idx);
+                  const errId = `v3-tier-err-${stepNum}`;
+                  const inputId = `v3-tier-${stepNum}`;
+                  return (
+                    <div
+                      key={stepNum}
+                      className={`v3-tier-cell ${isActive ? "current" : ""}`}
+                      aria-current={isActive ? "step" : undefined}
+                    >
+                      <label htmlFor={inputId} className="v3-tier-label">
+                        <span>第 {stepNum} 档 (USD)</span>
+                        {isActive && <span className="v3-tier-pill">当前</span>}
+                      </label>
+                      <input
+                        ref={(el) => {
+                          tierInputRefs.current[idx] = el;
+                        }}
+                        id={inputId}
+                        name={`tier${stepNum}`}
+                        type="number"
+                        inputMode="decimal"
+                        min={1}
+                        max={50000}
+                        step={0.01}
+                        required
+                        disabled={isRunning}
+                        className={fieldErr ? "v3-input-invalid" : undefined}
+                        aria-invalid={fieldErr ? "true" : "false"}
+                        aria-describedby={fieldErr ? errId : undefined}
+                        value={effectiveTierInputs[idx] ?? ""}
+                        onChange={(e) => updateTierValue(idx, e.target.value)}
+                        onBlur={() =>
+                          setTouchedTiers((prev) =>
+                            prev.map((v, i) => (i === idx ? true : v)),
+                          )
+                        }
+                      />
+                      {fieldErr && (
+                        <div id={errId} className="v3-tier-error">
+                          <span role="img" aria-label="错误">
+                            ⚠
+                          </span>{" "}
+                          {fieldErr}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="v3-switch-row">
+                <input
+                  id="v3-cycle-after-eight"
+                  name="cycleAfterEight"
+                  type="checkbox"
+                  {...({ switch: "" } as Record<string, string>)}
+                  disabled={isRunning}
+                  checked={cfg.cycleAfterEight}
+                  onChange={(e) =>
+                    updateDraft({ cycleAfterEight: e.target.checked })
+                  }
+                />
+                <label htmlFor="v3-cycle-after-eight">
+                  第 8 档未命中后自动循环回第 1 档（默认关闭：第 8 档未命中将锁定并暂停新单）
+                </label>
+              </div>
+
+              {escalating && (
+                <div role="note" className="v3-risk-warning">
+                  ⚠ 风险提示：你已设置递增档位。盲测中本策略曾出现 4–6
+                  连错，递增金额会显著放大尾部回撤；若高档位超过盘前浅深度上限（
+                  {fmtUsd(cfg.preOpenMaxNotionalUsd)}
+                  ），将自动跳过盘前并回落至开盘后深度评估。请务必配合单日亏损硬止损与最大敞口上限使用。
+                </div>
+              )}
+            </fieldset>
+
+            <div className="v3-form-grid">
+              <div className="v3-field">
+                <label htmlFor="v3-lead-sec">提前下单窗口 (1–20s)</label>
+                <input
+                  id="v3-lead-sec"
+                  name="leadSec"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={20}
+                  disabled={isRunning}
+                  value={cfg.leadSec}
+                  onChange={(e) => updateDraft({ leadSec: Number(e.target.value) })}
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-preopen-cap">盘前浅深度上限 (USD)</label>
+                <input
+                  id="v3-preopen-cap"
+                  name="preOpenMaxNotionalUsd"
+                  type="number"
+                  inputMode="decimal"
+                  min={5}
+                  max={50000}
+                  disabled={isRunning}
+                  value={cfg.preOpenMaxNotionalUsd}
+                  onChange={(e) =>
+                    updateDraft({ preOpenMaxNotionalUsd: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-max-buy">最高买价上限 (0.50–0.85)</label>
+                <input
+                  id="v3-max-buy"
+                  name="maxBuyPrice"
+                  type="number"
+                  inputMode="decimal"
+                  step={0.01}
+                  min={0.5}
+                  max={0.85}
+                  disabled={isRunning}
+                  value={cfg.maxBuyPrice}
+                  onChange={(e) =>
+                    updateDraft({ maxBuyPrice: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-daily-spend">单日支出上限 (USD)</label>
+                <input
+                  id="v3-daily-spend"
+                  name="dailySpendCapUsd"
+                  type="number"
+                  inputMode="decimal"
+                  min={1}
+                  max={50000}
+                  disabled={isRunning}
+                  value={cfg.dailySpendCapUsd}
+                  onChange={(e) =>
+                    updateDraft({ dailySpendCapUsd: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-max-exposure">最大未结算敞口上限 (USD)</label>
+                <input
+                  id="v3-max-exposure"
+                  name="maxOpenExposureUsd"
+                  type="number"
+                  inputMode="decimal"
+                  min={1}
+                  max={50000}
+                  disabled={isRunning}
+                  value={cfg.maxOpenExposureUsd}
+                  onChange={(e) =>
+                    updateDraft({ maxOpenExposureUsd: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-daily-loss">单日亏损硬止损 (USD)</label>
+                <input
+                  id="v3-daily-loss"
+                  name="dailyLossLimitUsd"
+                  type="number"
+                  inputMode="decimal"
+                  min={5}
+                  max={50000}
+                  disabled={isRunning}
+                  value={cfg.dailyLossLimitUsd}
+                  onChange={(e) =>
+                    updateDraft({ dailyLossLimitUsd: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="v3-field">
+                <label htmlFor="v3-max-losses">连错熔断阈值 (0=仅靠第8档锁定)</label>
+                <input
+                  id="v3-max-losses"
+                  name="maxConsecutiveLosses"
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={10}
+                  disabled={isRunning}
+                  value={cfg.maxConsecutiveLosses}
+                  onChange={(e) =>
+                    updateDraft({ maxConsecutiveLosses: Number(e.target.value) })
+                  }
+                />
+              </div>
+            </div>
+          </form>
         </section>
 
         <section className="v3-card" aria-label="风控与收益实时统计">
@@ -769,6 +1057,7 @@ export default function LiveConsole({ now }: { now: number }) {
               <tr>
                 <th>轮次 (UTC+8)</th>
                 <th>模式</th>
+                <th>档位</th>
                 <th>方向</th>
                 <th>通道 / 类型</th>
                 <th>限价 / 成交价</th>
@@ -781,7 +1070,7 @@ export default function LiveConsole({ now }: { now: number }) {
             <tbody>
               {snap.orders.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ color: "var(--muted)" }}>
+                  <td colSpan={10} style={{ color: "var(--muted)" }}>
                     暂无订单记录（启动模拟或实盘后，每轮决策与毫秒延迟将自动记录）
                   </td>
                 </tr>
@@ -793,6 +1082,9 @@ export default function LiveConsole({ now }: { now: number }) {
                     </th>
                     <td data-label="模式">
                       {o.mode === "live" ? "实盘" : "模拟"}
+                    </td>
+                    <td data-label="档位" className="mono">
+                      第 {o.step ?? 1} 档
                     </td>
                     <td data-label="方向">
                       <Side value={o.side} />
@@ -874,8 +1166,13 @@ export default function LiveConsole({ now }: { now: number }) {
         </h1>
         <p style={{ color: "var(--sub)", fontSize: 13, marginBottom: 14 }}>
           VPS 仅生成本地临时 CLOB 会话密钥，不会接触你的 OKX 私钥或助记词。当前策略：
-          <b>{cfg.preset}</b> · 等额 <b>${cfg.stakeUsd}</b>/笔 · 单日亏损硬止损{" "}
-          <b>${cfg.dailyLossLimitUsd}</b>（绝无马丁加码）。
+          <b>{cfg.preset}</b> · 八档本金{" "}
+          <b className="mono">
+            [{cfg.stakesUsd.map((v) => `$${v}`).join(" / ")}]
+          </b>
+          （合计 <b>{fmtUsd(tierTotalUsd)}</b>，第 8 档未命中：
+          <b>{cfg.cycleAfterEight ? "循环回第 1 档" : "锁定并暂停"}</b>）·
+          单日亏损硬止损 <b>${cfg.dailyLossLimitUsd}</b>。
         </p>
 
         <div style={{ display: "grid", gap: 10 }}>

@@ -3,7 +3,7 @@ import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { privateKey } from "@polymarket/client/viem";
 import { preOpenOpening } from "../../shared/engine";
 import type { Bar, SecBar } from "../../shared/pulse";
-import { DEFAULT_LIVE_CONFIG } from "../../shared/live-v3";
+import { DEFAULT_LIVE_CONFIG, defaultLadderState } from "../../shared/live-v3";
 import { depositCandidates } from "../../shared/deposit";
 import { openDatabase } from "../../scripts/sqlite.mjs";
 import { BookCache, type SlotTokenMeta } from "./book-cache";
@@ -373,8 +373,15 @@ describe("Live Engine v3.0 Hot Path: ZERO blocking REST & millisecond latency", 
           ...DEFAULT_LIVE_CONFIG,
           executionMode: "live",
           preset: "fast-hybrid",
+          stakesUsd: [25, 35, 50, 75, 100, 120, 140, 150],
+          stakeUsd: 25,
           dailySpendCapUsd: 100_000,
           maxOpenExposureUsd: 100_000,
+        },
+        ladder: {
+          ...defaultLadderState(DEFAULT_LIVE_CONFIG),
+          currentStep: ((i % 2) + 1) as 1 | 2,
+          currentStakeUsd: i % 2 === 0 ? 25 : 35,
         },
         risk: {
           dailySpentUsd: 0,
@@ -392,6 +399,8 @@ describe("Live Engine v3.0 Hot Path: ZERO blocking REST & millisecond latency", 
         clob: mockClob,
       });
       expect(rec).not.toBeNull();
+      expect(rec!.step).toBe((i % 2) + 1);
+      expect(rec!.requestedUsd).toBe(i % 2 === 0 ? 25 : 35);
       expect(rec!.latency.hotPathRestCalls).toBe(0);
       latencies.push(rec!.latency.localTotalMs);
     }

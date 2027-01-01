@@ -67,6 +67,8 @@ try {
     controller = createBackground(database, {
       autoStartFeeds: false,
       nowMs: () => fakeNowMs,
+      fetchOfficialImpl: async (slots) =>
+        new Map(slots.map((t) => [t, { side: -1, start: 50000, end: 49900 }])),
       fetchImpl: async (url) => {
         if (String(url).includes("/api/geoblock")) {
           return Response.json({ country: "NZ", blocked: false });
@@ -170,19 +172,42 @@ try {
   const running = await cmd({
     op: "start",
     executionMode: "paper",
-    config: { preset: "fast-hybrid", stakeUsd: 25 },
+    config: {
+      preset: "fast-hybrid",
+      stakesUsd: [10, 20, 40, 80, 100, 100, 100, 100],
+      dailySpendCapUsd: 500,
+      maxOpenExposureUsd: 150,
+    },
     confirmed: true,
   });
   assert.equal(running.phase, "running");
+  assert.equal(running.ladder.currentStep, 1);
+  assert.equal(running.ladder.currentStakeUsd, 10);
   assert.equal(running.nextSlot.side, 1);
   assert.equal(running.nextSlot.readyToFire, true);
 
   await controller.tick();
   const after = await cmd({ op: "snapshot" });
   assert.equal(after.orders.length, 1);
+  assert.equal(after.orders[0].step, 1);
+  assert.equal(after.orders[0].requestedUsd, 10);
   assert.equal(after.orders[0].status, "filled");
   assert.equal(after.orders[0].latency.hotPathRestCalls, 0);
   assert.ok(after.orders[0].latency.localTotalMs < 20);
+  assert.equal(after.ladder.status, "settling");
+
+  // Official loss settles Step 1 -> advances ladder to Step 2 ($20).
+  fakeNowMs = (slotT + 330) * 1000;
+  const settled = await cmd({ op: "reconcile" });
+  assert.equal(settled.ladder.status, "ready");
+  assert.equal(settled.ladder.currentStep, 2);
+  assert.equal(settled.ladder.currentStakeUsd, 20);
+
+  // Pause and verify POST /api/live/ladder/reset resets cleanly back to Step 1 ($10).
+  await cmd({ op: "pause" });
+  const reset = await cmd({ confirmed: true }, 200, "ladder/reset");
+  assert.equal(reset.ladder.currentStep, 1);
+  assert.equal(reset.ladder.currentStakeUsd, 10);
 
   // Kill-Switch immediately blocks trading until cleared
   const killed = await cmd({ op: "kill_switch", reason: "smoke-test" });
@@ -194,7 +219,7 @@ try {
   assert.equal(stopped.phase, "stopped");
 
   console.log(
-    "Windows/Mac Live Engine v3.0 ZIP passed: identical bundles, auth/CSRF, advance next-slot prediction, zero-REST pre-open fill, Kill-Switch & stop.",
+    "Windows/Mac Live Engine v3.0 ZIP passed: identical bundles, auth/CSRF, 8-tier ladder progression & reset, advance next-slot prediction, zero-REST pre-open fill, Kill-Switch & stop.",
   );
 } finally {
   controller?.shutdown();

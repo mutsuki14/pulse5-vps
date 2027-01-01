@@ -1,19 +1,21 @@
 import { polymarketTakerFee } from "../../shared/engine";
-import type {
-  LiveEngineConfig,
-  PrewarmSnapshot,
-  RiskSummary,
-  SignalHubSnapshot,
+import {
+  defaultLadderState,
+  type LadderState,
+  type LiveEngineConfig,
+  type PrewarmSnapshot,
+  type RiskSummary,
+  type SignalHubSnapshot,
 } from "../../shared/live-v3";
 
 export type HotGuardDecision =
-  | { ok: true; estimatedCostUsd: number }
+  | { ok: true; estimatedCostUsd: number; step: LadderState["currentStep"]; stakeUsd: number }
   | { ok: false; code: string; reason: string };
 
 /**
  * Pure In-Memory (<0.2ms) Hot-Path Risk & Health Guard:
- * ZERO network calls, ZERO database scans, ZERO martingale escalation.
- * Every check runs strictly against pre-warmed memory snapshots.
+ * ZERO network calls, ZERO database scans.
+ * Every check runs strictly against pre-warmed memory snapshots & cached 8-tier ladder state.
  */
 export function evaluateHotGuard(params: {
   nowMs: number;
@@ -22,6 +24,7 @@ export function evaluateHotGuard(params: {
   limitPrice: number;
   paused: boolean;
   config: LiveEngineConfig;
+  ladder?: LadderState;
   risk: RiskSummary;
   prewarm: PrewarmSnapshot;
   signalHub: SignalHubSnapshot;
@@ -41,6 +44,7 @@ export function evaluateHotGuard(params: {
     firedSlots,
     sessionValidUntil,
   } = params;
+  const ladder = params.ladder ?? defaultLadderState(config);
 
   // 1. Engine control & kill-switch checks.
   if (risk.killSwitched) {
@@ -54,9 +58,23 @@ export function evaluateHotGuard(params: {
     return { ok: false, code: "paused", reason: "引擎已暂停" };
   }
 
-  // 2. Single-slot cross-round isolation lock.
+  // 2. Single-slot cross-round isolation lock & strict official-settlement ladder gate.
   if (firedSlots.has(slotT)) {
     return { ok: false, code: "slot_already_fired", reason: "本轮已触发过订单" };
+  }
+  if (ladder.status === "settling") {
+    return {
+      ok: false,
+      code: "ladder_settling",
+      reason: ladder.reason || "上一笔订单尚未官方结算，暂不推进档位",
+    };
+  }
+  if (ladder.status === "locked") {
+    return {
+      ok: false,
+      code: "ladder_locked",
+      reason: ladder.reason || "第 8 档已锁定，请核对后手动重置回第 1 档",
+    };
   }
 
   // 3. Signal Hub health quorum.
@@ -96,13 +114,20 @@ export function evaluateHotGuard(params: {
     };
   }
 
-  // 5. Flat stake & pre-open shallow-book notional cap (ZERO martingale).
-  const stakeUsd = config.stakeUsd;
+  // 5. Active ladder tier principal & pre-open shallow-book notional cap.
+  const stakeUsd = ladder.currentStakeUsd;
+  if (!(stakeUsd >= 1)) {
+    return {
+      ok: false,
+      code: "invalid_tier_stake",
+      reason: `第 ${ladder.currentStep} 档本金配置无效`,
+    };
+  }
   if (isPreOpen && stakeUsd > config.preOpenMaxNotionalUsd) {
     return {
       ok: false,
-      code: "preopen_notional_cap",
-      reason: `单笔 $${stakeUsd} 超出盘前浅深度上限 $${config.preOpenMaxNotionalUsd}`,
+      code: "preopen_stake_exceeds_shallow_cap",
+      reason: `第 ${ladder.currentStep} 档本金 $${stakeUsd} 超出盘前浅深度上限 $${config.preOpenMaxNotionalUsd}`,
     };
   }
 
@@ -128,21 +153,21 @@ export function evaluateHotGuard(params: {
     return {
       ok: false,
       code: "consecutive_loss_brake",
-      reason: `连续执行亏损 ${risk.consecutiveLosses} 次，触发连错熔断（绝不加码）`,
+      reason: `连续执行亏损 ${risk.consecutiveLosses} 次，触发连错熔断`,
     };
   }
   if (risk.dailySpentUsd + estimatedCostUsd > config.dailySpendCapUsd) {
     return {
       ok: false,
       code: "daily_spend_cap",
-      reason: `当日支出将超出上限 $${config.dailySpendCapUsd}`,
+      reason: `第 ${ladder.currentStep} 档含费预留将超出单日支出上限 $${config.dailySpendCapUsd}`,
     };
   }
   if (risk.openExposureUsd + estimatedCostUsd > config.maxOpenExposureUsd) {
     return {
       ok: false,
       code: "max_exposure_cap",
-      reason: `未结算敞口将超出上限 $${config.maxOpenExposureUsd}`,
+      reason: `第 ${ladder.currentStep} 档含费预留将超出最大未结算敞口上限 $${config.maxOpenExposureUsd}`,
     };
   }
 
@@ -193,5 +218,5 @@ export function evaluateHotGuard(params: {
     }
   }
 
-  return { ok: true, estimatedCostUsd };
+  return { ok: true, estimatedCostUsd, step: ladder.currentStep, stakeUsd };
 }

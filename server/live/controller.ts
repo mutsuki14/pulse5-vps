@@ -6,6 +6,7 @@ import {
   DEFAULT_LIVE_CONFIG,
   LIVE_ENGINE_VERSION,
   normalizeLiveConfig,
+  validateStakesUsd,
   type EngineCommand,
   type EnginePhase,
   type EngineSnapshot,
@@ -148,6 +149,22 @@ export class LiveEngineController {
     this.reconciler = new Reconciler(this.store, {
       fetchOfficialImpl: overrides.fetchOfficialImpl,
       nowMs: this.nowMs,
+      onLadderLocked: (ladder) => {
+        if (this.phase === "running" && !this.paused) {
+          this.paused = true;
+          this.phase = "paused";
+          this.message = ladder.reason;
+          this.persistVault();
+          this.runtime?.notify?.("alert", ladder.reason);
+          void this.store.recordEvent(
+            "warn",
+            "ladder_locked",
+            ladder.reason,
+            ladder.lastSlotT,
+            this.nowMs(),
+          );
+        }
+      },
     });
     this.execution = new ExecutionEngine(
       this.store,
@@ -159,15 +176,22 @@ export class LiveEngineController {
         onTrade: (rec) => {
           this.runtime?.notify?.(
             "trade",
-            `[${rec.mode === "live" ? "实盘" : "模拟"}] ${rec.side === 1 ? "上涨" : "下跌"} ${rec.orderType} ${rec.status} (${rec.latency.localTotalMs}ms)`,
+            `[${rec.mode === "live" ? "实盘" : "模拟"}·第${rec.step}档] ${rec.side === 1 ? "上涨" : "下跌"} ${rec.orderType} $${rec.requestedUsd} ${rec.status} (${rec.latency.localTotalMs}ms)`,
           );
           void this.reconciler.reconcileOnce({
             mode: this.config.executionMode,
+            config: this.config,
             dailyLossLimitUsd: this.config.dailyLossLimitUsd,
             maxConsecutiveLosses: this.config.maxConsecutiveLosses,
             decaySlots: this.config.execStreakDecaySlots,
             clob: this.clob,
           });
+        },
+        onOrderStateChange: () => {
+          void this.reconciler.refreshLadderCache(
+            this.config.executionMode,
+            this.config,
+          );
         },
         onEvent: (level, kind, msg, slotT) => {
           void this.store.recordEvent(level, kind, msg, slotT, this.nowMs());
@@ -197,6 +221,7 @@ export class LiveEngineController {
     this.prewarmer.start();
     this.reconciler.start(() => ({
       mode: this.config.executionMode,
+      config: this.config,
       dailyLossLimitUsd: this.config.dailyLossLimitUsd,
       maxConsecutiveLosses: this.config.maxConsecutiveLosses,
       decaySlots: this.config.execStreakDecaySlots,
@@ -229,26 +254,41 @@ export class LiveEngineController {
 
     const ownerKey = this.owner ?? "paper-local";
     const streakMeta = this.reconciler.getStreakMeta();
+    const ladder = this.reconciler.getLadderState();
 
     const pre = await this.execution.tryExecutePreOpen({
       owner: ownerKey,
       paused: this.paused,
       config: this.config,
+      ladder,
       risk,
       streakMeta,
       clob: this.clob,
     });
-    if (pre) return;
+    if (pre) {
+      await this.reconciler.refreshLadderCache(
+        this.config.executionMode,
+        this.config,
+      );
+      return;
+    }
 
     if (this.config.enablePostOpenFallback) {
-      await this.execution.tryExecutePostOpenFallback({
+      const fb = await this.execution.tryExecutePostOpenFallback({
         owner: ownerKey,
         paused: this.paused,
         config: this.config,
+        ladder,
         risk,
         streakMeta,
         clob: this.clob,
       });
+      if (fb) {
+        await this.reconciler.refreshLadderCache(
+          this.config.executionMode,
+          this.config,
+        );
+      }
     }
   }
 
@@ -402,12 +442,17 @@ export class LiveEngineController {
     const bookSnap = this.bookCache.getMarketSnapshot(nextSlotT, nowMs);
     const risk = this.reconciler.getRiskSummary();
     const streak = this.reconciler.getStreakMeta();
+    const ladder = await this.reconciler.refreshLadderCache(
+      this.config.executionMode,
+      this.config,
+    );
     const { prediction } = this.predictor.evaluateNextSlot(
       nowMs,
       this.config,
       streak,
       bookSnap?.market ?? null,
       prewarmSnap.ready,
+      ladder.currentStakeUsd,
     );
 
     const [orders, events, latency, stats] = await Promise.all([
@@ -424,7 +469,7 @@ export class LiveEngineController {
       executionMode: this.config.executionMode,
       paused: this.paused,
       message: this.message,
-      config: { ...this.config },
+      config: { ...this.config, stakesUsd: [...this.config.stakesUsd] },
       wallet: {
         owner: this.owner,
         wallet: this.wallet,
@@ -438,6 +483,7 @@ export class LiveEngineController {
       signalHub: this.signalHub.snapshot(),
       nextSlot: prediction,
       prewarm: prewarmSnap,
+      ladder,
       risk,
       latency,
       orders,
@@ -480,7 +526,27 @@ export class LiveEngineController {
             { status: 409 },
           );
         }
+        const rawDaily =
+          cmd.config?.dailySpendCapUsd ?? this.config.dailySpendCapUsd;
+        const rawExposure =
+          cmd.config?.maxOpenExposureUsd ?? this.config.maxOpenExposureUsd;
+        if (cmd.config?.stakesUsd !== undefined) {
+          const stakeErr = validateStakesUsd(
+            cmd.config.stakesUsd,
+            rawDaily,
+            rawExposure,
+          );
+          if (stakeErr) return Response.json({ error: stakeErr }, { status: 400 });
+        }
         const next = normalizeLiveConfig(cmd.config, this.config);
+        const finalStakeErr = validateStakesUsd(
+          next.stakesUsd,
+          next.dailySpendCapUsd,
+          next.maxOpenExposureUsd,
+        );
+        if (finalStakeErr) {
+          return Response.json({ error: finalStakeErr }, { status: 400 });
+        }
         // Never allow silent flip to live without active authorized session.
         if (
           next.executionMode === "live" &&
@@ -494,11 +560,12 @@ export class LiveEngineController {
           );
         }
         this.config = next;
+        await this.reconciler.refreshLadderCache(next.executionMode, next);
         this.persistVault();
         await this.store.recordEvent(
           "info",
           "configure",
-          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · ${next.preset} · $${next.stakeUsd}/笔 · 提前 ${next.leadSec}s`,
+          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · ${next.preset} · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
           null,
           this.nowMs(),
         );
@@ -567,10 +634,43 @@ export class LiveEngineController {
             { status: 409 },
           );
         }
+        const rawDaily =
+          cmd.config?.dailySpendCapUsd ?? this.config.dailySpendCapUsd;
+        const rawExposure =
+          cmd.config?.maxOpenExposureUsd ?? this.config.maxOpenExposureUsd;
+        if (cmd.config?.stakesUsd !== undefined) {
+          const stakeErr = validateStakesUsd(
+            cmd.config.stakesUsd,
+            rawDaily,
+            rawExposure,
+          );
+          if (stakeErr) return Response.json({ error: stakeErr }, { status: 400 });
+        }
         const nextCfg = normalizeLiveConfig(
           { ...cmd.config, executionMode: cmd.executionMode },
           this.config,
         );
+        const finalStakeErr = validateStakesUsd(
+          nextCfg.stakesUsd,
+          nextCfg.dailySpendCapUsd,
+          nextCfg.maxOpenExposureUsd,
+        );
+        if (finalStakeErr) {
+          return Response.json({ error: finalStakeErr }, { status: 400 });
+        }
+        const preLadder = await this.reconciler.refreshLadderCache(
+          nextCfg.executionMode,
+          nextCfg,
+        );
+        if (preLadder.status === "locked") {
+          return Response.json(
+            {
+              error:
+                "第 8 档已锁定，请先核对订单并手动重置回第 1 档后再启动",
+            },
+            { status: 409 },
+          );
+        }
 
         if (nextCfg.executionMode === "live") {
           if (
@@ -635,13 +735,17 @@ export class LiveEngineController {
         }
 
         this.config = nextCfg;
+        const activeLadder = await this.reconciler.refreshLadderCache(
+          nextCfg.executionMode,
+          nextCfg,
+        );
         this.phase = "running";
         this.paused = false;
         this.startedAtMs = this.nowMs();
         this.message =
           nextCfg.executionMode === "live"
-            ? `实盘引擎 v3 运行中（${nextCfg.preset} · $${nextCfg.stakeUsd}/笔 · 提前 ${nextCfg.leadSec}s）`
-            : `模拟/影子引擎 v3 运行中（${nextCfg.preset} · $${nextCfg.stakeUsd}/笔 · 提前 ${nextCfg.leadSec}s，不发实盘单）`;
+            ? `实盘引擎 v3 运行中（${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s）`
+            : `模拟/影子引擎 v3 运行中（${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s，不发实盘单）`;
         this.persistVault();
         await this.store.recordEvent(
           "info",
@@ -691,9 +795,22 @@ export class LiveEngineController {
             { status: 409 },
           );
         }
+        const ladderBeforeResume = await this.reconciler.refreshLadderCache(
+          this.config.executionMode,
+          this.config,
+        );
+        if (ladderBeforeResume.status === "locked") {
+          return Response.json(
+            {
+              error:
+                "第 8 档已锁定，请先核对订单并手动重置回第 1 档后再恢复",
+            },
+            { status: 409 },
+          );
+        }
         this.paused = false;
         this.phase = "running";
-        this.message = "引擎已恢复运行";
+        this.message = `引擎已恢复运行（当前第 ${ladderBeforeResume.currentStep}/8 档 · $${ladderBeforeResume.currentStakeUsd}）`;
         this.persistVault();
         await this.store.recordEvent(
           "info",
@@ -714,6 +831,7 @@ export class LiveEngineController {
         await this.execution.cancelAllActive(this.clob);
         await this.reconciler.reconcileOnce({
           mode: this.config.executionMode,
+          config: this.config,
           dailyLossLimitUsd: this.config.dailyLossLimitUsd,
           maxConsecutiveLosses: this.config.maxConsecutiveLosses,
           decaySlots: this.config.execStreakDecaySlots,
@@ -744,6 +862,40 @@ export class LiveEngineController {
         return Response.json(await this.getSnapshot());
       }
 
+      case "reset_ladder": {
+        if (cmd.confirmed !== true) {
+          return Response.json({ error: "重置档位须显式确认" }, { status: 409 });
+        }
+        if (this.phase === "running" && !this.paused) {
+          return Response.json(
+            { error: "请先暂停引擎后再重置本金档位" },
+            { status: 409 },
+          );
+        }
+        const resetRes = await this.store.resetLadder(
+          this.config.executionMode,
+          this.nowMs(),
+        );
+        if (!resetRes.ok) {
+          return Response.json({ error: resetRes.reason }, { status: 409 });
+        }
+        const nextLadder = await this.reconciler.refreshLadderCache(
+          this.config.executionMode,
+          this.config,
+        );
+        const modeLabel =
+          this.config.executionMode === "live" ? "实盘" : "模拟";
+        this.message = `[${modeLabel}] 本金档位已手动重置回第 1 档 ($${nextLadder.currentStakeUsd})`;
+        await this.store.recordEvent(
+          "warn",
+          "ladder_reset",
+          `${this.message}${resetRes.previousOrderId ? ` · 锚点订单 ${resetRes.previousOrderId}` : ""}`,
+          null,
+          this.nowMs(),
+        );
+        return Response.json(await this.getSnapshot());
+      }
+
       case "stop": {
         await this.stop();
         return Response.json(await this.getSnapshot());
@@ -752,6 +904,7 @@ export class LiveEngineController {
       case "reconcile": {
         await this.reconciler.reconcileOnce({
           mode: this.config.executionMode,
+          config: this.config,
           dailyLossLimitUsd: this.config.dailyLossLimitUsd,
           maxConsecutiveLosses: this.config.maxConsecutiveLosses,
           decaySlots: this.config.execStreakDecaySlots,
