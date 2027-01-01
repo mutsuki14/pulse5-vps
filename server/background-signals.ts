@@ -4,7 +4,16 @@ import {
   type Source,
   type ReviewVenue,
 } from "../shared/api";
-import { modes, seconds, slot, type Mode, type Round } from "../shared/pulse";
+import {
+  modes,
+  seconds,
+  slot,
+  type Mode,
+  type Round,
+  type StreakMeta,
+  type StreakSource,
+} from "../shared/pulse";
+import { mergeDualStreak, reEvaluateOpeningPick } from "../shared/engine";
 import {
   preferredReference,
   usableReference,
@@ -80,6 +89,11 @@ async function readPrimary(db: D1, t: number) {
 
 type SignalReason = "unavailable" | "pending" | "abstain" | "stale";
 
+export type StreakOverridePolicy = {
+  source: StreakSource;
+  execMeta: StreakMeta;
+};
+
 export async function backgroundSignal(
   db: D1,
   source: Source,
@@ -87,6 +101,7 @@ export async function backgroundSignal(
   now: number,
   report?: (reason: SignalReason, venue?: ReviewVenue) => void,
   until: number = openingEnd,
+  streakPolicy?: StreakOverridePolicy | null,
 ): Promise<{ venue: ReviewVenue; round: Round } | null> {
   const reject = (reason: SignalReason, venue?: ReviewVenue) => {
     report?.(reason, venue);
@@ -146,6 +161,13 @@ export async function backgroundSignal(
   const at = seconds();
   if (!inWindow(t, at, until) || round.t !== t || round.source !== "live")
     return reject("stale", venue);
+  if (streakPolicy && streakPolicy.source !== "spot") {
+    const effectiveMeta =
+      streakPolicy.source === "dual"
+        ? mergeDualStreak(round.streakMeta?.[mode], streakPolicy.execMeta)
+        : streakPolicy.execMeta;
+    round = reEvaluateOpeningPick(round, mode, effectiveMeta);
+  }
   const side = round.picks[mode]?.side;
   if (side === 0) return reject("abstain", venue);
   if (signalError(round, mode, at, false, until) || (side !== 1 && side !== -1))

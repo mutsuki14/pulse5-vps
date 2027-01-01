@@ -60,7 +60,7 @@ export type Opening = {
   features: number[];
   picks: ByMode<Pick>;
   /** Additive v2.x diagnostics (optional on Opening for legacy/archive compatibility). */
-  version?: "2.0.0" | "2.1.0" | "2.2.0" | "2.3.0";
+  version?: "2.0.0" | "2.1.0" | "2.2.0" | "2.3.0" | "2.4.0";
   prob?: number;
   logit?: number;
   logitOdd?: number;
@@ -74,7 +74,7 @@ export type Opening = {
 };
 
 export type OpeningV2 = Opening & {
-  version: "2.3.0";
+  version: "2.4.0";
   prob: number;
   logit: number;
   logitOdd: number;
@@ -99,10 +99,21 @@ export type SecBar = {
   v?: number;
 };
 
-export type PreOpenPreset = "route3b" | "route1a";
+export type PreOpenPreset = "route3b" | "route1a" | "early20s";
+
+export type StreakSource = "exec" | "spot" | "dual";
+
+/** Minimal executed-order receipt record used by execution-aware anti-streak (V2.4_ExecGuard). */
+export type ExecOrderOutcome = {
+  t: number;
+  side: Direction;
+  winner?: Direction | null;
+  status: string;
+  assumed?: boolean;
+};
 
 export type PreOpenSignal = {
-  version: "2.3.0";
+  version: "2.4.0";
   t: number;
   dSec: number;
   k: number;
@@ -122,6 +133,9 @@ export type PreOpenSignal = {
   oppWickRatio: number;
   flips15: number;
   prob: number;
+  probRaw?: number;
+  tau?: number;
+  earlyDecayFrac?: number;
   side: Direction;
   pick: Pick;
   streakMeta: StreakMeta;

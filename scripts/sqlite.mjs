@@ -29,22 +29,29 @@ function knownLedger() {
     const sql = original.find((row) => row.type === "table").sql;
     const check = "claimed-t BETWEEN 2 AND 54";
     if (!sql.includes(check)) throw Error("Unexpected slot constraint");
-    // These exact four shapes form a closed set. Adding a window must not
-    // revoke an already enabled one, regardless of the order of enrollment.
+    // These exact six shapes form a closed set (including legacy v2.3 -3..-1
+    // pre-open ledgers so live VPS databases upgrade seamlessly to -20..-1).
+    // Adding a window must not revoke an already enabled one, regardless of order.
     const variants = [
       { late: false, preOpen: false },
       { late: true, preOpen: false },
-      { late: false, preOpen: true },
-      { late: true, preOpen: true },
+      { late: false, preOpen: "v23" },
+      { late: true, preOpen: "v23" },
+      { late: false, preOpen: "v24" },
+      { late: true, preOpen: "v24" },
     ].map(({ late, preOpen }) => {
       const ranges = [check];
       if (late)
         ranges.push(
           "(account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN 55 AND 179)",
         );
-      if (preOpen)
+      if (preOpen === "v23")
         ranges.push(
           "(account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN -3 AND -1)",
+        );
+      else if (preOpen === "v24")
+        ranges.push(
+          "(account IS NOT NULL AND step IS NOT NULL AND typeof(claimed)='integer' AND claimed-t BETWEEN -20 AND -1)",
         );
       const ddl = sql.replace(check, "(" + ranges.join(" OR ") + ")");
       const schema =
@@ -76,13 +83,19 @@ function configureOrderWindow(db, feature, confirmed) {
   const { original, variants, columns } = knownLedger();
   const current = JSON.stringify(orderSchema(db));
   const from = variants.find((v) => JSON.stringify(v.schema) === current);
-  if (from?.[feature]) return true;
+  if (feature === "late" && from?.late) return true;
+  if (feature === "preOpen") {
+    if (from?.preOpen === "v24") return true;
+    // Allow read-only recovery of existing v2.3 (-3..-1) pre-open rows on reboot;
+    // an explicit confirmed start/resume upgrades seamlessly to v2.4 (-20..-1).
+    if (from?.preOpen === "v23" && confirmed !== true) return true;
+  }
   if (confirmed !== true) return false;
   if (!from) throw Error("Unsupported local order schema");
   const next = variants.find(
     (v) =>
       v.late === (from.late || feature === "late") &&
-      v.preOpen === (from.preOpen || feature === "preOpen"),
+      v.preOpen === (feature === "preOpen" ? "v24" : from.preOpen),
   );
   db.exec("BEGIN IMMEDIATE");
   try {

@@ -17,7 +17,7 @@ export type LocalPlan = {
   gtd?: true;
   /** Optional Pulse5 v2.2 Hybrid FOK / short-TTL GTD Maker router (mutually exclusive with gtd/late/shareSteps). */
   hybrid?: true;
-  /** Optional Pulse5 v2.3 Pre-Open Hybrid Router (Route-3b @ t=-2s / Route-1a @ t=-3s; falls back to V2.2_BayesRouter when skipped). */
+  /** Optional Pulse5 v2.4 Pre-Open Hybrid Router (Route-3b @ t=-2s / early20s @ t=-20s..-1s / Route-1a @ t=-3s; falls back to V2.2-T1 FOK-only when skipped). */
   preOpen?: PreOpenPlan;
   earlyCompare?: true;
   /** Optional post-fee Bayesian orderbook net-EV gate override. Defaults to enabled at -50 (-0.50¢, Bayes45). */
