@@ -5258,7 +5258,7 @@ it("fails closed on pre-open clock drift >= 100ms and seamlessly falls back to V
     venue: "coinbase" as const,
     round: {
       t: slot(nowSec),
-      version: "2.3.0" as const,
+      version: "2.4.0" as const,
       anchor: 88_000,
       z: 0.45,
       zHyb: 0.44,
@@ -5331,15 +5331,240 @@ it("keeps the pre-open 74c sweep cap under a 76c authorization", async () => {
 });
 
 it.each([
-  ["missing prior", { missing: true }],
-  ["unresolved skip after two misses", { prior: 2 }],
-  ["FOK to maker before reservation", { asks: [0.66, 0.73] }],
-  ["maker price cut before reservation", { asks: [0.73, 0.72] }],
-] as const)("blocks unsafe pre-open %s", async (_name, opts) => {
+  ["missing prior", { missing: true }, undefined],
+  [
+    "unresolved skip after two misses (spot streak)",
+    { prior: 2 },
+    { ...defaultPreOpenPlan("route3b"), streakSource: "spot" as const },
+  ],
+  ["FOK to maker before reservation", { asks: [0.66, 0.73] }, undefined],
+  ["maker price cut before reservation", { asks: [0.73, 0.72] }, undefined],
+] as const)("blocks unsafe pre-open %s", async (_name, opts, preOpenOverride) => {
   const f = preOpenFixture(opts);
-  await f.run();
+  await f.run(preOpenOverride ? { preOpen: preOpenOverride } : {});
   expect(f.buy).not.toHaveBeenCalled();
   expect(await orders()).toEqual([]);
+  f.engine.stop();
+});
+
+it("V2.4 background fallback enforces FOK-only V2.2-T1 (no fb_gtd) and execPrior anti-streak behind preOpen", async () => {
+  const store = { ...runtimeFixture(), prewarm: true };
+  const preFeed = createPreOpenFeed({
+    nowMs: () => Date.now(),
+    requireDualFeed: false,
+    webSocketCtor: undefined,
+  });
+  preFeed.start = () => {};
+  preFeed.stop = () => {};
+  // Unsynced clock -> forces pre-open degrade so post-open fallback executes
+  preFeed.setClockSample(180, 30, "binance", (first - 2) * 1000);
+  const read = vi.fn<NonNullable<LiveWallet["readGtd"]>>(async () => ({
+    state: "closed",
+    filled: 0,
+    paid: 0,
+  }));
+  const cancel = vi.fn<NonNullable<LiveWallet["cancelGtd"]>>(async () => {});
+  const f = fixture("CA", store, {
+    prime: async () => {},
+    preOpenFeed: () => preFeed,
+    preOpenContext: async () => null,
+  });
+  Object.assign(f.client, { readGtd: read, cancelGtd: cancel });
+  f.sent.mockResolvedValue({ status: "matched", orderId: orderHash });
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  // Marginal EV (< 0c): would have triggered fb_gtd in v2.3 V2.2-T6, MUST skip in v2.4 V2.2-T1 FOK-only!
+  f.io.signal.mockImplementation(async (_db, _src, _mode, nowSec) => ({
+    venue: "coinbase" as const,
+    round: {
+      t: slot(nowSec),
+      version: "2.4.0" as const,
+      anchor: 88_000,
+      z: 0.32,
+      zHyb: 0.32,
+      zPhys: 0.31,
+      scaleHyb: 12,
+      oppWickRatio: 0.05,
+      flips15: 0.3,
+      slow: 10,
+      correction: 0,
+      prob: 0.68,
+      score: 0.68,
+      features: Array(10).fill(0),
+      picks: {
+        base: { side: 1 as const, prior: 0, need: 0.6 },
+        normal: { side: 1 as const, prior: 0, need: 0.678 },
+        strict: { side: 0 as const, prior: 0, need: 0.722 },
+      },
+      open: 88_010,
+      review: null,
+      proxy: null,
+      end: null,
+      official: null,
+      ai: null,
+      source: "live" as const,
+    },
+  }));
+  f.io.book.mockImplementation(async (nowSec) => {
+    const m = quote(nowSec);
+    m.up.bids = [{ price: 0.68, size: 200 }];
+    m.up.asks = [{ price: 0.69, size: 200 }];
+    m.down.bids = [{ price: 0.31, size: 200 }];
+    m.down.asks = [{ price: 0.32, size: 200 }];
+    return m;
+  });
+
+  await f.start({
+    source: "coinbase",
+    mode: "base",
+    limit: 7600,
+    hybrid: true,
+    preOpen: defaultPreOpenPlan("route3b"),
+  });
+
+  await advance(first - begin + 3);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledTimes(0);
+  f.engine.stop();
+});
+
+it("V2.4 early20s scans 1Hz across [t-20s, t-1s], fires PostOnly at t-12s on extreme breakout, SpotCancels at t-10s and locks slot silent", async () => {
+  const store = { ...runtimeFixture(), prewarm: true };
+  const preFeed = createPreOpenFeed({
+    nowMs: () => Date.now(),
+    requireDualFeed: true,
+    webSocketCtor: undefined,
+  });
+  preFeed.start = () => {};
+  preFeed.stop = () => {};
+
+  const target = first + 300;
+  const prior60: Bar[] = [];
+  let pxInit = 88_000;
+  for (let i = 0; i < 60; i++) {
+    const step = i % 3 === 0 ? 10 : i % 3 === 1 ? -5 : 8;
+    const o = pxInit;
+    const c = pxInit + step;
+    prior60.push({
+      t: target - (61 - i) * 60,
+      o,
+      h: Math.max(o, c) + 6,
+      l: Math.min(o, c) - 6,
+      c,
+      v: 20,
+    });
+    pxInit = c;
+  }
+  const startPx = prior60[59].c;
+  const prevPick = { side: 0 as const, prior: 0, need: 0.6 };
+  const prevRound = {
+    t: target - 300,
+    anchor: startPx,
+    source: "live",
+    end: null,
+    proxy: null,
+    picks: { base: prevPick, normal: prevPick, strict: prevPick },
+  } as Round;
+
+  let canceledOnExchange = false;
+  const read = vi.fn<NonNullable<LiveWallet["readGtd"]>>(async () => ({
+    state: canceledOnExchange ? "closed" : "live",
+    filled: 0,
+    paid: 0,
+  }));
+  const cancel = vi.fn<NonNullable<LiveWallet["cancelGtd"]>>(async () => {
+    canceledOnExchange = true;
+  });
+
+  const f = fixture("CA", store, {
+    prime: async () => {},
+    preOpenFeed: () => preFeed,
+    preOpenContext: async (_db, targetT) =>
+      targetT === target ? { bars: prior60, prev: prevRound } : null,
+  });
+  f.io.signal.mockImplementation(
+    async (_db, _src, _mode, _nowSec, report) => {
+      report?.("abstain", "coinbase");
+      return null;
+    },
+  );
+  Object.assign(f.client, { readGtd: read, cancelGtd: cancel });
+  f.sent.mockResolvedValue({ status: "submitted", orderId: orderHash });
+  f.buy.mockImplementation(async (req, guard, dispatch) => {
+    await guard();
+    await req.gtd?.beforePost(orderHash);
+    await guard();
+    dispatch?.();
+    return f.sent();
+  });
+  f.io.book.mockImplementation(async (nowSec, _disp, _sig, _hint, targetT) => {
+    const slotT = targetT ?? slot(nowSec);
+    const m = quote(slotT);
+    m.t = slotT;
+    m.closesAt = slotT + 300;
+    m.slug = "btc-updown-5m-" + slotT;
+    m.now = nowSec;
+    m.up.timestamp = nowSec;
+    m.down.timestamp = nowSec;
+    m.up.bids = [{ price: 0.72, size: 300 }];
+    m.up.asks = [{ price: 0.73, size: 300 }];
+    m.down.bids = [{ price: 0.27, size: 300 }];
+    m.down.asks = [{ price: 0.28, size: 300 }];
+    return m;
+  });
+
+  await f.start({
+    source: "coinbase",
+    mode: "base",
+    limit: 7600,
+    hybrid: true,
+    preOpen: defaultPreOpenPlan("early20s"),
+  });
+
+  await advance(target - begin - 20);
+  for (let i = 0; i < 40; i++) {
+    const tsMs = (target - 60 + i) * 1000 + 100;
+    const cbPx = startPx + (14 * (i + 1)) / 40;
+    preFeed.ingestCoinbase(cbPx, tsMs);
+    preFeed.ingestBinance(cbPx * 1.0012, tsMs);
+  }
+  preFeed.setClockSample(12, 10, "binance", (target - 20) * 1000);
+  await advance(0.2);
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledTimes(0);
+
+  for (let i = 40; i < 48; i++) {
+    const tsMs = (target - 60 + i) * 1000 + 200;
+    const cbPx = startPx + 14 + ((i - 39) * 22) / 8;
+    preFeed.ingestCoinbase(cbPx, tsMs);
+    preFeed.ingestBinance(cbPx * 1.0012, tsMs);
+    preFeed.setClockSample(12, 10, "binance", tsMs);
+    await advance(1.0);
+  }
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledOnce();
+  const req = f.buy.mock.calls[0]?.[0];
+  expect(req?.preOpen).toBe(true);
+  expect(req?.gtd?.postOnly).toBe(true);
+  expect(req?.maxPrice).toBe(0.71);
+
+  const anchorSpot = preFeed.latestSpot()!.price;
+  preFeed.ingestCoinbase(anchorSpot * (1 - 0.00025), Date.now());
+  await advance(2.0);
+  await flushRecovery();
+  expect(cancel).toHaveBeenCalledWith(orderHash);
+
+  for (let s = 0; s < 14; s++) {
+    const px = anchorSpot + 30;
+    preFeed.ingestCoinbase(px, Date.now());
+    preFeed.ingestBinance(px * 1.0012, Date.now());
+    await advance(1.0);
+  }
+  await flushRecovery();
+  expect(f.buy).toHaveBeenCalledOnce();
   f.engine.stop();
 });
 
