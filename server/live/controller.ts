@@ -24,6 +24,7 @@ import { SlotPrewarmer } from "./prewarmer";
 import { Reconciler } from "./reconciler";
 import { SignalHub } from "./signal-hub";
 import { LiveStore, runStatsV3 } from "./store";
+import { TrngEntropyPrewarmer } from "./trng-prewarmer";
 
 type VaultRecord = {
   version: 3;
@@ -93,6 +94,7 @@ export class LiveEngineController {
   readonly signalHub: SignalHub;
   readonly bookCache: BookCache;
   readonly prewarmer: SlotPrewarmer;
+  readonly trngPrewarmer: TrngEntropyPrewarmer;
   readonly predictor: AdvancePredictor;
   readonly execution: ExecutionEngine;
   readonly reconciler: Reconciler;
@@ -145,7 +147,16 @@ export class LiveEngineController {
       fetchImpl: overrides.fetchImpl,
       onSlotMetaWarmed: (meta) => this.clob?.prewarmSlotMeta(meta),
     });
-    this.predictor = new AdvancePredictor(this.signalHub);
+    this.trngPrewarmer = new TrngEntropyPrewarmer({
+      nowMs: this.nowMs,
+      fetchImpl: overrides.fetchImpl,
+      onSlotLocked: (slotT, record) => {
+        void this.store
+          .saveLockedTrngSlot(slotT, record, this.nowMs())
+          .catch(() => {});
+      },
+    });
+    this.predictor = new AdvancePredictor(this.signalHub, this.trngPrewarmer);
     this.reconciler = new Reconciler(this.store, {
       fetchOfficialImpl: overrides.fetchOfficialImpl,
       nowMs: this.nowMs,
@@ -216,9 +227,16 @@ export class LiveEngineController {
   }
 
   private startBackgroundLoops(): void {
-    void this.store.init();
+    void this.store
+      .init()
+      .then(() => this.store.listLockedTrngSlots(16))
+      .then((rows) => {
+        for (const r of rows) this.trngPrewarmer.hydrateLockedSlot(r);
+      })
+      .catch(() => {});
     this.signalHub.start();
     this.prewarmer.start();
+    this.trngPrewarmer.start();
     this.reconciler.start(() => ({
       mode: this.config.executionMode,
       config: this.config,
@@ -235,12 +253,20 @@ export class LiveEngineController {
     }, 500);
     this.loopTimer.unref?.();
 
-    // Reactive L2 book wakeup during pre-open window (zero polling delay!).
+    // Reactive L2 book wakeup during pre-open window & LowStreak +60s shield window (zero polling delay!).
     this.unsubBookWake = this.bookCache.onChange((slotT) => {
       if (this.phase !== "running" || this.paused) return;
       const nowSec = Math.floor(this.nowMs() / 1000);
-      const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
+      const curSlotT = Math.floor(nowSec / 300) * 300;
+      const nextSlotT = curSlotT + 300;
       if (slotT === nextSlotT && nextSlotT - nowSec <= this.config.leadSec) {
+        void this.tick();
+      } else if (
+        slotT === curSlotT &&
+        this.config.signalEngine === "lowstreak-20d" &&
+        nowSec - curSlotT >= 60 &&
+        nowSec - curSlotT <= 68
+      ) {
         void this.tick();
       }
     });
@@ -284,6 +310,25 @@ export class LiveEngineController {
         clob: this.clob,
       });
       if (fb) {
+        await this.reconciler.refreshLadderCache(
+          this.config.executionMode,
+          this.config,
+        );
+        return;
+      }
+    }
+
+    if (this.config.signalEngine === "lowstreak-20d") {
+      const shield = await this.execution.tryExecuteLowStreakShield({
+        owner: ownerKey,
+        paused: this.paused,
+        config: this.config,
+        ladder,
+        risk,
+        streakMeta,
+        clob: this.clob,
+      });
+      if (shield) {
         await this.reconciler.refreshLadderCache(
           this.config.executionMode,
           this.config,
@@ -481,6 +526,7 @@ export class LiveEngineController {
           this.validUntil > Math.floor(nowMs / 1000) + 60,
       },
       signalHub: this.signalHub.snapshot(),
+      trngStatus: this.trngPrewarmer.snapshot(!!this.signalHub.latestSpot()),
       nextSlot: prediction,
       prewarm: prewarmSnap,
       ladder,
@@ -565,7 +611,7 @@ export class LiveEngineController {
         await this.store.recordEvent(
           "info",
           "configure",
-          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · ${next.preset} · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
+          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · 引擎 ${next.signalEngine} · ${next.preset} · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
           null,
           this.nowMs(),
         );
@@ -744,8 +790,8 @@ export class LiveEngineController {
         this.startedAtMs = this.nowMs();
         this.message =
           nextCfg.executionMode === "live"
-            ? `实盘引擎 v3 运行中（${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s）`
-            : `模拟/影子引擎 v3 运行中（${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s，不发实盘单）`;
+            ? `实盘引擎 v3 运行中（${nextCfg.signalEngine} / ${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s）`
+            : `模拟/影子引擎 v3 运行中（${nextCfg.signalEngine} / ${nextCfg.preset} · 第${activeLadder.currentStep}/8档 $${activeLadder.currentStakeUsd} · 提前 ${nextCfg.leadSec}s，不发实盘单）`;
         this.persistVault();
         await this.store.recordEvent(
           "info",
@@ -896,6 +942,14 @@ export class LiveEngineController {
         return Response.json(await this.getSnapshot());
       }
 
+      case "trng_preview": {
+        const preview = await this.trngPrewarmer.generatePreview(
+          this.nowMs(),
+          this.signalHub.latestSpot(),
+        );
+        return Response.json(preview);
+      }
+
       case "stop": {
         await this.stop();
         return Response.json(await this.getSnapshot());
@@ -961,6 +1015,7 @@ export class LiveEngineController {
       this.persistVault(false);
     }
     this.reconciler.stop();
+    this.trngPrewarmer.stop();
     this.prewarmer.stop();
     this.signalHub.stop();
     this.bookCache.close();

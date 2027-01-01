@@ -20,6 +20,9 @@ import type {
   EngineSnapshot,
   LiveEngineConfig,
   LivePreset,
+  LowStreakPreset,
+  SignalEngineId,
+  TrngSignalRecord,
 } from "@shared/live-v3";
 import {
   defaultLadderState,
@@ -29,6 +32,7 @@ import {
 } from "@shared/live-v3";
 import {
   engineCommand,
+  fetchTrngPreview,
   liveEngineKey,
   onDevice,
   useLiveEngine,
@@ -48,6 +52,12 @@ const phaseLabel: Record<EngineSnapshot["phase"], string> = {
   paused: "已暂停",
   killed: "紧急停机 (Kill-Switch)",
   stopped: "已停止",
+};
+
+const engineLabel: Record<SignalEngineId, string> = {
+  v24: "V2.4 盘前主力",
+  "lowstreak-20d": "LowStreak-20D",
+  "tianjin-trng": "TianjinTRNG 真随机",
 };
 
 const fmtCents = (p: number | null | undefined) =>
@@ -76,6 +86,8 @@ export default function LiveConsole({ now }: { now: number }) {
   const [depositWallet, setDepositWallet] = useState("");
   const [relayerKey, setRelayerKey] = useState("");
   const [liveConfirmChecked, setLiveConfirmChecked] = useState(false);
+  const [trngPreview, setTrngPreview] = useState<TrngSignalRecord | null>(null);
+  const [trngPreviewBusy, setTrngPreviewBusy] = useState(false);
   const [activeDialog, setActiveDialog] = useState<
     "kill" | "live-auth" | null
   >(null);
@@ -236,6 +248,19 @@ export default function LiveConsole({ now }: { now: number }) {
     );
   }
 
+  async function handleTrngPreview() {
+    setErr("");
+    setTrngPreviewBusy(true);
+    try {
+      const sample = await fetchTrngPreview();
+      setTrngPreview(sample);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "真随机试算失败");
+    } finally {
+      setTrngPreviewBusy(false);
+    }
+  }
+
   async function handleKillConfirm() {
     killDialogRef.current?.close("kill");
     setActiveDialog(null);
@@ -348,6 +373,9 @@ export default function LiveConsole({ now }: { now: number }) {
             <span className="v3-badge">
               <Zap size={13} />
               Live Engine v{snap.version}
+            </span>
+            <span className="v3-badge">
+              {engineLabel[snap.config.signalEngine ?? "v24"]}
             </span>
             <span
               className={`v3-badge ${snap.executionMode === "live" ? "live" : "paper"}`}
@@ -497,7 +525,19 @@ export default function LiveConsole({ now }: { now: number }) {
               <Clock size={17} />
               下轮提前预测 · {dateTime(next.slotT)} UTC+8
             </h2>
-            <span className="v3-hero-countdown">T-{next.secondsToOpen}s</span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {next.signalEngine === "lowstreak-20d" &&
+                (next.stage === "shield_wait" ||
+                  next.stage === "shield_actionable") && (
+                  <span className="v3-badge warn">2+ 连错 +60s 确认护盾</span>
+                )}
+              {next.signalEngine === "tianjin-trng" && next.trng && (
+                <span className="v3-badge ok">
+                  本轮已锁真随机 · {next.trng.verified ? "SHA-512 ✓" : "待验"}
+                </span>
+              )}
+              <span className="v3-hero-countdown">T-{next.secondsToOpen}s</span>
+            </div>
           </div>
 
           <div>
@@ -510,7 +550,11 @@ export default function LiveConsole({ now }: { now: number }) {
                 marginBottom: 5,
               }}
             >
-              <span>60s-TWAP 窗口锁定进度</span>
+              <span>
+                {next.signalEngine === "tianjin-trng"
+                  ? "下轮真随机锁轮窗口进度（外部熵源后台预热 · 0 阻塞 REST）"
+                  : "60s-TWAP 窗口锁定进度"}
+              </span>
               <span className="mono">
                 {next.twapLockedSec}/60s ({next.twapLockedPct.toFixed(1)}%)
               </span>
@@ -523,53 +567,92 @@ export default function LiveConsole({ now }: { now: number }) {
             </div>
           </div>
 
-          <div className="v3-kpi-row">
-            <div className="v3-kpi">
-              <small>下轮预测方向</small>
-              <strong>
-                <Side value={next.side} />
-              </strong>
+          {next.signalEngine === "tianjin-trng" ? (
+            <div className="v3-kpi-row">
+              <div className="v3-kpi">
+                <small>下轮真随机方向</small>
+                <strong>
+                  <Side value={next.side} />
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>今日天津预报最高温</small>
+                <strong>
+                  {next.trng?.tianjinForecastMaxTempC != null
+                    ? `${next.trng.tianjinForecastMaxTempC}°C`
+                    : snap.trngStatus?.tianjinForecastMaxTempC != null
+                      ? `${snap.trngStatus.tianjinForecastMaxTempC}°C`
+                      : "预热中"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>锁轮分钟 (UTC+8)</small>
+                <strong>{next.trng?.bjtMinute ?? "等待 T-60s"}</strong>
+              </div>
+              <div className="v3-kpi">
+                <small>摘要指纹 / 活跃源</small>
+                <strong>
+                  {next.trng
+                    ? `#${next.trng.digestShort.slice(0, 8)} · ${next.trng.activeSourceCount} 源`
+                    : `${snap.trngStatus?.activeSourceCount ?? 0} 源在线`}
+                </strong>
+              </div>
             </div>
-            <div className="v3-kpi">
-              <small>校准胜率 / 后验</small>
-              <strong>
-                {next.probSpot != null
-                  ? `${(next.probSpot * 100).toFixed(1)}%`
-                  : "—"}
-                {" / "}
-                {next.probPosterior != null
-                  ? `${(next.probPosterior * 100).toFixed(1)}%`
-                  : "—"}
-              </strong>
+          ) : (
+            <div className="v3-kpi-row">
+              <div className="v3-kpi">
+                <small>下轮预测方向</small>
+                <strong>
+                  <Side value={next.side} />
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>校准胜率 / 后验</small>
+                <strong>
+                  {next.probSpot != null
+                    ? `${(next.probSpot * 100).toFixed(1)}%`
+                    : "—"}
+                  {" / "}
+                  {next.probPosterior != null
+                    ? `${(next.probPosterior * 100).toFixed(1)}%`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>z_pre / 路由</small>
+                <strong>
+                  {next.zPre != null ? next.zPre.toFixed(2) : "—"} ·{" "}
+                  {next.route.toUpperCase()}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>扣费净期望 EV</small>
+                <strong
+                  style={{
+                    color:
+                      next.netEvCents != null && next.netEvCents >= 0
+                        ? "var(--up)"
+                        : "var(--gold)",
+                  }}
+                >
+                  {next.netEvCents != null
+                    ? `${next.netEvCents >= 0 ? "+" : ""}${next.netEvCents.toFixed(2)}¢`
+                    : "—"}
+                </strong>
+              </div>
             </div>
-            <div className="v3-kpi">
-              <small>z_pre / 路由</small>
-              <strong>
-                {next.zPre != null ? next.zPre.toFixed(2) : "—"} ·{" "}
-                {next.route.toUpperCase()}
-              </strong>
-            </div>
-            <div className="v3-kpi">
-              <small>扣费净期望 EV</small>
-              <strong
-                style={{
-                  color:
-                    next.netEvCents != null && next.netEvCents >= 0
-                      ? "var(--up)"
-                      : "var(--gold)",
-                }}
-              >
-                {next.netEvCents != null
-                  ? `${next.netEvCents >= 0 ? "+" : ""}${next.netEvCents.toFixed(2)}¢`
-                  : "—"}
-              </strong>
-            </div>
-          </div>
+          )}
 
           <p style={{ fontSize: 12, color: "var(--muted)" }}>
             轮次 UTC：{new Date(next.slotT * 1000).toISOString().slice(11, 19)}Z
             → {new Date(next.slotEndT * 1000).toISOString().slice(11, 19)}Z ·{" "}
             {next.veto ? `否决：${next.veto}` : `路由状态：${next.routeReason}`}
+            {next.signalEngine === "tianjin-trng" && next.trng && (
+              <>
+                {" · "}drand #{next.trng.drandRound ?? "—"} · BTC #
+                {next.trng.btcBlockHeight ?? "—"}
+              </>
+            )}
           </p>
         </section>
 
@@ -710,6 +793,215 @@ export default function LiveConsole({ now }: { now: number }) {
                 保存参数
               </button>
             </div>
+
+            <fieldset className="v3-tier-fieldset">
+              <legend>信号引擎选择（全部引擎热路径 0 阻塞 REST）</legend>
+              <div className="v3-radio-grid">
+                {(
+                  [
+                    [
+                      "v24",
+                      "V2.4 盘前主力（默认）",
+                      "1s 运行 60s-TWAP + Guarded EV-Gate · 19天实盘盘口盲测 +4.21%",
+                    ],
+                    [
+                      "lowstreak-20d",
+                      "LowStreak-20D（低连错全年 maxR≤4）",
+                      "HybridGuard K=2：常规走开局，2 连错自动切 +60s 1 分钟确认护盾",
+                    ],
+                    [
+                      "tianjin-trng",
+                      "TianjinTRNG（天津天气真随机）",
+                      "精确到分钟时间 + 今日天津预报最高温 + drand + BTC块哈希 + OS 256位真随机",
+                    ],
+                  ] as const
+                ).map(([id, title, desc]) => {
+                  const inputId = `v3-engine-${id}`;
+                  const checked = (cfg.signalEngine ?? "v24") === id;
+                  return (
+                    <label
+                      key={id}
+                      htmlFor={inputId}
+                      className={`v3-radio-card ${checked ? "selected" : ""}`}
+                    >
+                      <input
+                        id={inputId}
+                        type="radio"
+                        name="signalEngine"
+                        value={id}
+                        disabled={isRunning}
+                        checked={checked}
+                        onChange={() => updateDraft({ signalEngine: id })}
+                      />
+                      <span>
+                        <b>{title}</b>
+                        <small>{desc}</small>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {(cfg.signalEngine ?? "v24") === "lowstreak-20d" && (
+                <div className="v3-engine-subpanel">
+                  <div className="v3-radio-grid">
+                    {(
+                      [
+                        [
+                          "hybrid-quality",
+                          "hybrid-quality（推荐）",
+                          "日均 27.0 次 · 全年 maxR=4 · 5% 费门控 +9.58%",
+                        ],
+                        [
+                          "hybrid-floor20",
+                          "hybrid-floor20（每日保底≥20）",
+                          "日均 45.9 次 · 365天最低单日 22 次 · 全年 maxR=4",
+                        ],
+                        [
+                          "hybrid-balanced",
+                          "hybrid-balanced（均衡）",
+                          "日均 38.1 次 · 99.2% 天 ≥20 · 全年 maxR=4",
+                        ],
+                      ] as const
+                    ).map(([pid, title, desc]) => {
+                      const pidInput = `v3-ls-preset-${pid}`;
+                      const selected =
+                        (cfg.lowStreakPreset ?? "hybrid-quality") === pid;
+                      return (
+                        <label
+                          key={pid}
+                          htmlFor={pidInput}
+                          className={`v3-radio-card ${selected ? "selected" : ""}`}
+                        >
+                          <input
+                            id={pidInput}
+                            type="radio"
+                            name="lowStreakPreset"
+                            value={pid}
+                            disabled={isRunning}
+                            checked={selected}
+                            onChange={() =>
+                              updateDraft({
+                                lowStreakPreset: pid as LowStreakPreset,
+                              })
+                            }
+                          />
+                          <span>
+                            <b>{title}</b>
+                            <small>{desc}</small>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="v3-form-grid">
+                    <div className="v3-field">
+                      <label htmlFor="v3-shield-max-buy">
+                        +60s 护盾最高买价 (0.60–0.96)
+                      </label>
+                      <input
+                        id="v3-shield-max-buy"
+                        name="shieldMaxBuyPrice"
+                        type="number"
+                        inputMode="decimal"
+                        step={0.01}
+                        min={0.6}
+                        max={0.96}
+                        disabled={isRunning}
+                        value={cfg.shieldMaxBuyPrice ?? 0.9}
+                        onChange={(e) =>
+                          updateDraft({
+                            shieldMaxBuyPrice: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {(cfg.signalEngine ?? "v24") === "tianjin-trng" && (
+                <div className="v3-engine-subpanel">
+                  <div className="v3-badges">
+                    <span className="v3-badge ok">
+                      天津今日预报最高温：
+                      {snap.trngStatus?.tianjinForecastMaxTempC != null
+                        ? `${snap.trngStatus.tianjinForecastMaxTempC}°C`
+                        : "抓取中"}
+                      （{snap.trngStatus?.weatherSource ?? "pending"}）
+                    </span>
+                    <span className="v3-badge">
+                      drand #{snap.trngStatus?.drandRound ?? "—"}
+                    </span>
+                    <span className="v3-badge">
+                      BTC 块高 #{snap.trngStatus?.btcBlockHeight ?? "—"}
+                    </span>
+                    <span className="v3-badge">
+                      活跃熵源 {snap.trngStatus?.activeSourceCount ?? 0}/7
+                    </span>
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "flex-end",
+                      gap: 12,
+                    }}
+                  >
+                    <div className="v3-field" style={{ flex: "1 1 180px" }}>
+                      <label htmlFor="v3-trng-max-buy">
+                        真随机最高买价 (0.50–0.85，默认 0.55)
+                      </label>
+                      <input
+                        id="v3-trng-max-buy"
+                        name="trngMaxBuyPrice"
+                        type="number"
+                        inputMode="decimal"
+                        step={0.01}
+                        min={0.5}
+                        max={0.85}
+                        disabled={isRunning}
+                        value={cfg.trngMaxBuyPrice ?? 0.55}
+                        onChange={(e) =>
+                          updateDraft({
+                            trngMaxBuyPrice: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="v3-btn"
+                      disabled={trngPreviewBusy}
+                      onClick={() => void handleTrngPreview()}
+                    >
+                      {trngPreviewBusy ? "试算中…" : "试算真随机预览（不下单）"}
+                    </button>
+                  </div>
+
+                  {trngPreview && (
+                    <div role="status" aria-live="polite" className="v3-trng-preview">
+                      <b>
+                        试算结果：<Side value={trngPreview.side} />
+                      </b>
+                      {" · "}
+                      <span className="mono">{trngPreview.bjtMinute} BJT</span>
+                      {" · "}天津最高温{" "}
+                      <b className="mono">
+                        {trngPreview.tianjinForecastMaxTempC ?? "—"}°C
+                      </b>
+                      {" · "}
+                      <span className="mono">
+                        u={trngPreview.uniform.toFixed(6)} · SHA-512 #
+                        {trngPreview.audit.digestHex.slice(0, 12)} (
+                        {trngPreview.verified ? "验真 ✓" : "异常"})
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </fieldset>
 
             <div className="v3-preset-bar">
               {(
@@ -1051,12 +1343,13 @@ export default function LiveConsole({ now }: { now: number }) {
         >
           <table className="v3-table">
             <caption id="v3-orders-caption">
-              Live Engine v3.0 订单、回执与毫秒级延迟明细（UTC+8 展示 · UTC 轮次保存）
+              Live Engine v{snap.version} 订单、回执与毫秒级延迟明细（UTC+8 展示 · UTC 轮次保存）
             </caption>
             <thead>
               <tr>
                 <th>轮次 (UTC+8)</th>
                 <th>模式</th>
+                <th>引擎</th>
                 <th>档位</th>
                 <th>方向</th>
                 <th>通道 / 类型</th>
@@ -1070,7 +1363,7 @@ export default function LiveConsole({ now }: { now: number }) {
             <tbody>
               {snap.orders.length === 0 ? (
                 <tr>
-                  <td colSpan={10} style={{ color: "var(--muted)" }}>
+                  <td colSpan={11} style={{ color: "var(--muted)" }}>
                     暂无订单记录（启动模拟或实盘后，每轮决策与毫秒延迟将自动记录）
                   </td>
                 </tr>
@@ -1082,6 +1375,9 @@ export default function LiveConsole({ now }: { now: number }) {
                     </th>
                     <td data-label="模式">
                       {o.mode === "live" ? "实盘" : "模拟"}
+                    </td>
+                    <td data-label="引擎">
+                      {engineLabel[o.signalEngine ?? "v24"]}
                     </td>
                     <td data-label="档位" className="mono">
                       第 {o.step ?? 1} 档
@@ -1165,8 +1461,14 @@ export default function LiveConsole({ now }: { now: number }) {
           授权并启动实盘（Live Mode）
         </h1>
         <p style={{ color: "var(--sub)", fontSize: 13, marginBottom: 14 }}>
-          VPS 仅生成本地临时 CLOB 会话密钥，不会接触你的 OKX 私钥或助记词。当前策略：
-          <b>{cfg.preset}</b> · 八档本金{" "}
+          VPS 仅生成本地临时 CLOB 会话密钥，不会接触你的 OKX 私钥或助记词。当前引擎：
+          <b>{engineLabel[cfg.signalEngine ?? "v24"]}</b>
+          {cfg.signalEngine === "lowstreak-20d"
+            ? ` (${cfg.lowStreakPreset} · 护盾≤${(cfg.shieldMaxBuyPrice * 100).toFixed(0)}¢)`
+            : cfg.signalEngine === "tianjin-trng"
+              ? ` (买价≤${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
+              : ""}
+          {" · "}执行预设：<b>{cfg.preset}</b> · 八档本金{" "}
           <b className="mono">
             [{cfg.stakesUsd.map((v) => `$${v}`).join(" / ")}]
           </b>

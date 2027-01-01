@@ -254,6 +254,10 @@ async function handle(req, env, ctx) {
       return fail(400);
     return env.VPS(input);
   }
+  if (path === "/api/live/trng/preview") {
+    if (req.method !== "GET" || !env.BACKGROUND) return fail(404);
+    return env.BACKGROUND.handle({ op: "trng_preview" });
+  }
   if (path === "/api/live/ladder/reset") {
     if (!post || !env.BACKGROUND) return fail(404);
     const body = await req.text();

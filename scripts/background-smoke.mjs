@@ -120,9 +120,28 @@ try {
 
   // Initial standby snapshot
   const init = await cmd({ op: "snapshot" });
-  assert.equal(init.version, "3.0.0");
+  assert.equal(init.version, "3.1.0");
   assert.equal(init.phase, "idle");
   assert.equal(init.executionMode, "paper");
+  assert.equal(init.config.signalEngine, "v24");
+
+  // Verify read-only GET /api/live/trng/preview works cleanly with verified HKDF-SHA512 digest.
+  controller.trngPrewarmer.seedWarmFactors({
+    weather: { ok: true, source: "open-meteo", tempMaxC: 2.5, forecastDateBjt: "2027-01-01" },
+    drand: { ok: true, source: "drand-quicknet", round: 35334001, randomness: "a".repeat(64) },
+    btcTip: { ok: true, source: "mempool.space", height: 982700, hash: "b".repeat(64) },
+  });
+  const trngPreviewRes = await http(origin + "/api/live/trng/preview", {
+    method: "GET",
+    redirect: "error",
+    headers: { origin, cookie },
+  });
+  assert.equal(trngPreviewRes.status, 200);
+  const trngSample = await trngPreviewRes.json();
+  assert.equal(trngSample.algorithm, "Pulse5-TianjinTRNG");
+  assert.equal(trngSample.tianjinForecastMaxTempC, 2.5);
+  assert.equal(trngSample.verified, true);
+  assert.ok(trngSample.side === 1 || trngSample.side === -1);
 
   // Seed pre-warmed slot + multi-source 1s bars & run a zero-REST paper execution tick!
   let px = 50000;

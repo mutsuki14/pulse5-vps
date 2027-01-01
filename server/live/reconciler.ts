@@ -216,9 +216,20 @@ export class Reconciler {
       // 3. Refresh in-memory RiskSummary, execution-state anti-streak & 8-tier LadderState cache.
       const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
       const ladderCfg = params.config ?? DEFAULT_LIVE_CONFIG;
+      const streakMaxTier =
+        (params.config as Partial<LiveEngineConfig> | undefined)
+          ?.signalEngine === "lowstreak-20d"
+          ? 6
+          : 4;
       const [totals, streak, ladder] = await Promise.all([
         this.store.dailyRiskTotals(params.mode, nowSec),
-        this.store.computeExecStreak(params.mode, nextSlotT, params.decaySlots),
+        this.store.computeExecStreak(
+          params.mode,
+          nextSlotT,
+          params.decaySlots,
+          null,
+          streakMaxTier,
+        ),
         this.store.computeLadderState(params.mode, ladderCfg),
       ]);
 

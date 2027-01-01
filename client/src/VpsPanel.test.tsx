@@ -64,7 +64,26 @@ it.each([true, false])(
         sources: [],
         reason: "活跃主源：Coinbase BTC-USD",
       },
+      trngStatus: {
+        running: true,
+        tianjinForecastMaxTempC: 1.5,
+        tianjinTempMinC: -8.2,
+        tianjinCurrentTempC: -1.1,
+        tianjinHumidityPct: 22,
+        weatherSource: "open-meteo",
+        weatherForecastDateBjt: "2027-01-01",
+        weatherUpdatedAtMs: (server.since + 87000) * 1000,
+        drandRound: 35333914,
+        drandSource: "drand-quicknet",
+        drandUpdatedAtMs: (server.since + 87050) * 1000,
+        btcBlockHeight: 982614,
+        btcTipSource: "mempool.space",
+        btcTipUpdatedAtMs: (server.since + 87040) * 1000,
+        activeSourceCount: 7,
+        activeSources: ["os-csprng-256bit"],
+      },
       nextSlot: {
+        signalEngine: "v24",
         slotT: server.since + 87300,
         slotEndT: server.since + 87600,
         nowMs: (server.since + 87060) * 1000,
@@ -166,7 +185,10 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.0.0",
+      "Live Engine v3.1.0",
+      "信号引擎选择",
+      "LowStreak-20D",
+      "TianjinTRNG",
       "当前第 1/8 档",
       "八档本金设置",
       "热路径 0 阻塞 REST",

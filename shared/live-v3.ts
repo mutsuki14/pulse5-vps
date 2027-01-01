@@ -1,6 +1,13 @@
 import type { Direction, Mode, Signal, StreakSource } from "./pulse";
+import type { LowStreakPreset } from "./lowstreak-20d";
+import type { TrngStatusSnapshot } from "./tianjin-trng";
 
-export const LIVE_ENGINE_VERSION = "3.0.0" as const;
+export type { LowStreakPreset } from "./lowstreak-20d";
+export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
+
+export const LIVE_ENGINE_VERSION = "3.1.0" as const;
+
+export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
 
 export const LADDER_STEPS = 8 as const;
 
@@ -38,7 +45,8 @@ export type OrderChannel =
   | "preopen_fok"
   | "preopen_fak"
   | "preopen_maker"
-  | "fallback_fok";
+  | "fallback_fok"
+  | "shield_fok";
 
 export type OrderExecutionStatus =
   | "intent"
@@ -65,6 +73,14 @@ export type FeedSourceId = "coinbase" | "kraken" | "bitstamp" | "binance_1s";
 export type LiveEngineConfig = {
   /** Paper/Shadow mode is the mandatory safe default; Live requires explicit unlock + session grant. */
   executionMode: ExecutionMode;
+  /** First-class signal engine: proven V2.4 (default), LowStreak-20D HybridGuard, or TianjinTRNG. */
+  signalEngine: SignalEngineId;
+  /** Preset for LowStreak-20D HybridGuard K=2 (`hybrid-quality` default, `hybrid-floor20`, `hybrid-balanced`). */
+  lowStreakPreset: LowStreakPreset;
+  /** Dedicated max buy price for LowStreak-20D 2+ consecutive-loss t+60s confirmation shield (0.60..0.96, default 0.90). */
+  shieldMaxBuyPrice: number;
+  /** Dedicated max buy price for TianjinTRNG true-random orders (0.50..0.85, default 0.55). */
+  trngMaxBuyPrice: number;
   preset: LivePreset;
   /** Signal tier for post-open fallback (pre-open uses V2.4 calibrated 1s-TWAP model). */
   mode: Mode;
@@ -126,6 +142,10 @@ export const DEFAULT_EIGHT_TIER_STAKES: EightTierStakes = [
 
 export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   executionMode: "paper",
+  signalEngine: "v24",
+  lowStreakPreset: "hybrid-quality",
+  shieldMaxBuyPrice: 0.9,
+  trngMaxBuyPrice: 0.55,
   preset: "fast-hybrid",
   mode: "base",
   leadSec: 2,
@@ -283,6 +303,22 @@ export function normalizeLiveConfig(
     Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
   const executionMode: ExecutionMode =
     merged.executionMode === "live" ? "live" : "paper";
+  const signalEngine: SignalEngineId =
+    merged.signalEngine === "lowstreak-20d" ||
+    merged.signalEngine === "tianjin-trng"
+      ? merged.signalEngine
+      : "v24";
+  const lowStreakPreset: LowStreakPreset =
+    merged.lowStreakPreset === "hybrid-floor20" ||
+    merged.lowStreakPreset === "hybrid-balanced"
+      ? merged.lowStreakPreset
+      : "hybrid-quality";
+  const shieldMaxBuyPrice = Number(
+    clamp(merged.shieldMaxBuyPrice, 0.6, 0.96, 0.9).toFixed(2),
+  );
+  const trngMaxBuyPrice = Number(
+    clamp(merged.trngMaxBuyPrice, 0.5, 0.85, 0.55).toFixed(2),
+  );
   const mode: Mode =
     merged.mode === "strict" || merged.mode === "normal" || merged.mode === "base"
       ? merged.mode
@@ -333,6 +369,10 @@ export function normalizeLiveConfig(
   );
   return {
     executionMode,
+    signalEngine,
+    lowStreakPreset,
+    shieldMaxBuyPrice,
+    trngMaxBuyPrice,
     preset,
     mode,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
@@ -452,12 +492,35 @@ export type PrewarmSnapshot = {
   issues: string[];
 };
 
+export type NextSlotTrngSummary = {
+  bjtMinute: string;
+  tianjinForecastMaxTempC: number | null;
+  weatherSource: string;
+  drandRound: number | null;
+  btcBlockHeight: number | null;
+  activeSourceCount: number;
+  digestShort: string;
+  digestHex: string;
+  verified: boolean;
+  fromSlotLock: boolean;
+};
+
 export type NextSlotPrediction = {
+  signalEngine: SignalEngineId;
   slotT: number;
   slotEndT: number;
   nowMs: number;
   secondsToOpen: number;
-  stage: "waiting" | "accumulating" | "preview" | "actionable" | "open_fallback";
+  stage:
+    | "waiting"
+    | "accumulating"
+    | "preview"
+    | "actionable"
+    | "open_fallback"
+    | "shield_wait"
+    | "shield_actionable";
+  lowStreakLeg?: "open0" | "rev60" | null;
+  trng?: NextSlotTrngSummary | null;
   twapLockedSec: number;
   twapLockedPct: number;
   twapKnown: number | null;
@@ -499,6 +562,7 @@ export type LatencyBreakdownMs = {
 export type LiveOrderRecord = {
   id: string;
   mode: ExecutionMode;
+  signalEngine: SignalEngineId;
   slotT: number;
   slotEndT: number;
   side: Direction;
@@ -574,6 +638,7 @@ export type EngineSnapshot = {
   config: LiveEngineConfig;
   wallet: WalletBindingSummary;
   signalHub: SignalHubSnapshot;
+  trngStatus: TrngStatusSnapshot;
   nextSlot: NextSlotPrediction;
   prewarm: PrewarmSnapshot;
   ladder: LadderState;
@@ -611,6 +676,7 @@ export type EngineCommand =
   | { op: "kill_switch"; reason?: string }
   | { op: "clear_kill_switch"; confirmed: boolean }
   | { op: "reset_ladder"; confirmed: boolean }
+  | { op: "trng_preview" }
   | { op: "stop" }
   | { op: "reconcile" }
   | { op: "statistics"; days: number };

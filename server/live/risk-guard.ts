@@ -77,8 +77,8 @@ export function evaluateHotGuard(params: {
     };
   }
 
-  // 3. Signal Hub health quorum.
-  if (!signalHub.usable) {
+  // 3. Signal Hub health quorum (TianjinTRNG uses OS CSPRNG + prewarmed weather/drand/BTC tip so exchange WS is fail-soft).
+  if (config.signalEngine !== "tianjin-trng" && !signalHub.usable) {
     return {
       ok: false,
       code: "signal_unhealthy",

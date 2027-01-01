@@ -12,6 +12,7 @@ import {
   type LiveOrderRecord,
   type OrderChannel,
   type RiskSummary,
+  type SignalEngineId,
 } from "../../shared/live-v3";
 import { estimateSweepFromAsks, type BookCache } from "./book-cache";
 import type { FastClobExecutor } from "./clob-fast";
@@ -151,6 +152,100 @@ export class ExecutionEngine {
     const tRouteDone = performance.now();
     const routeMs = Number((tRouteDone - tSignalPerf).toFixed(3));
 
+    // === Engine 3: Pulse5-TianjinTRNG pre-open hot path (0 REST, <1ms) ===
+    if (params.config.signalEngine === "tianjin-trng") {
+      const trngRec = evaluated.trngRecord;
+      const trngRd = evaluated.trngRoute;
+      if (!trngRec || !trngRd) return null;
+
+      if (ladder.status !== "ready") {
+        this.emitSkipOnce(
+          nextSlotT,
+          ladder.status === "settling" ? "ladder_settling" : "ladder_locked",
+          ladder.reason,
+        );
+        return null;
+      }
+      if (ladder.currentStakeUsd > params.config.preOpenMaxNotionalUsd) {
+        this.emitSkipOnce(
+          nextSlotT,
+          "preopen_stake_exceeds_shallow_cap",
+          `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，跳过盘前腿并交由开盘后深度评估`,
+        );
+        return null;
+      }
+      if (trngRd.route === "skip" || !slotCtx || !bookSnap) return null;
+
+      const side = trngRec.side;
+      const orderType: "FOK" | "FAK" = trngRd.route === "fak" ? "FAK" : "FOK";
+      const channel: OrderChannel =
+        orderType === "FAK" ? "preopen_fak" : "preopen_fok";
+      const limitPrice = trngRd.limitPrice;
+
+      const tGuardStart = performance.now();
+      const guard = evaluateHotGuard({
+        nowMs: signalAtMs,
+        slotT: nextSlotT,
+        isPreOpen: true,
+        limitPrice,
+        paused: params.paused,
+        config: params.config,
+        ladder,
+        risk: params.risk,
+        prewarm: prewarmSnap,
+        signalHub: hubSnap,
+        firedSlots: this.firedSlots,
+        sessionValidUntil: params.clob?.validUntil ?? null,
+      });
+      const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
+      if (!guard.ok) {
+        if (
+          guard.code === "ladder_settling" ||
+          guard.code === "ladder_locked" ||
+          guard.code === "preopen_stake_exceeds_shallow_cap" ||
+          guard.code === "daily_spend_cap" ||
+          guard.code === "max_exposure_cap"
+        ) {
+          this.emitSkipOnce(nextSlotT, guard.code, guard.reason);
+        }
+        return null;
+      }
+
+      const tokenId =
+        side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
+      const stakeUsd = guard.stakeUsd;
+      const shares = Number((stakeUsd / limitPrice).toFixed(4));
+      if (shares < slotCtx.meta.minOrderSize) return null;
+
+      return this.dispatchLocked({
+        owner: params.owner,
+        mode: params.config.executionMode,
+        signalEngine: "tianjin-trng",
+        slotT: nextSlotT,
+        side,
+        step: guard.step,
+        preset: params.config.preset,
+        channel,
+        orderType,
+        postOnly: false,
+        limitPrice,
+        stakeUsd,
+        maxSpendUsd: guard.estimatedCostUsd,
+        shares,
+        meta: slotCtx.meta,
+        tokenId,
+        decisionReason: `第${guard.step}档 $${stakeUsd} · TianjinTRNG (t-${secToOpen}s) ${trngRec.bjtMinute} 天津最高${trngRec.tianjinForecastMaxTempC ?? "—"}°C #${trngRec.audit.digestHex.slice(0, 8)}`,
+        anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
+        spotCancelBp: params.config.spotCancelBp,
+        cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
+        clob: params.clob,
+        signalAtMs,
+        tSignalPerf,
+        guardMs,
+        routeMs,
+      });
+    }
+
     const sig = evaluated.signal;
     const rd = evaluated.routeDecision;
     if (!sig || sig.pick.side === 0) return null;
@@ -234,9 +329,15 @@ export class ExecutionEngine {
       : Number((stakeUsd / limitPrice).toFixed(4));
     if (shares < slotCtx.meta.minOrderSize) return null;
 
+    const engineTag =
+      params.config.signalEngine === "lowstreak-20d"
+        ? `LowStreak(${params.config.lowStreakPreset})`
+        : params.config.preset;
+
     return this.dispatchLocked({
       owner: params.owner,
       mode: params.config.executionMode,
+      signalEngine: params.config.signalEngine,
       slotT: nextSlotT,
       side,
       step: guard.step,
@@ -250,7 +351,7 @@ export class ExecutionEngine {
       shares,
       meta: slotCtx.meta,
       tokenId,
-      decisionReason: `第${guard.step}档 $${stakeUsd} · 盘前 ${params.config.preset} (t-${secToOpen}s) z=${sig.zPre.toFixed(2)} p=${(sig.prob * 100).toFixed(1)}% post=${((rd.posteriorProb ?? sig.prob) * 100).toFixed(1)}% ev=${rd.fokNetEdge !== null ? (rd.fokNetEdge * 100).toFixed(2) + "¢" : "maker"}`,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · 盘前 ${engineTag} (t-${secToOpen}s) z=${sig.zPre.toFixed(2)} p=${(sig.prob * 100).toFixed(1)}% post=${((rd.posteriorProb ?? sig.prob) * 100).toFixed(1)}% ev=${rd.fokNetEdge !== null ? (rd.fokNetEdge * 100).toFixed(2) + "¢" : "maker"}`,
       anchorSpot: sig.spotNow,
       spotCancelBp: params.config.spotCancelBp,
       cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
@@ -298,20 +399,42 @@ export class ExecutionEngine {
     const hubSnap = this.signalHub.snapshot();
     if (!slotCtx || !bookSnap) return null;
 
-    const { opening: snap, route } = this.predictor.evaluatePostOpenFallback(
+    const fb = this.predictor.evaluatePostOpenFallback(
       curSlotT,
       params.config,
       params.streakMeta,
       bookSnap.market,
       ladder.currentStakeUsd,
+      signalAtMs,
     );
     const routeMs = Number((performance.now() - tSignalPerf).toFixed(3));
-    if (!snap || !route || route.route !== "fok" || route.side === 0) {
-      return null;
+
+    let side: Direction | null = null;
+    let limitPrice = params.config.maxBuyPrice;
+    let orderType: "FOK" | "FAK" = "FOK";
+    let reasonSuffix = "";
+
+    if (params.config.signalEngine === "tianjin-trng") {
+      if (!fb.trngFallback || fb.trngFallback.route.route === "skip") {
+        return null;
+      }
+      side = fb.trngFallback.record.side;
+      limitPrice = fb.trngFallback.route.limitPrice;
+      orderType = fb.trngFallback.route.route === "fak" ? "FAK" : "FOK";
+      reasonSuffix = `TianjinTRNG 开局回落 (+${elapsed}s) 天津最高${fb.trngFallback.record.tianjinForecastMaxTempC ?? "—"}°C #${fb.trngFallback.record.audit.digestHex.slice(0, 8)}`;
+    } else if (params.config.signalEngine === "lowstreak-20d") {
+      if (!fb.lowStreakFallback) return null;
+      side = fb.lowStreakFallback.side;
+      limitPrice = fb.lowStreakFallback.limitPrice;
+      reasonSuffix = `LowStreak(${params.config.lowStreakPreset}) 开局回落 (+${elapsed}s) p=${((fb.lowStreakFallback.decision.prob ?? 0) * 100).toFixed(1)}% ev=${fb.lowStreakFallback.netEvCents !== null ? fb.lowStreakFallback.netEvCents.toFixed(2) + "¢" : "ok"}`;
+    } else {
+      if (!fb.opening || !fb.route || fb.route.route !== "fok" || fb.route.side === 0) {
+        return null;
+      }
+      side = fb.route.side as Direction;
+      reasonSuffix = `开局 T1 纯 FOK 回落 (+${elapsed}s) post=${((fb.route.posteriorProb ?? 0) * 100).toFixed(1)}% ev=${fb.route.fokEval?.netEdgeTaker != null ? (fb.route.fokEval.netEdgeTaker * 100).toFixed(2) + "¢" : "ok"}`;
     }
 
-    const side = route.side as Direction;
-    const limitPrice = params.config.maxBuyPrice;
     const tGuardStart = performance.now();
     const guard = evaluateHotGuard({
       nowMs: signalAtMs,
@@ -349,12 +472,13 @@ export class ExecutionEngine {
     return this.dispatchLocked({
       owner: params.owner,
       mode: params.config.executionMode,
+      signalEngine: params.config.signalEngine,
       slotT: curSlotT,
       side,
       step: guard.step,
       preset: params.config.preset,
       channel: "fallback_fok",
-      orderType: "FOK",
+      orderType,
       postOnly: false,
       limitPrice,
       stakeUsd,
@@ -362,7 +486,7 @@ export class ExecutionEngine {
       shares,
       meta: slotCtx.meta,
       tokenId,
-      decisionReason: `第${guard.step}档 $${stakeUsd} · 开局 T1 纯 FOK 回落 (+${elapsed}s) post=${((route.posteriorProb ?? 0) * 100).toFixed(1)}% ev=${route.fokEval?.netEdgeTaker != null ? (route.fokEval.netEdgeTaker * 100).toFixed(2) + "¢" : "ok"}`,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · ${reasonSuffix}`,
       anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
       spotCancelBp: params.config.spotCancelBp,
       cancelAtSec: curSlotT + 20,
@@ -374,9 +498,122 @@ export class ExecutionEngine {
     });
   }
 
+  /**
+   * Hot Path #3: LowStreak-20D HybridGuard K=2 1-Minute Confirmation Shield (`t + 60..68s`).
+   * Runs ONLY when `signalEngine === "lowstreak-20d"` and `prior >= 2`, strictly in memory (0 REST!).
+   */
+  async tryExecuteLowStreakShield(params: {
+    owner: string;
+    paused: boolean;
+    config: LiveEngineConfig;
+    ladder?: LadderState;
+    risk: RiskSummary;
+    streakMeta: StreakMeta;
+    clob: FastClobExecutor | null;
+  }): Promise<LiveOrderRecord | null> {
+    if (this.firing || params.config.signalEngine !== "lowstreak-20d")
+      return null;
+    const tSignalPerf = performance.now();
+    const signalAtMs = this.nowMs();
+    const nowSec = Math.floor(signalAtMs / 1000);
+    const curSlotT = Math.floor(nowSec / 300) * 300;
+    const elapsed = nowSec - curSlotT;
+
+    if (elapsed < 60 || elapsed > 68) return null;
+    if (this.firedSlots.has(curSlotT) || this.mutedSlots.has(curSlotT))
+      return null;
+
+    const ladder = params.ladder ?? defaultLadderState(params.config);
+    const slotCtx = this.prewarmer.getSlotContext(curSlotT);
+    const bookSnap = this.bookCache.getMarketSnapshot(curSlotT, signalAtMs);
+    const prewarmSnap = this.prewarmer.snapshotForSlot(
+      curSlotT,
+      params.config.executionMode,
+      params.config.maxBookAgeMs,
+    );
+    const hubSnap = this.signalHub.snapshot();
+    if (!slotCtx || !bookSnap) return null;
+
+    const shield = this.predictor.evaluateLowStreakShield60(
+      curSlotT,
+      params.config,
+      params.streakMeta,
+      bookSnap.market,
+      ladder.currentStakeUsd,
+    );
+    const routeMs = Number((performance.now() - tSignalPerf).toFixed(3));
+    if (!shield || !shield.fillable || !shield.decision.confirm60) {
+      return null;
+    }
+
+    const tGuardStart = performance.now();
+    const guard = evaluateHotGuard({
+      nowMs: signalAtMs,
+      slotT: curSlotT,
+      isPreOpen: false,
+      limitPrice: shield.limitPrice,
+      paused: params.paused,
+      config: params.config,
+      ladder,
+      risk: params.risk,
+      prewarm: prewarmSnap,
+      signalHub: hubSnap,
+      firedSlots: this.firedSlots,
+      sessionValidUntil: params.clob?.validUntil ?? null,
+    });
+    const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
+    if (!guard.ok) {
+      if (
+        guard.code === "ladder_settling" ||
+        guard.code === "ladder_locked" ||
+        guard.code === "daily_spend_cap" ||
+        guard.code === "max_exposure_cap"
+      ) {
+        this.emitSkipOnce(curSlotT, guard.code, guard.reason);
+      }
+      return null;
+    }
+
+    const side = shield.side;
+    const tokenId =
+      side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
+    const stakeUsd = guard.stakeUsd;
+    const shares = Number((stakeUsd / shield.limitPrice).toFixed(4));
+    if (shares < slotCtx.meta.minOrderSize) return null;
+
+    return this.dispatchLocked({
+      owner: params.owner,
+      mode: params.config.executionMode,
+      signalEngine: "lowstreak-20d",
+      slotT: curSlotT,
+      side,
+      step: guard.step,
+      preset: params.config.preset,
+      channel: "shield_fok",
+      orderType: "FOK",
+      postOnly: false,
+      limitPrice: shield.limitPrice,
+      stakeUsd,
+      maxSpendUsd: guard.estimatedCostUsd,
+      shares,
+      meta: slotCtx.meta,
+      tokenId,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · LowStreak(${params.config.lowStreakPreset}) +60s护盾 (prior=${params.streakMeta.prior}) z=${shield.decision.confirm60.zRev.toFixed(2)} p=${(shield.decision.confirm60.prob * 100).toFixed(1)}% ev=${shield.netEvCents !== null ? shield.netEvCents.toFixed(2) + "¢" : "ok"}`,
+      anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
+      spotCancelBp: params.config.spotCancelBp,
+      cancelAtSec: curSlotT + 80,
+      clob: params.clob,
+      signalAtMs,
+      tSignalPerf,
+      guardMs,
+      routeMs,
+    });
+  }
+
   private async dispatchLocked(args: {
     owner: string;
     mode: "paper" | "live";
+    signalEngine: SignalEngineId;
     slotT: number;
     side: Direction;
     step: LadderStep;
@@ -425,6 +662,7 @@ export class ExecutionEngine {
       const record: LiveOrderRecord = {
         id,
         mode: args.mode,
+        signalEngine: args.signalEngine,
         slotT: args.slotT,
         slotEndT: args.slotT + 300,
         side: args.side,

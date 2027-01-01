@@ -16,6 +16,8 @@ import {
   type LivePreset,
   type OrderChannel,
   type OrderExecutionStatus,
+  type SignalEngineId,
+  type TrngSignalRecord,
 } from "../../shared/live-v3";
 
 const SCHEMA_SQL = [
@@ -23,6 +25,7 @@ const SCHEMA_SQL = [
     id TEXT PRIMARY KEY NOT NULL,
     owner TEXT NOT NULL,
     mode TEXT NOT NULL CHECK(mode IN ('paper','live')),
+    signal_engine TEXT NOT NULL DEFAULT 'v24',
     slot_t INTEGER NOT NULL CHECK(slot_t > 0 AND slot_t % 300 = 0),
     slot_end_t INTEGER NOT NULL,
     side INTEGER NOT NULL CHECK(side IN (-1,1)),
@@ -71,6 +74,7 @@ const SCHEMA_SQL = [
 type RawOrderRow = {
   id: string;
   mode: ExecutionMode;
+  signal_engine?: SignalEngineId;
   slot_t: number;
   slot_end_t: number;
   side: Direction;
@@ -132,9 +136,14 @@ function parseOrder(r: RawOrderRow): LiveOrderRecord {
       hotPathRestCalls: 0,
     };
   }
+  const signalEngine: SignalEngineId =
+    r.signal_engine === "lowstreak-20d" || r.signal_engine === "tianjin-trng"
+      ? r.signal_engine
+      : "v24";
   return {
     id: r.id,
     mode: r.mode,
+    signalEngine,
     slotT: r.slot_t,
     slotEndT: r.slot_end_t,
     side: r.side,
@@ -213,6 +222,13 @@ export class LiveStore {
             .prepare("ALTER TABLE live_v3_orders ADD COLUMN reset_at_ms INTEGER")
             .run();
         }
+        if (cols.size > 0 && !cols.has("signal_engine")) {
+          await this.db
+            .prepare(
+              "ALTER TABLE live_v3_orders ADD COLUMN signal_engine TEXT NOT NULL DEFAULT 'v24'",
+            )
+            .run();
+        }
         this.initialized = true;
       })();
     }
@@ -231,16 +247,17 @@ export class LiveStore {
     const res = await this.db
       .prepare(
         `INSERT OR IGNORE INTO live_v3_orders (
-          id, owner, mode, slot_t, slot_end_t, side, step, preset, channel, order_type, post_only,
+          id, owner, mode, signal_engine, slot_t, slot_end_t, side, step, preset, channel, order_type, post_only,
           limit_price, fill_price, requested_usd, filled_shares, filled_usd, fee_usd,
           status, order_id, condition_id, token_id, decision_reason, winner, pnl_usd,
           latency_json, created_at_ms, updated_at_ms
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .bind(
         record.id,
         owner,
         record.mode,
+        record.signalEngine ?? "v24",
         record.slotT,
         record.slotEndT,
         record.side,
@@ -563,6 +580,7 @@ export class LiveStore {
       twapKnown: number;
       tieGuardBp?: number;
     } | null,
+    maxTier = 4,
   ): Promise<StreakMeta> {
     await this.init();
     const { results: v3Rows } = await this.db
@@ -637,7 +655,60 @@ export class LiveStore {
       }
     }
 
-    return execPriorState(outcomes, nowT, { decaySlots, prevEst });
+    return execPriorState(outcomes, nowT, { decaySlots, maxTier, prevEst });
+  }
+
+  /** Persist a slot-locked TianjinTRNG record so restarts mid-slot preserve exact locked direction. */
+  async saveLockedTrngSlot(
+    slotT: number,
+    record: TrngSignalRecord,
+    nowMs = Date.now(),
+  ): Promise<void> {
+    await this.init();
+    await this.db
+      .prepare(
+        `INSERT INTO live_v3_meta (key, value, updated_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at_ms=excluded.updated_at_ms`,
+      )
+      .bind(`trng_slot:${slotT}`, JSON.stringify(record), nowMs)
+      .run();
+    // Prune older than 24 slots to keep SQLite tiny.
+    await this.db
+      .prepare(
+        `DELETE FROM live_v3_meta
+         WHERE key LIKE 'trng_slot:%'
+           AND key NOT IN (
+             SELECT key FROM live_v3_meta
+             WHERE key LIKE 'trng_slot:%'
+             ORDER BY updated_at_ms DESC
+             LIMIT 24
+           )`,
+      )
+      .run()
+      .catch(() => {});
+  }
+
+  async listLockedTrngSlots(limit = 16): Promise<TrngSignalRecord[]> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        `SELECT value FROM live_v3_meta
+         WHERE key LIKE 'trng_slot:%'
+         ORDER BY updated_at_ms DESC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<{ value: string }>();
+    const out: TrngSignalRecord[] = [];
+    for (const r of results) {
+      try {
+        out.push(JSON.parse(r.value) as TrngSignalRecord);
+      } catch {
+        // ignore corrupted cache entry
+      }
+    }
+    return out;
   }
 
   async dailyRiskTotals(

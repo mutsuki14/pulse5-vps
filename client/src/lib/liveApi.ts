@@ -1,5 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import type { EngineCommand, EngineSnapshot } from "@shared/live-v3";
+import type {
+  EngineCommand,
+  EngineSnapshot,
+  TrngSignalRecord,
+} from "@shared/live-v3";
 import { checkManagementSession } from "./managementSession";
 
 export const liveEngineKey = ["live-engine-v3"] as const;
@@ -41,6 +45,25 @@ export async function engineCommand<T = EngineSnapshot>(
     );
   }
   return data as T;
+}
+
+export async function fetchTrngPreview(): Promise<TrngSignalRecord> {
+  const res = await fetch("/api/live/trng/preview", {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    signal: AbortSignal.timeout(8_000),
+  }).catch(() => null);
+  if (!res) throw new EngineCommandError("无法获取真随机预览", 0);
+  checkManagementSession(res.status);
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data) {
+    throw new EngineCommandError(
+      data?.error || `真随机预览请求失败（HTTP ${res.status}）`,
+      res.status,
+    );
+  }
+  return data as TrngSignalRecord;
 }
 
 export function useLiveEngine(enabled: boolean, fastPoll = false) {

@@ -392,12 +392,16 @@ export class SignalHub {
 
   /**
    * Roll completed local 1-second buckets into a closed 1m bar so 60m context
-   * stays continuous even if upstream REST candle endpoints briefly rate-limit.
+   * and LowStreak-20D `t+60s` confirmation stay 100% in-memory with 0 REST calls.
    */
-  rollupCompletedMinuteFromSeconds(): void {
+  rollupCompletedMinuteFromSeconds(targetMin?: number): Bar | null {
     const nowSec = Math.floor(this.nowMs() / 1000);
-    const prevMin = Math.floor(nowSec / 60) * 60 - 60;
-    if (this.minuteBars.has(prevMin)) return;
+    const prevMin =
+      targetMin !== undefined ? targetMin : Math.floor(nowSec / 60) * 60 - 60;
+    if (!Number.isSafeInteger(prevMin) || prevMin % 60 !== 0) return null;
+    if (nowSec < prevMin + 60) return null;
+    const existing = this.minuteBars.get(prevMin);
+    if (existing) return existing;
     const sourceOrder: FeedSourceId[] = [
       "coinbase",
       "kraken",
@@ -427,11 +431,20 @@ export class SignalHub {
         hits++;
       }
       if (hits >= 30 && o > 0 && l > 0 && h >= l) {
-        this.minuteBars.set(prevMin, { t: prevMin, o, h, l, c, v });
+        const bar: Bar = { t: prevMin, o, h, l, c, v };
+        this.minuteBars.set(prevMin, bar);
         this.trimMinuteBars();
-        return;
+        return bar;
       }
     }
+    return null;
+  }
+
+  /** Return a specific closed 1m bar (`minuteT % 60 === 0`) strictly from memory (0 REST). */
+  getClosedMinuteBar(minuteT: number): Bar | null {
+    const existing = this.minuteBars.get(minuteT);
+    if (existing) return existing;
+    return this.rollupCompletedMinuteFromSeconds(minuteT);
   }
 
   /** Return strictly contiguous 60 closed 1m bars in [targetT - 3660, targetT - 60). */

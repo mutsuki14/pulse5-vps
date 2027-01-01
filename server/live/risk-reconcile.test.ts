@@ -26,6 +26,7 @@ function makeOrder(overrides: Partial<LiveOrderRecord> = {}): LiveOrderRecord {
   return {
     id: `ord-${Math.random().toString(16).slice(2)}`,
     mode: "live",
+    signalEngine: "v24",
     slotT,
     slotEndT: slotT + 300,
     side: 1,
