@@ -5,7 +5,7 @@ import type { TrngStatusSnapshot } from "./tianjin-trng";
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
 
-export const LIVE_ENGINE_VERSION = "3.4.0" as const;
+export const LIVE_ENGINE_VERSION = "3.4.1" as const;
 
 export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
 

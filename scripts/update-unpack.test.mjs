@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -154,4 +155,23 @@ test("refuses pre-existing files and symlink destinations", (t) => {
   writeFileSync(join(empty, "VERSION"), "keep");
   assert.throws(() => unpackBundle(good, empty, "1.4.0"));
   assert.equal(readFileSync(join(empty, "VERSION"), "utf8"), "keep");
+});
+
+test("committed release/pulse5-linux.tar.gz matches version.json, SHA256SUMS, LF VERSION and unpacks cleanly", (t) => {
+  const manifest = JSON.parse(readFileSync("release/version.json", "utf8"));
+  const rawVersion = readFileSync("release/VERSION");
+  assert.ok(
+    rawVersion.equals(Buffer.from(manifest.version + "\n")),
+    "release/VERSION must equal '<version>\\n'",
+  );
+  const bundle = readFileSync("release/pulse5-linux.tar.gz");
+  const digest = createHash("sha256").update(bundle).digest("hex");
+  assert.equal(digest, manifest.sha256);
+  assert.equal(
+    readFileSync("release/SHA256SUMS", "utf8").split(/\s+/)[0],
+    digest,
+  );
+  const dest = temp(t);
+  unpackBundle(bundle, dest, manifest.version);
+  assert.equal(readFileSync(join(dest, "VERSION"), "utf8"), manifest.version + "\n");
 });

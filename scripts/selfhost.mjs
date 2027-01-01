@@ -126,7 +126,12 @@ export async function buildSelfhost(html, last, vpsOnly = false) {
       __LAST_ROUND__: JSON.stringify(last),
     },
   });
-  await writeFile("dist/vps/VERSION", await readFile("release/VERSION"));
+  const releaseVersion = (await readFile("release/VERSION", "utf8")).trim();
+  if (
+    !/^(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}$/.test(releaseVersion)
+  )
+    throw Error("Invalid release/VERSION: " + JSON.stringify(releaseVersion));
+  await writeFile("dist/vps/VERSION", releaseVersion + "\n");
   if (vpsOnly) return;
   const guide = await readFile("selfhost/guide.md");
   for (const [system, ext] of [

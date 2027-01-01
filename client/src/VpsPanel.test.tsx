@@ -186,7 +186,7 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.4.0",
+      "Live Engine v3.4.1",
       "信号引擎选择",
       "LowStreak-20D",
       "TianjinTRNG",
@@ -223,7 +223,7 @@ it("renders Pause & Adjust banner, tier selector and save-and-resume controls wh
     provisionalSettlementMode: "local_guarded",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.4.0",
+    version: "3.4.1",
     nowMs: 1800000298000,
     phase: "paused",
     executionMode: "live",
