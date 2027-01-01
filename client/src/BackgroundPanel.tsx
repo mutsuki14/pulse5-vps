@@ -559,7 +559,7 @@ export function BackgroundPanel({
             <p role="status">
               {modeChanged
                 ? preOpen?.enabled
-                  ? "确认后启用盘前实盘，常规开局使用智能混合路由。"
+                  ? "确认后启用盘前实盘，盘前未预留时按常规回落策略核验。"
                   : hybrid
                     ? "确认后改用智能混合路由（FOK + 短时 GTD Maker）。"
                     : gtd
