@@ -29,6 +29,7 @@ import {
 } from "@polymarket/client/actions";
 import { privateKey, signerFrom } from "@polymarket/client/viem";
 import { latestEntryEnd, openingEnd } from "../../../shared/entry-window";
+import { MAX_PREOPEN_LEAD_SEC } from "../../../shared/engine";
 import { gtdGrantThrough } from "../../../shared/gtd";
 import type { GtdCheck, GtdReport } from "../../../shared/gtd";
 import { readGtd } from "./gtdReceipt";
@@ -269,7 +270,7 @@ function checkPreOpenWindow(req: Buy) {
       Number.isSafeInteger(t) &&
       t > 0 &&
       t % 300 === 0 &&
-      at >= t - 3 &&
+      at >= t - MAX_PREOPEN_LEAD_SEC &&
       at < t &&
       (!req.gtd ||
         (req.gtd.preOpen === true &&
@@ -281,7 +282,7 @@ function checkPreOpenWindow(req: Buy) {
 }
 function gtdWindow(t: number, validUntil: number | null, allowPreOpen = false) {
   const at = now();
-  const earliest = allowPreOpen ? t - 3 : t + 2;
+  const earliest = allowPreOpen ? t - MAX_PREOPEN_LEAD_SEC : t + 2;
   check(
     Number.isSafeInteger(t) &&
       t > 0 &&
@@ -483,7 +484,7 @@ async function readReceipt(
     !Number.isSafeInteger(t) ||
     t % 300 ||
     !Number.isSafeInteger(claimed) ||
-    !((claimed >= t - 3 && claimed < t) || claimed >= t + 2) ||
+    !((claimed >= t - MAX_PREOPEN_LEAD_SEC && claimed < t) || claimed >= t + 2) ||
     claimed >= t + latestEntryEnd ||
     !Number.isSafeInteger(cost) ||
     cost <= 0 ||
