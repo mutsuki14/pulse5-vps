@@ -1,4 +1,5 @@
 import { latestEntryEnd } from "../shared/entry-window";
+import { MAX_PREOPEN_LEAD_SEC } from "../shared/engine";
 import type { LiveBook, LiveLevel, LiveMarket } from "../shared/live-market";
 
 const GAMMA = "https://gamma-api.polymarket.com/events?slug=";
@@ -522,7 +523,11 @@ export async function loadLiveMarket(
       Number.isSafeInteger(targetT) && targetT > 0 && targetT % 300 === 0,
       STALE,
     );
-    if (targetT === currentSlot + 300 && targetT - now > 0 && targetT - now <= 15) {
+    if (
+      targetT === currentSlot + 300 &&
+      targetT - now > 0 &&
+      targetT - now <= MAX_PREOPEN_LEAD_SEC + 2
+    ) {
       t = targetT;
       allowPreOpen = true;
     } else {
@@ -531,11 +536,15 @@ export async function loadLiveMarket(
     }
   }
   const slug = "btc-updown-5m-" + t;
+  const preLead = MAX_PREOPEN_LEAD_SEC + 2;
   const parallel =
     !display &&
     hint?.t === t &&
     (allowPreOpen
-      ? now >= t - 15 && now < t && started >= (t - 15) * 1000 && started < t * 1000
+      ? now >= t - preLead &&
+        now < t &&
+        started >= (t - preLead) * 1000 &&
+        started < t * 1000
       : now >= t + 2 &&
         now < t + latestEntryEnd &&
         started >= (t + 2) * 1000 &&

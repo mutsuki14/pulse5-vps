@@ -363,7 +363,7 @@ export async function liveLedger(
           return fail("盘前下单本金超出浅深度限额", 409);
         if (preOpenGtd) {
           if (
-            plan.preset !== "route3b" ||
+            (plan.preset !== "route3b" && plan.preset !== "early20s") ||
             !plan.enableMaker ||
             price < DEFAULT_PREOPEN_MAKER_FLOOR ||
             price > DEFAULT_PREOPEN_MAKER_CAP ||
@@ -391,8 +391,15 @@ export async function liveLedger(
       return fail("仅混合路由的被动挂单可指定撤单时间", 409);
     }
     if (gtd !== undefined || approved?.gtd !== undefined || fixed) {
+      const preOpenBlocksFbGtd =
+        !isPreOpen &&
+        approved?.preOpen?.enabled === true &&
+        approved.preOpen.fallbackHybrid !== true;
       const hybridGtd =
-        hybrid === true && approved?.hybrid === true && gtd === true;
+        hybrid === true &&
+        approved?.hybrid === true &&
+        gtd === true &&
+        !preOpenBlocksFbGtd;
       if (
         !approved ||
         gtd !== true ||

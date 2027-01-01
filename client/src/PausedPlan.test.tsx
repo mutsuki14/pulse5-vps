@@ -525,11 +525,14 @@ it("compares all pre-open settings and restores the exact approved preset on res
   for (const changed of [
     undefined,
     defaultPreOpenPlan("route1a"),
+    defaultPreOpenPlan("early20s"),
     defaultPreOpenPlan("route3b"),
     { ...preOpen, fokSweepCap: 7200 },
     { ...preOpen, minFokEdge: -50 },
     { ...preOpen, enabled: false },
     { ...preOpen, spotCancelTenthsBp: 10 },
+    { ...preOpen, streakSource: "spot" as const },
+    { ...preOpen, fallbackHybrid: true },
   ])
     expect(samePlan(original, { ...original, preOpen: changed })).toBe(false);
   expect(form(original).view).toContain("请先确认后台支持盘前策略");
