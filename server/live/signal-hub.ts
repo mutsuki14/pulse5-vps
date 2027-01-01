@@ -1,4 +1,4 @@
-import type { Bar, SecBar } from "../../shared/pulse";
+import type { Bar, Direction, SecBar } from "../../shared/pulse";
 import type {
   FeedSourceId,
   SignalHubSnapshot,
@@ -15,7 +15,7 @@ const COINBASE_CANDLES_URL =
 const BINANCE_KLINES_URL =
   "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=120";
 const BINANCE_1S_BACKFILL_URL =
-  "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=70";
+  "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1s&limit=420";
 const KRAKEN_OHLC_URL =
   "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1";
 
@@ -56,6 +56,24 @@ export type SignalHubSecBarsResult =
       sourceUsed: FeedSourceId;
       basisBp: number | null;
       crossReturnDiffBp: number | null;
+    }
+  | { ok: false; reason: string };
+
+export type LocalSlotTwapEstimate =
+  | {
+      ok: true;
+      slotT: number;
+      openTwap: number;
+      closeTwap: number;
+      deltaBp: number;
+      winner: Direction;
+      openCount: number;
+      closeCount: number;
+      remSec: number;
+      sigma1sBp: number;
+      remStdBp: number;
+      sourceUsed: FeedSourceId;
+      crossSourceStitched: boolean;
     }
   | { ok: false; reason: string };
 
@@ -101,8 +119,8 @@ function updateBucket(
     cur.c = price;
     cur.v += Math.max(0, vol);
   }
-  if (map.size > 480) {
-    const cutoff = sec - 420;
+  if (map.size > 1020) {
+    const cutoff = sec - 960;
     for (const k of map.keys()) {
       if (k < cutoff) map.delete(k);
     }
@@ -130,6 +148,10 @@ export class SignalHub {
   private readonly sources: Record<FeedSourceId, SourceRuntime>;
   private readonly listeners = new Set<SpotListener>();
   private readonly minuteBars = new Map<number, Bar>();
+  private readonly slotOpenTwapCache = new Map<
+    string,
+    { twap: number; count: number; source: FeedSourceId }
+  >();
 
   private running = false;
   private watchdogTimer?: Timer;
@@ -600,6 +622,312 @@ export class SignalHub {
         this.basisEmaBp !== null ? Number(this.basisEmaBp.toFixed(2)) : null,
       crossReturnDiffBp:
         crossReturnDiffBp !== null ? Number(crossReturnDiffBp.toFixed(2)) : null,
+    };
+  }
+
+  /**
+   * Pure in-memory (<0.05ms, 0 REST) local 60s-TWAP settlement estimator for a 5m slot `[slotT, slotT+300]`.
+   * Aligns with Polymarket Chainlink `btc-usd-twap-60s-streams`:
+   *   - Opening reference = 60s TWAP of `[slotT - 60, slotT)`
+   *   - Closing reference = martingale-completed 60s TWAP of `[slotT + 240, slotT + 300)`
+   *     using `(sum(locked_k) + (60 - k) * lastClose) / 60`
+   *   - Exact official tie rule: `closeTwap >= openTwap` => UP (1), `<` => DOWN (-1)
+   * Prefers a single consistent exchange for both open & close windows so any constant USDT/USD basis cancels out.
+   */
+  estimateSlotTwapOutcome(
+    slotT: number,
+    nowMs = this.nowMs(),
+  ): LocalSlotTwapEstimate {
+    if (!Number.isSafeInteger(slotT) || slotT % 300 !== 0) {
+      return { ok: false, reason: "invalid_slot" };
+    }
+    const slotEndT = slotT + 300;
+    const nowSec = Math.floor(nowMs / 1000);
+    if (nowSec < slotEndT - 25) {
+      return { ok: false, reason: "closing_window_too_early" };
+    }
+    const activeSource = this.selectActiveUsdSource(nowMs);
+    if (!activeSource) {
+      return { ok: false, reason: "all_feeds_stale" };
+    }
+
+    const bnScale =
+      this.basisEmaBp !== null ? 1 / (1 + this.basisEmaBp / 10000) : 1;
+    const order: FeedSourceId[] = [
+      activeSource,
+      ...(["coinbase", "kraken", "bitstamp", "binance_1s"] as FeedSourceId[]).filter(
+        (x) => x !== activeSource,
+      ),
+    ];
+
+    const getScaled = (id: FeedSourceId, sec: number): SecBucket | null => {
+      const b = this.sources[id].buckets.get(sec);
+      if (!b) return null;
+      if (id === "binance_1s") {
+        return {
+          t: sec,
+          o: b.o * bnScale,
+          h: b.h * bnScale,
+          l: b.l * bnScale,
+          c: b.c * bnScale,
+          v: b.v,
+        };
+      }
+      return b;
+    };
+
+    const extractWindow = (
+      pick: (sec: number) => SecBucket | null,
+      startSec: number,
+      endSec: number,
+      maxGap: number,
+    ): { bars: SecBar[]; rawHits: number } | null => {
+      if (endSec < startSec) return null;
+      let lastClose: number | null = null;
+      for (let look = 1; look <= 5; look++) {
+        const prev = pick(startSec - look);
+        if (prev) {
+          lastClose = prev.c;
+          break;
+        }
+      }
+      const bars: SecBar[] = [];
+      let gapRun = 0;
+      let rawHits = 0;
+      for (let sec = startSec; sec <= endSec; sec++) {
+        const b = pick(sec);
+        if (b) {
+          gapRun = 0;
+          rawHits++;
+          lastClose = b.c;
+          bars.push({ t: sec, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+        } else {
+          gapRun++;
+          if (gapRun > maxGap || lastClose === null) return null;
+          bars.push({
+            t: sec,
+            o: lastClose,
+            h: lastClose,
+            l: lastClose,
+            c: lastClose,
+            v: 0,
+          });
+        }
+      }
+      return { bars, rawHits };
+    };
+
+    const meanOhlc4 = (bars: SecBar[]): number => {
+      let sum = 0;
+      for (const b of bars) sum += 0.25 * (b.o + b.h + b.l + b.c);
+      return sum / bars.length;
+    };
+
+    const cacheOpen = (
+      key: string,
+      twap: number,
+      count: number,
+      source: FeedSourceId,
+    ) => {
+      if (nowSec < slotT) return;
+      this.slotOpenTwapCache.set(key, { twap, count, source });
+      if (this.slotOpenTwapCache.size > 48) {
+        const firstKey = this.slotOpenTwapCache.keys().next().value;
+        if (firstKey) this.slotOpenTwapCache.delete(firstKey);
+      }
+    };
+
+    const openStart = slotT - 60;
+    const openEnd = slotT - 1;
+    const closeStart = slotEndT - 60;
+
+    let openTwap: number | null = null;
+    let openCount = 0;
+    let closeBars: SecBar[] | null = null;
+    let closeCount = 0;
+    let sourceUsed: FeedSourceId = activeSource;
+    let crossSourceStitched = false;
+
+    // 1. Prefer a single consistent exchange covering both opening & closing 60s windows.
+    for (const id of order) {
+      const closeEnd =
+        nowSec >= slotEndT
+          ? slotEndT - 1
+          : this.sources[id].buckets.has(nowSec)
+            ? Math.min(slotEndT - 1, nowSec)
+            : Math.min(slotEndT - 1, nowSec - 1);
+      if (closeEnd - closeStart + 1 < 40) continue;
+
+      const cacheKey = `${slotT}:${id}`;
+      let cached = this.slotOpenTwapCache.get(cacheKey);
+      if (!cached) {
+        const openWin = extractWindow(
+          (sec) => getScaled(id, sec),
+          openStart,
+          openEnd,
+          5,
+        );
+        if (openWin && openWin.rawHits >= 45) {
+          const tw = meanOhlc4(openWin.bars);
+          cacheOpen(cacheKey, tw, openWin.rawHits, id);
+          cached = { twap: tw, count: openWin.rawHits, source: id };
+        }
+      }
+      if (!cached) continue;
+
+      const closeWin = extractWindow(
+        (sec) => getScaled(id, sec),
+        closeStart,
+        closeEnd,
+        this.maxGapSec,
+      );
+      if (!closeWin || closeWin.rawHits < 36 || closeWin.bars.length < 40) {
+        continue;
+      }
+
+      openTwap = cached.twap;
+      openCount = cached.count;
+      closeBars = closeWin.bars;
+      closeCount = closeWin.rawHits;
+      sourceUsed = id;
+      crossSourceStitched = false;
+      break;
+    }
+
+    // 2. Fallback: stitch across calibrated sources if primary dropped mid-slot.
+    if (openTwap === null || !closeBars) {
+      const pickStitched = (sec: number): SecBucket | null => {
+        for (const id of order) {
+          const b = getScaled(id, sec);
+          if (b) return b;
+        }
+        return null;
+      };
+      const stitchKey = `${slotT}:stitched`;
+      let cached = this.slotOpenTwapCache.get(stitchKey);
+      if (!cached) {
+        const openWin = extractWindow(pickStitched, openStart, openEnd, 5);
+        if (openWin && openWin.rawHits >= 45) {
+          const tw = meanOhlc4(openWin.bars);
+          cacheOpen(stitchKey, tw, openWin.rawHits, activeSource);
+          cached = { twap: tw, count: openWin.rawHits, source: activeSource };
+        }
+      }
+      if (!cached) {
+        return { ok: false, reason: "open_twap_1s_unavailable" };
+      }
+      const closeEnd =
+        nowSec >= slotEndT
+          ? slotEndT - 1
+          : pickStitched(nowSec)
+            ? Math.min(slotEndT - 1, nowSec)
+            : Math.min(slotEndT - 1, nowSec - 1);
+      if (closeEnd - closeStart + 1 < 40) {
+        return { ok: false, reason: "closing_window_insufficient" };
+      }
+      const closeWin = extractWindow(
+        pickStitched,
+        closeStart,
+        closeEnd,
+        this.maxGapSec,
+      );
+      if (!closeWin || closeWin.rawHits < 36 || closeWin.bars.length < 40) {
+        return { ok: false, reason: "close_twap_1s_unavailable" };
+      }
+      openTwap = cached.twap;
+      openCount = cached.count;
+      closeBars = closeWin.bars;
+      closeCount = closeWin.rawHits;
+      sourceUsed = activeSource;
+      crossSourceStitched = true;
+    }
+
+    // 3. Live cross-exchange divergence guard on closing window when USD-native source + fresh Binance coexist.
+    if (
+      sourceUsed !== "binance_1s" &&
+      this.isSourceFresh("binance_1s", nowMs) &&
+      closeBars.length >= 2
+    ) {
+      const bn = this.sources.binance_1s;
+      const firstSec = closeBars[0].t;
+      const lastSec = closeBars[closeBars.length - 1].t;
+      let bnStart: SecBucket | undefined;
+      let bnEnd: SecBucket | undefined;
+      for (let i = 0; i < 4 && !bnStart; i++) bnStart = bn.buckets.get(firstSec + i);
+      for (let i = 0; i < 4 && !bnEnd; i++) bnEnd = bn.buckets.get(lastSec - i);
+      if (bnStart && bnEnd && bnStart.o > 0 && closeBars[0].o > 0) {
+        const retUsdBp =
+          ((closeBars[closeBars.length - 1].c - closeBars[0].o) /
+            closeBars[0].o) *
+          10000;
+        const retBnBp = ((bnEnd.c - bnStart.o) / bnStart.o) * 10000;
+        const diffBp = Math.abs(retUsdBp - retBnBp);
+        if (diffBp > this.maxCrossReturnDiffBp) {
+          return {
+            ok: false,
+            reason: `cross_exchange_divergence_${diffBp.toFixed(1)}bp`,
+          };
+        }
+      }
+    }
+
+    if (!(openTwap > 0)) {
+      return { ok: false, reason: "invalid_open_twap" };
+    }
+
+    const k = Math.min(60, closeBars.length);
+    const remSec = Math.max(0, 60 - k);
+    let closeSum = 0;
+    for (let i = 0; i < k; i++) {
+      const b = closeBars[i];
+      closeSum += 0.25 * (b.o + b.h + b.l + b.c);
+    }
+    const lastClose = closeBars[k - 1].c;
+    const closeTwap = (closeSum + remSec * lastClose) / 60;
+    const deltaBp = ((closeTwap - openTwap) / openTwap) * 10000;
+    const winner: Direction = closeTwap >= openTwap ? 1 : -1;
+
+    // Empirical 1s log-return std in bps over the locked closing seconds.
+    let sumR = 0;
+    let sumR2 = 0;
+    let nR = 0;
+    for (let i = 1; i < k; i++) {
+      const prevC = closeBars[i - 1].c;
+      const curC = closeBars[i].c;
+      if (prevC > 0 && curC > 0) {
+        const r = Math.log(curC / prevC) * 10000;
+        sumR += r;
+        sumR2 += r * r;
+        nR++;
+      }
+    }
+    let sigma1sBp = 1.5;
+    if (nR >= 3) {
+      const meanR = sumR / nR;
+      const variance = Math.max(0, sumR2 / nR - meanR * meanR);
+      sigma1sBp = Math.min(30, Math.max(0.5, Math.sqrt(variance)));
+    }
+    const remStdBp =
+      remSec > 0
+        ? (sigma1sBp *
+            Math.sqrt((remSec * (remSec + 1) * (2 * remSec + 1)) / 6)) /
+          60
+        : 0;
+
+    return {
+      ok: true,
+      slotT,
+      openTwap,
+      closeTwap,
+      deltaBp: Number(deltaBp.toFixed(2)),
+      winner,
+      openCount,
+      closeCount,
+      remSec,
+      sigma1sBp: Number(sigma1sBp.toFixed(2)),
+      remStdBp: Number(remStdBp.toFixed(2)),
+      sourceUsed,
+      crossSourceStitched,
     };
   }
 

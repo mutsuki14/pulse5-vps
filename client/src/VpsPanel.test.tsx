@@ -185,10 +185,12 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.2.0",
+      "Live Engine v3.3.0",
       "信号引擎选择",
       "LowStreak-20D",
       "TianjinTRNG",
+      "连续轮次结算判定",
+      "本地 60s-TWAP 置信边界秒判",
       "当前第 1/8 档",
       "八档本金设置",
       "热路径 0 阻塞 REST",

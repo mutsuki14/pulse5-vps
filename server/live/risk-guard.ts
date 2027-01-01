@@ -167,7 +167,10 @@ export function evaluateHotGuard(params: {
     return {
       ok: false,
       code: "max_exposure_cap",
-      reason: `第 ${ladder.currentStep} 档含费预留将超出最大未结算敞口上限 $${config.maxOpenExposureUsd}`,
+      reason:
+        risk.openExposureUsd > 0
+          ? `第 ${ladder.currentStep} 档含费预留 ($${estimatedCostUsd}) + 当前未结算敞口 ($${risk.openExposureUsd}) 将超出最大未结算敞口上限 $${config.maxOpenExposureUsd}（连续轮次需覆盖相邻两档本金之和）`
+          : `第 ${ladder.currentStep} 档含费预留将超出最大未结算敞口上限 $${config.maxOpenExposureUsd}`,
     };
   }
 

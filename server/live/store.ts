@@ -1,6 +1,7 @@
 import type { D1 } from "../db";
 import type { Direction, ExecOrderOutcome, StreakMeta } from "../../shared/pulse";
 import { execPriorState } from "../../shared/engine";
+import type { PendingAnchorOrder } from "./provisional";
 import {
   clampLadderStep,
   defaultLadderState,
@@ -47,6 +48,9 @@ const SCHEMA_SQL = [
     decision_reason TEXT NOT NULL,
     winner INTEGER CHECK(winner IS NULL OR winner IN (-1,1)),
     pnl_usd REAL,
+    provisional_winner INTEGER CHECK(provisional_winner IS NULL OR provisional_winner IN (-1,1)),
+    provisional_delta_bp REAL,
+    provisional_mismatch INTEGER NOT NULL DEFAULT 0,
     reset_at_ms INTEGER,
     latency_json TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -96,6 +100,9 @@ type RawOrderRow = {
   decision_reason: string;
   winner: Direction | null;
   pnl_usd: number | null;
+  provisional_winner?: Direction | null;
+  provisional_delta_bp?: number | null;
+  provisional_mismatch?: number;
   reset_at_ms?: number | null;
   latency_json: string;
   created_at_ms: number;
@@ -165,6 +172,16 @@ function parseOrder(r: RawOrderRow): LiveOrderRecord {
     decisionReason: r.decision_reason,
     winner: r.winner,
     pnlUsd: r.pnl_usd,
+    provisionalWinner:
+      r.provisional_winner === 1 || r.provisional_winner === -1
+        ? r.provisional_winner
+        : null,
+    provisionalDeltaBp:
+      typeof r.provisional_delta_bp === "number" &&
+      Number.isFinite(r.provisional_delta_bp)
+        ? r.provisional_delta_bp
+        : null,
+    provisionalMismatch: r.provisional_mismatch === 1,
     latency,
     createdAtMs: r.created_at_ms,
     updatedAtMs: r.updated_at_ms,
@@ -226,6 +243,27 @@ export class LiveStore {
           await this.db
             .prepare(
               "ALTER TABLE live_v3_orders ADD COLUMN signal_engine TEXT NOT NULL DEFAULT 'v24'",
+            )
+            .run();
+        }
+        if (cols.size > 0 && !cols.has("provisional_winner")) {
+          await this.db
+            .prepare(
+              "ALTER TABLE live_v3_orders ADD COLUMN provisional_winner INTEGER",
+            )
+            .run();
+        }
+        if (cols.size > 0 && !cols.has("provisional_delta_bp")) {
+          await this.db
+            .prepare(
+              "ALTER TABLE live_v3_orders ADD COLUMN provisional_delta_bp REAL",
+            )
+            .run();
+        }
+        if (cols.size > 0 && !cols.has("provisional_mismatch")) {
+          await this.db
+            .prepare(
+              "ALTER TABLE live_v3_orders ADD COLUMN provisional_mismatch INTEGER NOT NULL DEFAULT 0",
             )
             .run();
         }
@@ -298,6 +336,9 @@ export class LiveStore {
       feeUsd?: number;
       winner?: Direction | null;
       pnlUsd?: number | null;
+      provisionalWinner?: Direction | null;
+      provisionalDeltaBp?: number | null;
+      provisionalMismatch?: boolean;
       decisionReason?: string;
       latency?: LatencyBreakdownMs;
       updatedAtMs?: number;
@@ -319,6 +360,12 @@ export class LiveStore {
     if (patch.feeUsd !== undefined) push("fee_usd", patch.feeUsd);
     if (patch.winner !== undefined) push("winner", patch.winner);
     if (patch.pnlUsd !== undefined) push("pnl_usd", patch.pnlUsd);
+    if (patch.provisionalWinner !== undefined)
+      push("provisional_winner", patch.provisionalWinner);
+    if (patch.provisionalDeltaBp !== undefined)
+      push("provisional_delta_bp", patch.provisionalDeltaBp);
+    if (patch.provisionalMismatch !== undefined)
+      push("provisional_mismatch", patch.provisionalMismatch ? 1 : 0);
     if (patch.decisionReason !== undefined)
       push("decision_reason", patch.decisionReason);
     if (patch.latency !== undefined)
@@ -380,21 +427,17 @@ export class LiveStore {
   }
 
   /**
-   * Computes deterministic 8-tier ladder state for `mode` (Paper and Live strictly isolated).
-   * - Clean non-fill (rejected/aborted/canceled with 0 fill): keeps exact same `step`.
-   * - Any pending/filled/partial/unknown order without official Chainlink winner: `settling` (blocks next order).
-   * - Official win: resets to Step 1.
-   * - Official loss (step < 8): advances to `step + 1`.
-   * - Official loss (step === 8): `locked` by default, or cycles to Step 1 only if `cycleAfterEight` is enabled.
+   * Returns the latest order row for `mode` if it is currently unsettled & not manually reset
+   * (cached in memory by Reconciler so hot-path provisional 60s-TWAP evaluation makes 0 DB reads).
    */
-  async computeLadderState(
+  async getLatestPendingAnchor(
     mode: ExecutionMode,
-    config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">,
-  ): Promise<LadderState> {
+  ): Promise<PendingAnchorOrder | null> {
     await this.init();
     const row = await this.db
       .prepare(
-        `SELECT id, slot_t, side, step, status, filled_shares, filled_usd, winner, reset_at_ms
+        `SELECT id, slot_t, slot_end_t, side, step, status, filled_shares, filled_usd,
+                winner, provisional_winner, provisional_delta_bp, reset_at_ms
          FROM live_v3_orders
          WHERE mode=?
          ORDER BY slot_t DESC, created_at_ms DESC
@@ -404,15 +447,127 @@ export class LiveStore {
       .first<{
         id: string;
         slot_t: number;
+        slot_end_t: number;
         side: Direction;
         step: number;
         status: OrderExecutionStatus;
         filled_shares: number;
         filled_usd: number;
         winner: Direction | null;
+        provisional_winner: Direction | null;
+        provisional_delta_bp: number | null;
+        reset_at_ms: number | null;
+      }>();
+    if (!row) return null;
+    if (row.reset_at_ms !== null && row.reset_at_ms !== undefined) return null;
+    if (isCleanNonFill(row)) return null;
+    if (row.winner === 1 || row.winner === -1) return null;
+    return {
+      id: row.id,
+      slotT: row.slot_t,
+      slotEndT: row.slot_end_t,
+      side: row.side,
+      step: clampLadderStep(row.step ?? 1),
+      status: row.status,
+      filledShares: row.filled_shares,
+      filledUsd: row.filled_usd,
+      winner: row.winner,
+      provisionalWinner:
+        row.provisional_winner === 1 || row.provisional_winner === -1
+          ? row.provisional_winner
+          : null,
+      provisionalDeltaBp:
+        typeof row.provisional_delta_bp === "number" &&
+        Number.isFinite(row.provisional_delta_bp)
+          ? row.provisional_delta_bp
+          : null,
+      resetAtMs: row.reset_at_ms ?? null,
+    };
+  }
+
+  /**
+   * Lists recent execution outcomes in the trailing 24h for in-memory hot-path streak propagation.
+   */
+  async listRecentExecOutcomes(
+    mode: ExecutionMode,
+    nowT: number,
+  ): Promise<ExecOrderOutcome[]> {
+    await this.init();
+    const { results } = await this.db
+      .prepare(
+        `SELECT slot_t AS t, side, status, filled_shares, filled_usd, winner
+         FROM live_v3_orders
+         WHERE mode=? AND slot_t < ? AND slot_t >= ?
+         ORDER BY slot_t ASC`,
+      )
+      .bind(mode, nowT, nowT - 86400)
+      .all<{
+        t: number;
+        side: Direction;
+        status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
+        winner: Direction | null;
+      }>();
+    const outcomes: ExecOrderOutcome[] = [];
+    for (const r of results) {
+      if (hasFill(r)) {
+        outcomes.push({
+          t: r.t,
+          side: r.side,
+          status: "matched",
+          winner: r.winner,
+        });
+      } else if (r.status === "unknown" || r.status === "submitted") {
+        outcomes.push({
+          t: r.t,
+          side: r.side,
+          status: "unknown",
+          assumed: true,
+          winner: r.winner,
+        });
+      }
+    }
+    return outcomes;
+  }
+
+  /**
+   * Computes deterministic authoritative 8-tier ladder state for `mode` (Paper and Live strictly isolated).
+   * - Clean non-fill (rejected/aborted/canceled with 0 fill): keeps exact same `step`.
+   * - Any pending/filled/partial/unknown order without official Chainlink winner: `settling`.
+   * - Official win: resets to Step 1.
+   * - Official loss: advances to `step + 1` (or realigns to exact official consecutive losses if a prior
+   *   order in the streak had `provisional_mismatch = 1`); Step 8 locks by default unless `cycleAfterEight`.
+   */
+  async computeLadderState(
+    mode: ExecutionMode,
+    config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">,
+  ): Promise<LadderState> {
+    await this.init();
+    const { results: rows } = await this.db
+      .prepare(
+        `SELECT id, slot_t, side, step, status, filled_shares, filled_usd, winner,
+                provisional_mismatch, reset_at_ms
+         FROM live_v3_orders
+         WHERE mode=?
+         ORDER BY slot_t DESC, created_at_ms DESC
+         LIMIT 16`,
+      )
+      .bind(mode)
+      .all<{
+        id: string;
+        slot_t: number;
+        side: Direction;
+        step: number;
+        status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
+        winner: Direction | null;
+        provisional_mismatch: number;
         reset_at_ms: number | null;
       }>();
 
+    const row = rows[0];
     if (!row) return defaultLadderState(config);
     const step = clampLadderStep(row.step ?? 1);
     const outcome: LadderState["lastOutcome"] =
@@ -472,12 +627,45 @@ export class LiveStore {
         lastSlotT: row.slot_t,
         lastStep: step,
         lastOutcome: "win",
-        reason: `上笔（第 ${step} 档）命中，已回到第 1 档`,
+        reason: `上笔（第 ${step} 档）官方命中，已回到第 1 档`,
       };
     }
 
-    if (step < 8) {
-      const nextStep = (step + 1) as LadderStep;
+    // Official loss: inspect trailing streak for any prior provisional mismatch so step realigns cleanly.
+    const trailingLosses: typeof rows = [];
+    let boundaryWin: (typeof rows)[number] | null = null;
+    for (const r of rows) {
+      if (isCleanNonFill(r)) continue;
+      if (r.id !== row.id && r.reset_at_ms !== null && r.reset_at_ms !== undefined) {
+        break;
+      }
+      if (r.winner !== 1 && r.winner !== -1) break;
+      if (r.winner === r.side) {
+        boundaryWin = r;
+        break;
+      }
+      trailingLosses.push(r);
+    }
+    const hasMismatchInStreak =
+      trailingLosses.some((r) => r.provisional_mismatch === 1) ||
+      boundaryWin?.provisional_mismatch === 1;
+
+    let effectiveStepLost: number = step;
+    if (hasMismatchInStreak && trailingLosses.length > 0) {
+      if (boundaryWin) {
+        effectiveStepLost = Math.min(8, trailingLosses.length);
+      } else {
+        const oldest = trailingLosses[trailingLosses.length - 1];
+        effectiveStepLost = Math.min(
+          8,
+          clampLadderStep(oldest.step ?? 1) + trailingLosses.length - 1,
+        );
+      }
+    }
+    const alignNote = hasMismatchInStreak ? "（含预判纠偏对齐）" : "";
+
+    if (effectiveStepLost < 8) {
+      const nextStep = (effectiveStepLost + 1) as LadderStep;
       return {
         status: "ready",
         currentStep: nextStep,
@@ -486,7 +674,7 @@ export class LiveStore {
         lastSlotT: row.slot_t,
         lastStep: step,
         lastOutcome: "loss",
-        reason: `上笔（第 ${step} 档）未命中，已推进至第 ${nextStep} 档`,
+        reason: `上笔（第 ${step} 档）官方未命中，已推进至第 ${nextStep} 档${alignNote}`,
       };
     }
 
@@ -499,7 +687,7 @@ export class LiveStore {
         lastSlotT: row.slot_t,
         lastStep: 8,
         lastOutcome: "loss",
-        reason: "第 8 档未命中，按设置循环回到第 1 档",
+        reason: `第 8 档官方未命中，按设置循环回到第 1 档${alignNote}`,
       };
     }
 
@@ -511,7 +699,7 @@ export class LiveStore {
       lastSlotT: row.slot_t,
       lastStep: 8,
       lastOutcome: "loss",
-      reason: "第 8 档未命中，档位已锁定并暂停新单，请核对后手动重置回第 1 档",
+      reason: `第 8 档官方未命中，档位已锁定并暂停新单，请核对后手动重置回第 1 档${alignNote}`,
     };
   }
 

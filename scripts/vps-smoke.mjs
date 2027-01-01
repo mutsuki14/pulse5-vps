@@ -181,7 +181,7 @@ globalThis.fetch = async (url, init) => {
 
   // Live Engine v3.2 status, stats, and server-side geoblock check on prepare
   const snap = await get("engine");
-  assert.equal(snap.version, "3.2.0");
+  assert.equal(snap.version, "3.3.0");
   assert.equal(snap.phase, "idle");
   assert.equal(snap.executionMode, "paper");
   assert.equal(snap.config.signalEngine, "v24");

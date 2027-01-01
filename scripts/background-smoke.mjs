@@ -120,7 +120,7 @@ try {
 
   // Initial standby snapshot
   const init = await cmd({ op: "snapshot" });
-  assert.equal(init.version, "3.2.0");
+  assert.equal(init.version, "3.3.0");
   assert.equal(init.phase, "idle");
   assert.equal(init.executionMode, "paper");
   assert.equal(init.config.signalEngine, "v24");

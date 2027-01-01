@@ -21,6 +21,10 @@ import {
 import { ExecutionEngine } from "./execution-engine";
 import { AdvancePredictor } from "./predictor";
 import { SlotPrewarmer } from "./prewarmer";
+import {
+  resolveProvisionalOverlay,
+  type ProvisionalDecision,
+} from "./provisional";
 import { Reconciler } from "./reconciler";
 import { SignalHub } from "./signal-hub";
 import { LiveStore, runStatsV3 } from "./store";
@@ -121,6 +125,7 @@ export class LiveEngineController {
   private unsubBookWake?: () => void;
   private lastTickHeartbeatMs = Date.now();
   private closed = false;
+  private readonly persistedProvisional = new Map<string, number>();
 
   constructor(
     private readonly db: D1,
@@ -160,6 +165,10 @@ export class LiveEngineController {
     this.reconciler = new Reconciler(this.store, {
       fetchOfficialImpl: overrides.fetchOfficialImpl,
       nowMs: this.nowMs,
+      signalHub: this.signalHub,
+      onProvisionalMismatch: (info) => {
+        this.runtime?.notify?.("alert", info.message);
+      },
       onLadderLocked: (ladder) => {
         if (this.phase === "running" && !this.paused) {
           this.paused = true;
@@ -272,26 +281,72 @@ export class LiveEngineController {
     });
   }
 
+  private resolveEffectiveHotState(nowMs: number, evalSlotT: number) {
+    return resolveProvisionalOverlay({
+      nowMs,
+      evalSlotT,
+      config: this.config,
+      baseLadder: this.reconciler.getLadderState(),
+      baseStreak: this.reconciler.getStreakMeta(),
+      baseRisk: this.reconciler.getRiskSummary(),
+      pendingAnchor: this.reconciler.getPendingAnchor(),
+      recentOutcomes: this.reconciler.getRecentOutcomes(),
+      signalHub: this.signalHub,
+    });
+  }
+
+  private async persistProvisionalDecision(
+    prov: ProvisionalDecision | null,
+  ): Promise<void> {
+    if (!prov) return;
+    if (this.persistedProvisional.get(prov.orderId) === prov.winner) return;
+    this.persistedProvisional.set(prov.orderId, prov.winner);
+    if (this.persistedProvisional.size > 32) {
+      const first = this.persistedProvisional.keys().next().value;
+      if (first) this.persistedProvisional.delete(first);
+    }
+    await this.store.updateOrder(prov.orderId, {
+      provisionalWinner: prov.winner,
+      provisionalDeltaBp: prov.deltaBp,
+      updatedAtMs: this.nowMs(),
+    });
+    const dirText = prov.winner === 1 ? "上涨" : "下跌";
+    const bpText = `${prov.deltaBp >= 0 ? "+" : ""}${prov.deltaBp.toFixed(1)}bp`;
+    await this.store.recordEvent(
+      "info",
+      "provisional_advance",
+      `本地 60s-TWAP 预判第${prov.step}档${prov.won ? "命中" : "未命中"}（${dirText} ${bpText}，源 ${prov.sourceUsed}，剩 ${prov.remSec}s），已提前放行下轮（待官方 Chainlink 核验）`,
+      prov.slotT,
+      this.nowMs(),
+    );
+  }
+
   async tick(): Promise<void> {
     this.lastTickHeartbeatMs = this.nowMs();
     if (this.closed || this.phase !== "running" || this.paused) return;
-    const risk = this.reconciler.getRiskSummary();
-    if (risk.killSwitched) return;
+    const baseRisk = this.reconciler.getRiskSummary();
+    if (baseRisk.killSwitched) return;
 
     const ownerKey = this.owner ?? "paper-local";
-    const streakMeta = this.reconciler.getStreakMeta();
-    const ladder = this.reconciler.getLadderState();
+    const nowMs = this.nowMs();
+    const nowSec = Math.floor(nowMs / 1000);
+    const curSlotT = Math.floor(nowSec / 300) * 300;
+    const nextSlotT = curSlotT + 300;
+
+    // Pure in-memory (<0.05ms, 0 REST, 0 DB) provisional 60s-TWAP overlay for consecutive slots.
+    const effPre = this.resolveEffectiveHotState(nowMs, nextSlotT);
 
     const pre = await this.execution.tryExecutePreOpen({
       owner: ownerKey,
       paused: this.paused,
       config: this.config,
-      ladder,
-      risk,
-      streakMeta,
+      ladder: effPre.ladder,
+      risk: effPre.risk,
+      streakMeta: effPre.streak,
       clob: this.clob,
     });
     if (pre) {
+      await this.persistProvisionalDecision(effPre.provisionalDecision);
       await this.reconciler.refreshLadderCache(
         this.config.executionMode,
         this.config,
@@ -300,16 +355,18 @@ export class LiveEngineController {
     }
 
     if (this.config.signalEngine === "lowstreak-20d") {
+      const effShield = this.resolveEffectiveHotState(nowMs, curSlotT);
       const shield = await this.execution.tryExecuteLowStreakShield({
         owner: ownerKey,
         paused: this.paused,
         config: this.config,
-        ladder,
-        risk,
-        streakMeta,
+        ladder: effShield.ladder,
+        risk: effShield.risk,
+        streakMeta: effShield.streak,
         clob: this.clob,
       });
       if (shield) {
+        await this.persistProvisionalDecision(effShield.provisionalDecision);
         await this.reconciler.refreshLadderCache(
           this.config.executionMode,
           this.config,
@@ -456,12 +513,24 @@ export class LiveEngineController {
       this.config.maxBookAgeMs,
     );
     const bookSnap = this.bookCache.getMarketSnapshot(nextSlotT, nowMs);
-    const risk = this.reconciler.getRiskSummary();
-    const streak = this.reconciler.getStreakMeta();
-    const ladder = await this.reconciler.refreshLadderCache(
+    const baseLadder = await this.reconciler.refreshLadderCache(
       this.config.executionMode,
       this.config,
     );
+    const eff = resolveProvisionalOverlay({
+      nowMs,
+      evalSlotT: nextSlotT,
+      config: this.config,
+      baseLadder,
+      baseStreak: this.reconciler.getStreakMeta(),
+      baseRisk: this.reconciler.getRiskSummary(),
+      pendingAnchor: this.reconciler.getPendingAnchor(),
+      recentOutcomes: this.reconciler.getRecentOutcomes(),
+      signalHub: this.signalHub,
+    });
+    const risk = eff.risk;
+    const streak = eff.streak;
+    const ladder = eff.ladder;
     const { prediction } = this.predictor.evaluateNextSlot(
       nowMs,
       this.config,
@@ -582,7 +651,7 @@ export class LiveEngineController {
         await this.store.recordEvent(
           "info",
           "configure",
-          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · 引擎 ${next.signalEngine} · ${next.preset} · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
+          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · 引擎 ${next.signalEngine} · ${next.preset} · 连续结算 ${next.provisionalSettlementMode}(${next.provisionalGuardBp}bp) · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
           null,
           this.nowMs(),
         );

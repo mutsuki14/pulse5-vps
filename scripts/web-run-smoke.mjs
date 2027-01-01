@@ -194,7 +194,8 @@ try {
     ),
   );
   for (const expected of [
-    "Live Engine v3.2.0",
+    "Live Engine v3.3.0",
+    "连续轮次结算判定",
     "信号引擎选择",
     "LowStreak-20D",
     "TianjinTRNG",
@@ -202,8 +203,8 @@ try {
     "八档本金设置",
     "第 8 档",
     "v3-cycle-after-eight",
-    "<th>引擎</th>",
-    "<th>档位</th>",
+    "<th scope=\"col\">引擎</th>",
+    "<th scope=\"col\">档位</th>",
     "热路径 0 阻塞 REST",
     "T-2s",
     "58/60s (96.7%)",

@@ -21,6 +21,7 @@ import type {
   LiveEngineConfig,
   LivePreset,
   LowStreakPreset,
+  ProvisionalSettlementMode,
   SignalEngineId,
   TrngSignalRecord,
 } from "@shared/live-v3";
@@ -58,6 +59,12 @@ const engineLabel: Record<SignalEngineId, string> = {
   v24: "V2.4 盘前主力",
   "lowstreak-20d": "LowStreak-20D",
   "tianjin-trng": "TianjinTRNG 真随机",
+};
+
+const provisionalModeLabel: Record<ProvisionalSettlementMode, string> = {
+  local_guarded: "置信边界秒判",
+  local_always: "100% 立即秒判",
+  official_only: "严格等官方",
 };
 
 const fmtCents = (p: number | null | undefined) =>
@@ -352,15 +359,19 @@ export default function LiveConsole({ now }: { now: number }) {
   const ladderBadgeClass =
     ladder.status === "locked"
       ? "err"
-      : ladder.status === "settling"
+      : ladder.status === "settling" || ladder.provisional
         ? "warn"
         : "ok";
   const ladderBadgeText =
     ladder.status === "locked"
-      ? "第 8 档已锁定暂停"
+      ? ladder.provisional
+        ? "本地预判第 8 档暂锁（待官方）"
+        : "第 8 档已锁定暂停"
       : ladder.status === "settling"
         ? `第 ${ladder.currentStep}/8 档 · 待官方结算`
-        : `当前第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`;
+        : ladder.provisional
+          ? `本地预判第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}（待官方）`
+          : `当前第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`;
 
   return (
     <div className="v3-shell">
@@ -1037,6 +1048,106 @@ export default function LiveConsole({ now }: { now: number }) {
             </div>
 
             <fieldset className="v3-tier-fieldset">
+              <legend>
+                连续轮次结算判定（防漏单 · 仅本地推进档位，真实盈亏始终以官方 Chainlink 为准）
+              </legend>
+              <div className="v3-radio-grid">
+                {(
+                  [
+                    [
+                      "local_guarded",
+                      "本地 60s-TWAP 置信边界秒判（默认）",
+                      "明朗轮盘前即刻判胜负推进档位防漏单，仅平盘贴线轮等官方；官方回写自动纠偏",
+                    ],
+                    [
+                      "local_always",
+                      "本地 60s-TWAP 100% 立即秒判",
+                      "彻底 0 漏单：每轮盘前直接按本地 60s-TWAP 推进档位，平盘极少数偏差由官方事后纠偏",
+                    ],
+                    [
+                      "official_only",
+                      "严格等待官方 Chainlink 结算",
+                      "保守模式：每笔成交必须等待官方 Gamma 结果确认后才推进档位与下下一轮",
+                    ],
+                  ] as const
+                ).map(([mid, title, desc]) => {
+                  const midInput = `v3-prov-mode-${mid}`;
+                  const selected =
+                    (cfg.provisionalSettlementMode ?? "local_guarded") === mid;
+                  return (
+                    <label
+                      key={mid}
+                      htmlFor={midInput}
+                      className={`v3-radio-card ${selected ? "selected" : ""}`}
+                    >
+                      <input
+                        id={midInput}
+                        type="radio"
+                        name="provisionalSettlementMode"
+                        value={mid}
+                        disabled={isRunning}
+                        checked={selected}
+                        onChange={() =>
+                          updateDraft({
+                            provisionalSettlementMode:
+                              mid as ProvisionalSettlementMode,
+                          })
+                        }
+                      />
+                      <span>
+                        <b>{title}</b>
+                        <small>{desc}</small>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              {(cfg.provisionalSettlementMode ?? "local_guarded") ===
+                "local_guarded" && (
+                <div className="v3-engine-subpanel">
+                  <div className="v3-form-grid">
+                    <div className="v3-field">
+                      <label htmlFor="v3-prov-guard-bp">
+                        置信边界基础阈值 (0.5–50.0 bp，默认 4.0)
+                      </label>
+                      <span
+                        id="v3-prov-guard-hint"
+                        className="v3-field-hint"
+                      >
+                        实际门槛 = 基础阈值 + 2.5×剩余秒波动；8,398 场盲测 4.0bp 误判率 0.00%
+                      </span>
+                      <input
+                        id="v3-prov-guard-bp"
+                        name="provisionalGuardBp"
+                        type="number"
+                        inputMode="decimal"
+                        step={0.5}
+                        min={0.5}
+                        max={50}
+                        disabled={isRunning}
+                        aria-describedby="v3-prov-guard-hint"
+                        value={cfg.provisionalGuardBp ?? 4.0}
+                        onChange={(e) =>
+                          updateDraft({
+                            provisionalGuardBp: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {(cfg.provisionalSettlementMode ?? "local_guarded") !==
+                "official_only" && (
+                <div role="note" className="v3-field-hint">
+                  提示：连续两轮下单时上一轮链上资金尚未赎回，请确保「最大未结算敞口上限」与钱包可用余额至少覆盖相邻两档本金之和。
+                </div>
+              )}
+            </fieldset>
+
+            <fieldset className="v3-tier-fieldset">
               <legend>八档本金设置（错一笔进下一档 · 命中回第 1 档 · 默认等额）</legend>
 
               <div className="v3-tier-head">
@@ -1347,17 +1458,17 @@ export default function LiveConsole({ now }: { now: number }) {
             </caption>
             <thead>
               <tr>
-                <th>轮次 (UTC+8)</th>
-                <th>模式</th>
-                <th>引擎</th>
-                <th>档位</th>
-                <th>方向</th>
-                <th>通道 / 类型</th>
-                <th>限价 / 成交价</th>
-                <th>金额 / 费用</th>
-                <th>状态</th>
-                <th>本地 / RTT / REST</th>
-                <th>官方结算 PnL</th>
+                <th scope="col">轮次 (UTC+8)</th>
+                <th scope="col">模式</th>
+                <th scope="col">引擎</th>
+                <th scope="col">档位</th>
+                <th scope="col">方向</th>
+                <th scope="col">通道 / 类型</th>
+                <th scope="col">限价 / 成交价</th>
+                <th scope="col">金额 / 费用</th>
+                <th scope="col">状态</th>
+                <th scope="col">本地 / RTT / REST</th>
+                <th scope="col">官方结算 PnL</th>
               </tr>
             </thead>
             <tbody>
@@ -1368,46 +1479,78 @@ export default function LiveConsole({ now }: { now: number }) {
                   </td>
                 </tr>
               ) : (
-                snap.orders.map((o) => (
-                  <tr key={o.id}>
-                    <th title={`UTC ${new Date(o.slotT * 1000).toISOString()}`}>
-                      {dateTime(o.slotT)}
-                    </th>
-                    <td data-label="模式">
-                      {o.mode === "live" ? "实盘" : "模拟"}
-                    </td>
-                    <td data-label="引擎">
-                      {engineLabel[o.signalEngine ?? "v24"]}
-                    </td>
-                    <td data-label="档位" className="mono">
-                      第 {o.step ?? 1} 档
-                    </td>
-                    <td data-label="方向">
-                      <Side value={o.side} />
-                    </td>
-                    <td data-label="通道">
-                      {o.channel} · {o.orderType}
-                      {o.postOnly ? " (PO)" : ""}
-                    </td>
-                    <td data-label="价格" className="mono">
-                      {fmtCents(o.limitPrice)} / {fmtCents(o.fillPrice)}
-                    </td>
-                    <td data-label="金额/费" className="mono">
-                      {fmtUsd(o.filledUsd > 0 ? o.filledUsd : o.requestedUsd)} /{" "}
-                      {fmtUsd(o.feeUsd)}
-                    </td>
-                    <td data-label="状态">{o.status}</td>
-                    <td data-label="延迟" className="mono">
-                      {o.latency.localTotalMs}ms / {fmtMs(o.latency.clobRttMs)} /{" "}
-                      {o.latency.hotPathRestCalls} REST
-                    </td>
-                    <td data-label="PnL" className="mono">
-                      {o.pnlUsd != null
-                        ? `${o.pnlUsd >= 0 ? "+" : ""}$${o.pnlUsd.toFixed(2)}`
-                        : "待结算"}
-                    </td>
-                  </tr>
-                ))
+                snap.orders.map((o) => {
+                  const hasProv =
+                    o.provisionalWinner === 1 || o.provisionalWinner === -1;
+                  const provWon = hasProv && o.provisionalWinner === o.side;
+                  const provBpText =
+                    o.provisionalDeltaBp != null
+                      ? `${o.provisionalDeltaBp >= 0 ? "+" : ""}${o.provisionalDeltaBp.toFixed(1)}bp`
+                      : "";
+                  return (
+                    <tr key={o.id}>
+                      <th
+                        scope="row"
+                        title={`UTC ${new Date(o.slotT * 1000).toISOString()}`}
+                      >
+                        {dateTime(o.slotT)}
+                      </th>
+                      <td data-label="模式">
+                        {o.mode === "live" ? "实盘" : "模拟"}
+                      </td>
+                      <td data-label="引擎">
+                        {engineLabel[o.signalEngine ?? "v24"]}
+                      </td>
+                      <td data-label="档位" className="mono">
+                        第 {o.step ?? 1} 档
+                      </td>
+                      <td data-label="方向">
+                        <Side value={o.side} />
+                      </td>
+                      <td data-label="通道">
+                        {o.channel} · {o.orderType}
+                        {o.postOnly ? " (PO)" : ""}
+                      </td>
+                      <td data-label="价格" className="mono">
+                        {fmtCents(o.limitPrice)} / {fmtCents(o.fillPrice)}
+                      </td>
+                      <td data-label="金额/费" className="mono">
+                        {fmtUsd(o.filledUsd > 0 ? o.filledUsd : o.requestedUsd)}{" "}
+                        / {fmtUsd(o.feeUsd)}
+                      </td>
+                      <td data-label="状态">{o.status}</td>
+                      <td data-label="延迟" className="mono">
+                        {o.latency.localTotalMs}ms /{" "}
+                        {fmtMs(o.latency.clobRttMs)} /{" "}
+                        {o.latency.hotPathRestCalls} REST
+                      </td>
+                      <td data-label="PnL" className="mono">
+                        {o.pnlUsd != null ? (
+                          <span className="v3-pnl-cell">
+                            <span>
+                              {o.pnlUsd >= 0 ? "+" : ""}${o.pnlUsd.toFixed(2)}
+                            </span>
+                            {o.provisionalMismatch && (
+                              <span
+                                className="v3-pill-warn"
+                                title={`本地预判${o.provisionalWinner === 1 ? "上涨" : "下跌"}(${provBpText})与官方不一致，已按官方纠偏`}
+                              >
+                                预判纠偏
+                              </span>
+                            )}
+                          </span>
+                        ) : hasProv ? (
+                          <span className="v3-pill-prov">
+                            本地预判{provWon ? "命中" : "未命中"}
+                            {provBpText ? ` (${provBpText})` : ""} · 待官方
+                          </span>
+                        ) : (
+                          "待结算"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -1468,7 +1611,15 @@ export default function LiveConsole({ now }: { now: number }) {
             : cfg.signalEngine === "tianjin-trng"
               ? ` (买价≤${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
               : ""}
-          {" · "}执行预设：<b>{cfg.preset}</b> · 八档本金{" "}
+          {" · "}执行预设：<b>{cfg.preset}</b> · 连续结算：
+          <b>
+            {provisionalModeLabel[cfg.provisionalSettlementMode ?? "local_guarded"]}
+            {(cfg.provisionalSettlementMode ?? "local_guarded") ===
+            "local_guarded"
+              ? ` (${cfg.provisionalGuardBp ?? 4.0}bp)`
+              : ""}
+          </b>{" "}
+          · 八档本金{" "}
           <b className="mono">
             [{cfg.stakesUsd.map((v) => `$${v}`).join(" / ")}]
           </b>

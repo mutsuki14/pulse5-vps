@@ -5,9 +5,14 @@ import type { TrngStatusSnapshot } from "./tianjin-trng";
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
 
-export const LIVE_ENGINE_VERSION = "3.2.0" as const;
+export const LIVE_ENGINE_VERSION = "3.3.0" as const;
 
 export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
+
+export type ProvisionalSettlementMode =
+  | "local_guarded"
+  | "local_always"
+  | "official_only";
 
 export const LADDER_STEPS = 8 as const;
 
@@ -34,6 +39,14 @@ export type LadderState = {
   lastSlotT: number | null;
   lastStep: LadderStep | null;
   lastOutcome: "win" | "loss" | "pending" | null;
+  /** True when the current step/status is provisionally advanced from local 60s-TWAP while awaiting official Chainlink. */
+  provisional?: boolean;
+  /** Signed local 60s-TWAP delta in bps used for the provisional evaluation (+ = UP, - = DOWN). */
+  provisionalDeltaBp?: number | null;
+  /** Effective confidence guard in bps (base + 2.5 * remStd) applied in `local_guarded` mode. */
+  provisionalGuardBp?: number | null;
+  /** Seconds remaining until official slot close when provisionally evaluated. */
+  provisionalRemainingSec?: number | null;
   reason: string;
 };
 
@@ -129,6 +142,10 @@ export type LiveEngineConfig = {
   maxClockDriftMs: number;
   /** Max allowed L2 WS book age in ms on the hot path (default 1500ms). */
   maxBookAgeMs: number;
+  /** Consecutive-slot provisional settlement mode using local 60s-TWAP to avoid missing back-to-back rounds. */
+  provisionalSettlementMode: ProvisionalSettlementMode;
+  /** Base confidence boundary in bps for `local_guarded` (0.5..50.0, default 4.0bp + 2.5*remStd). */
+  provisionalGuardBp: number;
 };
 
 export const DEFAULT_EIGHT_TIER_STAKES: EightTierStakes = [
@@ -164,6 +181,8 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   maxModelDivergence: 0.1,
   maxClockDriftMs: 100,
   maxBookAgeMs: 1500,
+  provisionalSettlementMode: "local_guarded",
+  provisionalGuardBp: 4.0,
 };
 
 export function clampLadderStep(step: number): LadderStep {
@@ -327,6 +346,14 @@ export function normalizeLiveConfig(
       clamp(merged.fokSweepCap, fokCap, 0.88, 0.74),
     ).toFixed(2),
   );
+  const provisionalSettlementMode: ProvisionalSettlementMode =
+    merged.provisionalSettlementMode === "local_always" ||
+    merged.provisionalSettlementMode === "official_only"
+      ? merged.provisionalSettlementMode
+      : "local_guarded";
+  const provisionalGuardBp = Number(
+    clamp(merged.provisionalGuardBp, 0.5, 50, 4.0).toFixed(1),
+  );
   const baseStakes: EightTierStakes =
     Array.isArray(base.stakesUsd) && base.stakesUsd.length === LADDER_STEPS
       ? (base.stakesUsd.map((v) =>
@@ -398,6 +425,8 @@ export function normalizeLiveConfig(
     ),
     maxClockDriftMs: Math.round(clamp(merged.maxClockDriftMs, 30, 500, 100)),
     maxBookAgeMs: Math.round(clamp(merged.maxBookAgeMs, 300, 8000, 1500)),
+    provisionalSettlementMode,
+    provisionalGuardBp,
   };
 }
 
@@ -567,6 +596,12 @@ export type LiveOrderRecord = {
   decisionReason: string;
   winner: Direction | null;
   pnlUsd: number | null;
+  /** Local 60s-TWAP provisional outcome recorded off hot path (NEVER substitutes for official winner/PnL). */
+  provisionalWinner?: Direction | null;
+  /** Signed local 60s-TWAP delta in bps at provisional decision time. */
+  provisionalDeltaBp?: number | null;
+  /** True once official Chainlink settlement disagrees with the recorded local provisional judgment. */
+  provisionalMismatch?: boolean;
   latency: LatencyBreakdownMs;
   createdAtMs: number;
   updatedAtMs: number;

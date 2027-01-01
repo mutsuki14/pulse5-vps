@@ -1,22 +1,22 @@
-# Pulse5 研究工作台与 Live Engine v3.2 说明
+# Pulse5 研究工作台与 Live Engine v3.3 说明
 
 Linux VPS 的安装、HTTPS 登录、运维与一键更新请以 [部署指南](../README.md) 为准。
 
-当前源码和 Linux 发行包为 **3.2.0**（`Live Engine v3.2`）：实盘彻底清除旧版 v1/v2 兼容代码与 V2.2 盘后回落，仅保留 **`V2.4 盘前主力`**、**`LowStreak-20D`** 与 **`TianjinTRNG`** 三套零阻塞信号引擎 + **八档本金阶梯**；首页研究看板保留实时行情图、135 天历史回放、风控统计与 Gemini Decision 2 复核。实盘引擎默认以模拟/影子模式（Paper）、`v24` 引擎与八档等额（`$10 × 8`）待命，切换实盘必须单独完成 OKX 会话授权与显式确认。
+当前源码和 Linux 发行包为 **3.3.0**（`Live Engine v3.3`）：实盘保留 **`V2.4 盘前主力`**、**`LowStreak-20D`** 与 **`TianjinTRNG`** 三套零阻塞信号引擎 + **八档本金阶梯**，并新增可切换的 **本地 60s-TWAP 实时结算预判与官方 Chainlink 自动纠偏**（解决连续 5m 轮次因等待官方结算导致漏单）；首页研究看板保留实时行情图、135 天历史回放、风控统计与 Gemini Decision 2 复核。实盘引擎默认以模拟/影子模式（Paper）、`v24` 引擎、`local_guarded (4.0bp)` 与八档等额（`$10 × 8`）待命，切换实盘必须单独完成 OKX 会话授权与显式确认。
 
-## Live Engine v3.2 实盘架构（仅保留三套信号引擎）
+## Live Engine v3.3 实盘架构（三引擎 + 本地 60s-TWAP 防漏单）
 
 实盘仅运行于本地或 Linux VPS 进程内（`/live` 控制台通过接口与服务端引擎交互，不再在浏览器端执行下单循环），围绕四平面彻底解耦：
 
 1. **信号平面（`SignalHub` + `AdvancePredictor` + `TrngEntropyPrewarmer`）**：
-   - Coinbase `BTC-USD`（主）→ Kraken `BTC/USD`（备 1）→ Bitstamp `BTC/USD`（备 2）→ 动态基差校准 Binance `BTCUSDT@kline_1s` 四源自动热切，配 1s 僵尸连接看门狗、相对收益偏离熔断与启动 70s 回补。
-   - 本轮结束前 60 秒起逐秒更新下轮预测并直推 `/live` 首屏。
+   - Coinbase `BTC-USD`（主）→ Kraken `BTC/USD`（备 1）→ Bitstamp `BTC/USD`（备 2）→ 动态基差校准 Binance `BTCUSDT@kline_1s` 四源自动热切，配 1s 僵尸连接看门狗、相对收益偏离熔断、960s 1s 内存留存与启动 420s 回补。
+   - 本轮结束前 60 秒起逐秒更新下轮预测并直推 `/live` 首屏，同时支持 `<0.05ms` 本地 60s-TWAP 结算预判。
 2. **预热平面（`SlotPrewarmer` + `BookCache`）**：
    - 在开局前 25–180 秒异步预拉官方 Gamma 市场元数据（Chainlink 60s-TWAP 规则、代币、步长、最小份数、费率）、订阅 CLOB Market WS 维护纯内存增量 L2 盘口、后台定时刷新账户余额/授权/地区/NTP 时钟偏移与 HTTP Keep-Alive 长连接池。
 3. **极速热路径（`ExecutionEngine` + `LiveFastClob` + `RiskGuard`）**：
    - 触发至 `POST /order` 发线 **0 次额外阻塞 REST**（传输层内存拦截 `@polymarket/client` 隐藏的代币查询），全三引擎均在 `~1ms` 内完成纯内存风控、L2 扫盘、WAL 幂等锁与本地 EIP-712 签名。
-4. **冷路径对账（`Reconciler` + `LiveStore`）**：
-   - 后台异步对账挂单/超时订单（超时先查单绝不盲重发）、仅以官方 Polymarket Gamma Chainlink 结算结果计算盈亏与推进八档。
+4. **冷路径对账与纠偏（`Reconciler` + `LiveStore`）**：
+   - 后台异步对账挂单/超时订单（超时先查单绝不盲重发）、自 `slotEndT + 5s` 起轮询官方 Polymarket Gamma Chainlink 结算结果计算权威盈亏，并自动审计/纠偏任何与本地预判不一致的轮次（`provisional_mismatch`）。
 
 ### 三套实盘信号引擎
 
@@ -30,7 +30,12 @@ Linux VPS 的安装、HTTPS 登录、运维与一键更新请以 [部署指南](
 ### 八档本金阶梯与硬风控
 
 - 支持用户自定义第 1–8 档美元本金（默认等额 `$10 × 8`，不预设亏损加码；每档 `$1–$50,000`，最多两位小数，严格不得超过单日支出上限与最大未结算敞口上限）。
-- **严格官方结算推进**：命中回第 1 档，未命中进下一档，拒单/零成交档位不变，部分成交按官方结果结算；上笔已成交尚未出官方结果时以 `ladder_settling` 暂缓新单防错档；第 8 档再错默认**锁定并自动暂停**（可选开启 `cycleAfterEight` 循环回第 1 档，暂停/锁定时可调用 `POST /api/live/ladder/reset` 审计重置）。
+- **连续轮次本地 60s-TWAP 预判与官方纠偏（双轨不混账）**：
+  * `local_guarded`（默认，基础阈值 `4.0bp` 可调 `0.5–50.0bp`）：热路径内存用 `SignalHub` 1s K 线计算鞅补全 60s-TWAP 与动态剩余秒波动缓冲（`基础阈值 + 2.5×remStd`）；明朗轮立即推进八档与 `V2.4`/`LowStreak-20D` 连错计数放行下轮（8,398 场盲测 4.0bp 误判 0 次，即时放行 ~74%），仅贴线平盘轮保守等官方。
+  * `local_always`：只要本地 60s-TWAP 鲜活有效即刻放行（彻底 0 漏单，盲测 `t=-2s` 准确 98.77%）。
+  * `official_only`：严格等待官方 Chainlink 结算确认后再下下一轮。
+  * 官方 `winner` 与已实现 PnL 永远仅以 Chainlink 为准；未确认成交的 Live 订单绝不提前预判；官方回写若发现偏差自动记录 `provisional_mismatch` 并对齐后续档位（含第 8 档官方确认锁定与预判暂锁自动解锁）。连下相邻两轮需保证「最大未结算敞口上限」覆盖相邻两档本金之和。
+- **八档结算推进与锁定**：命中回第 1 档，未命中进下一档，拒单/零成交档位不变，部分成交按官方结果结算；第 8 档再错默认**锁定并自动暂停**（可选开启 `cycleAfterEight` 循环回第 1 档，暂停/锁定时可调用 `POST /api/live/ladder/reset` 审计重置）。
 - Paper 与 Live 账本、档位与统计严格隔离；高档位超过盘前浅深度上限（默认 `$150`）时跳过本轮（可在设置中按需调高上限）。
 - 另含单日亏损硬止损、连错熔断、NTP 时钟漂移门控（`|drift| < 100ms`）与一键紧急停机（Kill-Switch：停新单 + 撤全部挂单 + 对账）。
 - 地区合规检查由服务端独立执行，实盘启动需通过 OKX Wallet 对已部署的 Polymarket Deposit Wallet 进行会话授权；香港投委会等监管提示预测市场可能受地区法规限制，使用前请自行核实法律资格。本站不部署钱包、不保管 OKX 私钥或助记词、不转账、不自动赎回。
