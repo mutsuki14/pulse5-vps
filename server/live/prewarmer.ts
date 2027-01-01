@@ -301,7 +301,7 @@ export async function fetchPublicMarketSnapshot(
 export class SlotPrewarmer {
   private readonly slots = new Map<number, PrewarmedSlotContext>();
   private readonly inflight = new Set<number>();
-  private readonly maxClockDriftMs: number;
+  private maxClockDriftMs: number;
   private readonly nowMs: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly onSlotMetaWarmed?: (meta: SlotTokenMeta) => void;
@@ -348,6 +348,17 @@ export class SlotPrewarmer {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.fetchFn = options.fetchImpl ?? globalThis.fetch;
     this.onSlotMetaWarmed = options.onSlotMetaWarmed;
+  }
+
+  setMaxClockDriftMs(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    this.maxClockDriftMs = Math.round(Math.min(500, Math.max(30, ms)));
+    if (this.clockState.driftMs !== null) {
+      this.clockState = {
+        ...this.clockState,
+        synced: Math.abs(this.clockState.driftMs) < this.maxClockDriftMs,
+      };
+    }
   }
 
   setAccountRefresher(

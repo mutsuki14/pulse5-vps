@@ -203,6 +203,38 @@ function percentile(sorted: number[], p: number): number | null {
   return Number(sorted[idx].toFixed(2));
 }
 
+export type ManualLadderOverride = {
+  step: LadderStep;
+  setAtMs: number;
+  anchorOrderId: string | null;
+  anchorSlotT: number | null;
+};
+
+function manualOverrideKey(mode: ExecutionMode): string {
+  return `ladder_override:${mode}`;
+}
+
+function isManualOverrideActive(
+  ov: ManualLadderOverride | null,
+  latestRow:
+    | { id: string; slot_t: number; created_at_ms: number }
+    | undefined,
+): boolean {
+  if (!ov) return false;
+  if (!latestRow) return true;
+  if (ov.anchorOrderId !== null && latestRow.id === ov.anchorOrderId) {
+    return true;
+  }
+  if (
+    ov.anchorOrderId !== null &&
+    latestRow.created_at_ms <= ov.setAtMs &&
+    (ov.anchorSlotT === null || latestRow.slot_t <= ov.anchorSlotT)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export class LiveStore {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -427,38 +459,43 @@ export class LiveStore {
   }
 
   /**
-   * Returns the latest order row for `mode` if it is currently unsettled & not manually reset
+   * Returns the latest order row for `mode` if it is currently unsettled & not manually reset/overridden
    * (cached in memory by Reconciler so hot-path provisional 60s-TWAP evaluation makes 0 DB reads).
    */
   async getLatestPendingAnchor(
     mode: ExecutionMode,
   ): Promise<PendingAnchorOrder | null> {
     await this.init();
-    const row = await this.db
-      .prepare(
-        `SELECT id, slot_t, slot_end_t, side, step, status, filled_shares, filled_usd,
-                winner, provisional_winner, provisional_delta_bp, reset_at_ms
-         FROM live_v3_orders
-         WHERE mode=?
-         ORDER BY slot_t DESC, created_at_ms DESC
-         LIMIT 1`,
-      )
-      .bind(mode)
-      .first<{
-        id: string;
-        slot_t: number;
-        slot_end_t: number;
-        side: Direction;
-        step: number;
-        status: OrderExecutionStatus;
-        filled_shares: number;
-        filled_usd: number;
-        winner: Direction | null;
-        provisional_winner: Direction | null;
-        provisional_delta_bp: number | null;
-        reset_at_ms: number | null;
-      }>();
+    const [row, ov] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT id, slot_t, slot_end_t, side, step, status, filled_shares, filled_usd,
+                  winner, provisional_winner, provisional_delta_bp, reset_at_ms, created_at_ms
+           FROM live_v3_orders
+           WHERE mode=?
+           ORDER BY slot_t DESC, created_at_ms DESC
+           LIMIT 1`,
+        )
+        .bind(mode)
+        .first<{
+          id: string;
+          slot_t: number;
+          slot_end_t: number;
+          side: Direction;
+          step: number;
+          status: OrderExecutionStatus;
+          filled_shares: number;
+          filled_usd: number;
+          winner: Direction | null;
+          provisional_winner: Direction | null;
+          provisional_delta_bp: number | null;
+          reset_at_ms: number | null;
+          created_at_ms: number;
+        }>(),
+      this.getManualLadderOverride(mode),
+    ]);
     if (!row) return null;
+    if (isManualOverrideActive(ov, row)) return null;
     if (row.reset_at_ms !== null && row.reset_at_ms !== undefined) return null;
     if (isCleanNonFill(row)) return null;
     if (row.winner === 1 || row.winner === -1) return null;
@@ -531,8 +568,123 @@ export class LiveStore {
     return outcomes;
   }
 
+  async getManualLadderOverride(
+    mode: ExecutionMode,
+  ): Promise<ManualLadderOverride | null> {
+    await this.init();
+    const rec = await this.db
+      .prepare("SELECT value FROM live_v3_meta WHERE key=?")
+      .bind(manualOverrideKey(mode))
+      .first<{ value: string }>();
+    if (!rec?.value) return null;
+    try {
+      const parsed = JSON.parse(rec.value) as Partial<ManualLadderOverride>;
+      if (
+        typeof parsed.step !== "number" ||
+        !Number.isInteger(parsed.step) ||
+        parsed.step < 1 ||
+        parsed.step > 8 ||
+        typeof parsed.setAtMs !== "number" ||
+        !Number.isFinite(parsed.setAtMs)
+      ) {
+        return null;
+      }
+      return {
+        step: parsed.step as LadderStep,
+        setAtMs: parsed.setAtMs,
+        anchorOrderId:
+          typeof parsed.anchorOrderId === "string" ? parsed.anchorOrderId : null,
+        anchorSlotT:
+          typeof parsed.anchorSlotT === "number" &&
+          Number.isFinite(parsed.anchorSlotT)
+            ? parsed.anchorSlotT
+            : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Manually pins the active ladder step (1..8) for `mode` (Paper & Live strictly isolated).
+   * Anchors to the latest existing order so later official settlement of pre-override orders
+   * still records authoritative PnL without clobbering the user's chosen step.
+   */
+  async setManualLadderStep(
+    mode: ExecutionMode,
+    step: LadderStep,
+    nowMs = Date.now(),
+  ): Promise<{
+    ok: true;
+    step: LadderStep;
+    previousOrderId: string | null;
+    hadPendingOrder: boolean;
+    reason: string;
+  }> {
+    await this.init();
+    const pinned = clampLadderStep(step);
+    const row = await this.db
+      .prepare(
+        `SELECT id, slot_t, status, filled_shares, filled_usd, winner, reset_at_ms
+         FROM live_v3_orders
+         WHERE mode=?
+         ORDER BY slot_t DESC, created_at_ms DESC
+         LIMIT 1`,
+      )
+      .bind(mode)
+      .first<{
+        id: string;
+        slot_t: number;
+        status: OrderExecutionStatus;
+        filled_shares: number;
+        filled_usd: number;
+        winner: Direction | null;
+        reset_at_ms: number | null;
+      }>();
+
+    const hadPendingOrder =
+      !!row &&
+      row.reset_at_ms === null &&
+      !isCleanNonFill(row) &&
+      row.winner === null;
+
+    const override: ManualLadderOverride = {
+      step: pinned,
+      setAtMs: nowMs,
+      anchorOrderId: row?.id ?? null,
+      anchorSlotT: row?.slot_t ?? null,
+    };
+    await this.db
+      .prepare(
+        `INSERT INTO live_v3_meta (key, value, updated_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at_ms=excluded.updated_at_ms`,
+      )
+      .bind(manualOverrideKey(mode), JSON.stringify(override), nowMs)
+      .run();
+
+    return {
+      ok: true,
+      step: pinned,
+      previousOrderId: row?.id ?? null,
+      hadPendingOrder,
+      reason: hadPendingOrder
+        ? `已手动指定第 ${pinned} 档（旧未结算单仍按官方对账，不会冲刷当前档位）`
+        : `已手动指定第 ${pinned} 档`,
+    };
+  }
+
+  async clearManualLadderOverride(mode: ExecutionMode): Promise<void> {
+    await this.init();
+    await this.db
+      .prepare("DELETE FROM live_v3_meta WHERE key=?")
+      .bind(manualOverrideKey(mode))
+      .run();
+  }
+
   /**
    * Computes deterministic authoritative 8-tier ladder state for `mode` (Paper and Live strictly isolated).
+   * - Active manual tier pin (`ladder_override:<mode>`): returns `ready` at pinned step until a newer order is placed.
    * - Clean non-fill (rejected/aborted/canceled with 0 fill): keeps exact same `step`.
    * - Any pending/filled/partial/unknown order without official Chainlink winner: `settling`.
    * - Official win: resets to Step 1.
@@ -544,40 +696,63 @@ export class LiveStore {
     config: Pick<LiveEngineConfig, "stakesUsd" | "stakeUsd" | "cycleAfterEight">,
   ): Promise<LadderState> {
     await this.init();
-    const { results: rows } = await this.db
-      .prepare(
-        `SELECT id, slot_t, side, step, status, filled_shares, filled_usd, winner,
-                provisional_mismatch, reset_at_ms
-         FROM live_v3_orders
-         WHERE mode=?
-         ORDER BY slot_t DESC, created_at_ms DESC
-         LIMIT 16`,
-      )
-      .bind(mode)
-      .all<{
-        id: string;
-        slot_t: number;
-        side: Direction;
-        step: number;
-        status: OrderExecutionStatus;
-        filled_shares: number;
-        filled_usd: number;
-        winner: Direction | null;
-        provisional_mismatch: number;
-        reset_at_ms: number | null;
-      }>();
+    const [{ results: rows }, ov] = await Promise.all([
+      this.db
+        .prepare(
+          `SELECT id, slot_t, side, step, status, filled_shares, filled_usd, winner,
+                  provisional_mismatch, reset_at_ms, created_at_ms
+           FROM live_v3_orders
+           WHERE mode=?
+           ORDER BY slot_t DESC, created_at_ms DESC
+           LIMIT 16`,
+        )
+        .bind(mode)
+        .all<{
+          id: string;
+          slot_t: number;
+          side: Direction;
+          step: number;
+          status: OrderExecutionStatus;
+          filled_shares: number;
+          filled_usd: number;
+          winner: Direction | null;
+          provisional_mismatch: number;
+          reset_at_ms: number | null;
+          created_at_ms: number;
+        }>(),
+      this.getManualLadderOverride(mode),
+    ]);
 
     const row = rows[0];
-    if (!row) return defaultLadderState(config);
-    const step = clampLadderStep(row.step ?? 1);
-    const outcome: LadderState["lastOutcome"] =
-      row.winner === 1 || row.winner === -1
+    const outcome: LadderState["lastOutcome"] = !row
+      ? null
+      : row.winner === 1 || row.winner === -1
         ? row.winner === row.side
           ? "win"
           : "loss"
         : isCleanNonFill(row)
           ? null
           : "pending";
+
+    if (isManualOverrideActive(ov, row)) {
+      const pinned = ov!.step;
+      const stake = stakeForStep(config, pinned);
+      return {
+        status: "ready",
+        currentStep: pinned,
+        currentStakeUsd: stake,
+        lastOrderId: row?.id ?? null,
+        lastSlotT: row?.slot_t ?? null,
+        lastStep: row ? clampLadderStep(row.step ?? 1) : null,
+        lastOutcome: outcome,
+        manualOverride: true,
+        manualOverrideAtMs: ov!.setAtMs,
+        reason: `已手动指定第 ${pinned} 档 · $${stake.toFixed(2)}`,
+      };
+    }
+
+    if (!row) return defaultLadderState(config);
+    const step = clampLadderStep(row.step ?? 1);
 
     if (row.reset_at_ms !== null && row.reset_at_ms !== undefined) {
       return {
@@ -636,6 +811,13 @@ export class LiveStore {
     let boundaryWin: (typeof rows)[number] | null = null;
     for (const r of rows) {
       if (isCleanNonFill(r)) continue;
+      if (
+        ov &&
+        (r.id === ov.anchorOrderId ||
+          (r.id !== row.id && r.created_at_ms <= ov.setAtMs))
+      ) {
+        break;
+      }
       if (r.id !== row.id && r.reset_at_ms !== null && r.reset_at_ms !== undefined) {
         break;
       }
@@ -731,6 +913,7 @@ export class LiveStore {
       }>();
 
     if (!row) {
+      await this.clearManualLadderOverride(mode);
       return { ok: true, reason: "当前已在第 1 档", previousOrderId: null };
     }
     if (row.reset_at_ms === null && !isCleanNonFill(row) && row.winner === null) {
@@ -740,6 +923,7 @@ export class LiveStore {
         previousOrderId: row.id,
       };
     }
+    await this.clearManualLadderOverride(mode);
     await this.db
       .prepare(
         "UPDATE live_v3_orders SET reset_at_ms=?, updated_at_ms=? WHERE id=?",

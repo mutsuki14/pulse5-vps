@@ -234,3 +234,38 @@ test("external links reach the sign-in page without disclosing any private conte
   assert.match(await login.text(), /登录私人工作台/);
   assert.equal((await get("/api/health", headers)).status, 403);
 });
+
+test("POST /api/live/ladder/step forwards authenticated step overrides to background controller", async () => {
+  const { env, get, start, DB } = fixture();
+  let forwarded = null;
+  env.BACKGROUND = {
+    healthy: true,
+    active: true,
+    async handle(cmd) {
+      forwarded = cmd;
+      return Response.json({ ok: true, step: cmd.step });
+    },
+  };
+  const cookie = await start();
+  const headers = {
+    origin,
+    cookie,
+    "content-type": "application/json",
+    "x-pulse5": "1",
+  };
+  const res = await get(
+    "/api/live/ladder/step",
+    headers,
+    "POST",
+    JSON.stringify({ step: 4 }),
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(forwarded, {
+    op: "set_ladder_step",
+    step: 4,
+    confirmed: true,
+  });
+  const bad = await get("/api/live/ladder/step", headers, "POST", "not-json");
+  assert.equal(bad.status, 400);
+  DB.close();
+});

@@ -194,8 +194,9 @@ try {
     ),
   );
   for (const expected of [
-    "Live Engine v3.3.0",
+    "Live Engine v3.4.0",
     "连续轮次结算判定",
+    "当前生效档位",
     "信号引擎选择",
     "LowStreak-20D",
     "TianjinTRNG",

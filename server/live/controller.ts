@@ -5,11 +5,15 @@ import type { Official } from "../../shared/pulse";
 import {
   DEFAULT_LIVE_CONFIG,
   LIVE_ENGINE_VERSION,
+  describeConfigChanges,
   normalizeLiveConfig,
+  validateLadderStep,
   validateStakesUsd,
   type EngineCommand,
   type EnginePhase,
   type EngineSnapshot,
+  type LadderState,
+  type LadderStep,
   type LiveEngineConfig,
 } from "../../shared/live-v3";
 import { BookCache } from "./book-cache";
@@ -408,6 +412,7 @@ export class LiveEngineController {
     if (raw.version === 3) {
       const r = raw as unknown as VaultRecord;
       this.config = normalizeLiveConfig(r.config);
+      this.prewarmer.setMaxClockDriftMs(this.config.maxClockDriftMs);
       this.owner = r.owner;
       this.wallet = r.wallet;
       this.sessionAddress = r.sessionAddress;
@@ -513,10 +518,7 @@ export class LiveEngineController {
       this.config.maxBookAgeMs,
     );
     const bookSnap = this.bookCache.getMarketSnapshot(nextSlotT, nowMs);
-    const baseLadder = await this.reconciler.refreshLadderCache(
-      this.config.executionMode,
-      this.config,
-    );
+    const baseLadder = await this.syncRuntimeCaches(false);
     const eff = resolveProvisionalOverlay({
       nowMs,
       evalSlotT: nextSlotT,
@@ -578,6 +580,58 @@ export class LiveEngineController {
     };
   }
 
+  private async syncRuntimeCaches(notifyLock = false): Promise<LadderState> {
+    this.prewarmer.setMaxClockDriftMs(this.config.maxClockDriftMs);
+    return this.reconciler.refreshLocalStateCache({
+      mode: this.config.executionMode,
+      config: this.config,
+      dailyLossLimitUsd: this.config.dailyLossLimitUsd,
+      maxConsecutiveLosses: this.config.maxConsecutiveLosses,
+      decaySlots: this.config.execStreakDecaySlots,
+      notifyLock,
+    });
+  }
+
+  private validateConfigMutation(
+    patch?: Partial<LiveEngineConfig>,
+    targetLadderStep?: unknown,
+  ):
+    | { ok: true; next: LiveEngineConfig }
+    | { ok: false; status: 400 | 409; error: string } {
+    if (targetLadderStep !== undefined) {
+      const stepErr = validateLadderStep(targetLadderStep);
+      if (stepErr) return { ok: false, status: 400, error: stepErr };
+    }
+    const rawDaily = patch?.dailySpendCapUsd ?? this.config.dailySpendCapUsd;
+    const rawExposure =
+      patch?.maxOpenExposureUsd ?? this.config.maxOpenExposureUsd;
+    if (patch?.stakesUsd !== undefined) {
+      const stakeErr = validateStakesUsd(patch.stakesUsd, rawDaily, rawExposure);
+      if (stakeErr) return { ok: false, status: 400, error: stakeErr };
+    }
+    const next = normalizeLiveConfig(patch, this.config);
+    const finalStakeErr = validateStakesUsd(
+      next.stakesUsd,
+      next.dailySpendCapUsd,
+      next.maxOpenExposureUsd,
+    );
+    if (finalStakeErr) return { ok: false, status: 400, error: finalStakeErr };
+    // Never allow silent flip to live (or resuming expired live) without active OKX authorized session.
+    if (
+      next.executionMode === "live" &&
+      (!this.clob ||
+        !this.validUntil ||
+        this.validUntil <= Math.floor(this.nowMs() / 1000) + 300)
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: "切换或保持实盘模式前必须具备有效的 OKX 会话授权",
+      };
+    }
+    return { ok: true, next };
+  }
+
   /**
    * HTTP JSON control endpoint (`/api/live/background` & `/api/live/engine`).
    */
@@ -608,50 +662,58 @@ export class LiveEngineController {
       case "configure": {
         if (this.phase === "running" && !this.paused) {
           return Response.json(
-            { error: "请先暂停引擎再修改策略与风控参数" },
+            { error: "自动交易运行中，请先点击「暂停并调整」再修改策略、档位与风控参数" },
             { status: 409 },
           );
         }
-        const rawDaily =
-          cmd.config?.dailySpendCapUsd ?? this.config.dailySpendCapUsd;
-        const rawExposure =
-          cmd.config?.maxOpenExposureUsd ?? this.config.maxOpenExposureUsd;
-        if (cmd.config?.stakesUsd !== undefined) {
-          const stakeErr = validateStakesUsd(
-            cmd.config.stakesUsd,
-            rawDaily,
-            rawExposure,
-          );
-          if (stakeErr) return Response.json({ error: stakeErr }, { status: 400 });
-        }
-        const next = normalizeLiveConfig(cmd.config, this.config);
-        const finalStakeErr = validateStakesUsd(
-          next.stakesUsd,
-          next.dailySpendCapUsd,
-          next.maxOpenExposureUsd,
+        const validated = this.validateConfigMutation(
+          cmd.config,
+          cmd.targetLadderStep,
         );
-        if (finalStakeErr) {
-          return Response.json({ error: finalStakeErr }, { status: 400 });
-        }
-        // Never allow silent flip to live without active authorized session.
-        if (
-          next.executionMode === "live" &&
-          (!this.clob ||
-            !this.validUntil ||
-            this.validUntil <= Math.floor(this.nowMs() / 1000) + 300)
-        ) {
+        if (!validated.ok) {
           return Response.json(
-            { error: "切换实盘模式前必须完成 OKX 会话授权" },
-            { status: 409 },
+            { error: validated.error },
+            { status: validated.status },
           );
         }
+        const prevConfig = this.config;
+        const prevLadder = await this.store.computeLadderState(
+          this.config.executionMode,
+          this.config,
+        );
+        const next = validated.next;
         this.config = next;
-        await this.reconciler.refreshLadderCache(next.executionMode, next);
+        let stepRes: Awaited<
+          ReturnType<LiveStore["setManualLadderStep"]>
+        > | null = null;
+        if (cmd.targetLadderStep !== undefined) {
+          stepRes = await this.store.setManualLadderStep(
+            next.executionMode,
+            cmd.targetLadderStep,
+            this.nowMs(),
+          );
+        }
+        const nextLadder = await this.syncRuntimeCaches(false);
         this.persistVault();
+        const diffs = describeConfigChanges(
+          prevConfig,
+          next,
+          prevLadder.currentStep,
+          nextLadder.currentStep,
+        );
+        if (stepRes) {
+          await this.store.recordEvent(
+            "warn",
+            "ladder_step_override",
+            `[${next.executionMode === "live" ? "实盘" : "模拟"}] 手动切换当前档位：第 ${prevLadder.currentStep} 档 → 第 ${nextLadder.currentStep} 档 ($${nextLadder.currentStakeUsd})${stepRes.hadPendingOrder ? " · 旧未结算单继续官方对账且不冲刷新档位" : ""}`,
+            null,
+            this.nowMs(),
+          );
+        }
         await this.store.recordEvent(
           "info",
           "configure",
-          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · 引擎 ${next.signalEngine} · ${next.preset} · 连续结算 ${next.provisionalSettlementMode}(${next.provisionalGuardBp}bp) · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s`,
+          `更新配置：${next.executionMode === "live" ? "实盘" : "模拟"} · 引擎 ${next.signalEngine} · ${next.preset} · 连续结算 ${next.provisionalSettlementMode}(${next.provisionalGuardBp}bp) · 当前第${nextLadder.currentStep}/8档 · 八档 [$${next.stakesUsd.join("/$")}] · 第8档${next.cycleAfterEight ? "循环" : "锁定"} · 提前 ${next.leadSec}s${diffs.length ? ` · 变更：${diffs.join(" / ")}` : ""}`,
           null,
           this.nowMs(),
         );
@@ -720,6 +782,10 @@ export class LiveEngineController {
             { status: 409 },
           );
         }
+        if (cmd.targetLadderStep !== undefined) {
+          const stepErr = validateLadderStep(cmd.targetLadderStep);
+          if (stepErr) return Response.json({ error: stepErr }, { status: 400 });
+        }
         const rawDaily =
           cmd.config?.dailySpendCapUsd ?? this.config.dailySpendCapUsd;
         const rawExposure =
@@ -744,18 +810,20 @@ export class LiveEngineController {
         if (finalStakeErr) {
           return Response.json({ error: finalStakeErr }, { status: 400 });
         }
-        const preLadder = await this.reconciler.refreshLadderCache(
-          nextCfg.executionMode,
-          nextCfg,
-        );
-        if (preLadder.status === "locked") {
-          return Response.json(
-            {
-              error:
-                "第 8 档已锁定，请先核对订单并手动重置回第 1 档后再启动",
-            },
-            { status: 409 },
+        if (cmd.targetLadderStep === undefined) {
+          const preLadder = await this.reconciler.refreshLadderCache(
+            nextCfg.executionMode,
+            nextCfg,
           );
+          if (preLadder.status === "locked") {
+            return Response.json(
+              {
+                error:
+                  "第 8 档已锁定，请先核对订单并指定新档位或重置回第 1 档后再启动",
+              },
+              { status: 409 },
+            );
+          }
         }
 
         if (nextCfg.executionMode === "live") {
@@ -821,10 +889,21 @@ export class LiveEngineController {
         }
 
         this.config = nextCfg;
-        const activeLadder = await this.reconciler.refreshLadderCache(
-          nextCfg.executionMode,
-          nextCfg,
-        );
+        if (cmd.targetLadderStep !== undefined) {
+          const stepRes = await this.store.setManualLadderStep(
+            nextCfg.executionMode,
+            cmd.targetLadderStep,
+            this.nowMs(),
+          );
+          await this.store.recordEvent(
+            "warn",
+            "ladder_step_override",
+            `[${nextCfg.executionMode === "live" ? "实盘" : "模拟"}] 启动前手动指定初始档位：第 ${stepRes.step} 档`,
+            null,
+            this.nowMs(),
+          );
+        }
+        const activeLadder = await this.syncRuntimeCaches(false);
         this.phase = "running";
         this.paused = false;
         this.startedAtMs = this.nowMs();
@@ -849,7 +928,8 @@ export class LiveEngineController {
         }
         this.paused = true;
         this.phase = "paused";
-        this.message = "已暂停新下单（正在撤销活动挂单，保留配置与会话）";
+        this.message =
+          "已进入暂停调整模式（自动交易会话保持在线，已撤活动挂单；可直接调整算法、预判、档位与全部设置后保存并恢复）";
         await this.execution.cancelAllActive(this.clob);
         this.persistVault();
         await this.store.recordEvent(
@@ -881,27 +961,155 @@ export class LiveEngineController {
             { status: 409 },
           );
         }
-        const ladderBeforeResume = await this.reconciler.refreshLadderCache(
-          this.config.executionMode,
-          this.config,
-        );
+        const ladderBeforeResume = await this.syncRuntimeCaches(false);
         if (ladderBeforeResume.status === "locked") {
           return Response.json(
             {
               error:
-                "第 8 档已锁定，请先核对订单并手动重置回第 1 档后再恢复",
+                "第 8 档已锁定，请先核对订单并指定新档位或重置回第 1 档后再恢复",
             },
             { status: 409 },
           );
         }
         this.paused = false;
         this.phase = "running";
-        this.message = `引擎已恢复运行（当前第 ${ladderBeforeResume.currentStep}/8 档 · $${ladderBeforeResume.currentStakeUsd}）`;
+        this.message = `引擎已恢复运行（${this.config.signalEngine} / ${this.config.preset} · 第 ${ladderBeforeResume.currentStep}/8 档 · $${ladderBeforeResume.currentStakeUsd}）`;
         this.persistVault();
         await this.store.recordEvent(
           "info",
           "resume",
           this.message,
+          null,
+          this.nowMs(),
+        );
+        return Response.json(await this.getSnapshot());
+      }
+
+      case "apply_and_resume": {
+        if (cmd.confirmed !== true || this.phase !== "paused") {
+          return Response.json(
+            { error: "仅在暂停调整状态下经显式确认后可保存并恢复" },
+            { status: 409 },
+          );
+        }
+        if (this.reconciler.getRiskSummary().killSwitched) {
+          return Response.json(
+            { error: "请先解除 Kill-Switch 紧急停机" },
+            { status: 409 },
+          );
+        }
+        const validated = this.validateConfigMutation(
+          cmd.config,
+          cmd.targetLadderStep,
+        );
+        if (!validated.ok) {
+          return Response.json(
+            { error: validated.error },
+            { status: validated.status },
+          );
+        }
+        const next = validated.next;
+        if (next.executionMode === "live" && !this.clob) {
+          return Response.json(
+            { error: "实盘会话未连接，请重新授权" },
+            { status: 409 },
+          );
+        }
+        // Pre-validate locked ladder state BEFORE mutating any config so failure is 100% atomic!
+        const prevLadder = await this.store.computeLadderState(
+          this.config.executionMode,
+          this.config,
+        );
+        if (cmd.targetLadderStep === undefined) {
+          const candidateLadder = await this.store.computeLadderState(
+            next.executionMode,
+            next,
+          );
+          if (candidateLadder.status === "locked") {
+            return Response.json(
+              {
+                error:
+                  "当前第 8 档已锁定，请先指定新的生效档位（如第 1 档）或重置后再保存并恢复",
+              },
+              { status: 409 },
+            );
+          }
+        }
+
+        const prevConfig = this.config;
+        this.config = next;
+        let stepRes: Awaited<
+          ReturnType<LiveStore["setManualLadderStep"]>
+        > | null = null;
+        if (cmd.targetLadderStep !== undefined) {
+          stepRes = await this.store.setManualLadderStep(
+            next.executionMode,
+            cmd.targetLadderStep,
+            this.nowMs(),
+          );
+        }
+        const activeLadder = await this.syncRuntimeCaches(false);
+        this.paused = false;
+        this.phase = "running";
+        const diffs = describeConfigChanges(
+          prevConfig,
+          next,
+          prevLadder.currentStep,
+          activeLadder.currentStep,
+        );
+        const modeLabel = next.executionMode === "live" ? "实盘" : "模拟";
+        this.message = `暂停调整已保存并恢复运行（${modeLabel} · ${next.signalEngine} / ${next.preset} · 第 ${activeLadder.currentStep}/8 档 $${activeLadder.currentStakeUsd}${diffs.length ? ` · 变更：${diffs.join(" / ")}` : ""}）`;
+        this.persistVault();
+        if (stepRes) {
+          await this.store.recordEvent(
+            "warn",
+            "ladder_step_override",
+            `[${modeLabel}] 暂停调整指定当前档位：第 ${prevLadder.currentStep} 档 → 第 ${activeLadder.currentStep} 档 ($${activeLadder.currentStakeUsd})${stepRes.hadPendingOrder ? " · 旧未结算单继续官方对账且不冲刷新档位" : ""}`,
+            null,
+            this.nowMs(),
+          );
+        }
+        await this.store.recordEvent(
+          "info",
+          "pause_adjust_apply",
+          this.message,
+          null,
+          this.nowMs(),
+        );
+        return Response.json(await this.getSnapshot());
+      }
+
+      case "set_ladder_step": {
+        if (cmd.confirmed !== true) {
+          return Response.json({ error: "切换当前档位须显式确认" }, { status: 409 });
+        }
+        if (this.phase === "running" && !this.paused) {
+          return Response.json(
+            { error: "自动交易运行中，请先点击「暂停并调整」再切换当前档位" },
+            { status: 409 },
+          );
+        }
+        const stepErr = validateLadderStep(cmd.step);
+        if (stepErr) {
+          return Response.json({ error: stepErr }, { status: 400 });
+        }
+        const prevLadder = await this.store.computeLadderState(
+          this.config.executionMode,
+          this.config,
+        );
+        const res = await this.store.setManualLadderStep(
+          this.config.executionMode,
+          cmd.step as LadderStep,
+          this.nowMs(),
+        );
+        const nextLadder = await this.syncRuntimeCaches(false);
+        const modeLabel =
+          this.config.executionMode === "live" ? "实盘" : "模拟";
+        this.message = `[${modeLabel}] 当前档位已切换为第 ${nextLadder.currentStep}/8 档 ($${nextLadder.currentStakeUsd})`;
+        await this.store.recordEvent(
+          "warn",
+          "ladder_step_override",
+          `[${modeLabel}] 手动切换当前档位：第 ${prevLadder.currentStep} 档 → 第 ${nextLadder.currentStep} 档 ($${nextLadder.currentStakeUsd})${res.hadPendingOrder ? " · 旧未结算单继续官方对账且不冲刷新档位" : ""}`,
           null,
           this.nowMs(),
         );
@@ -965,10 +1173,7 @@ export class LiveEngineController {
         if (!resetRes.ok) {
           return Response.json({ error: resetRes.reason }, { status: 409 });
         }
-        const nextLadder = await this.reconciler.refreshLadderCache(
-          this.config.executionMode,
-          this.config,
-        );
+        const nextLadder = await this.syncRuntimeCaches(false);
         const modeLabel =
           this.config.executionMode === "live" ? "实盘" : "模拟";
         this.message = `[${modeLabel}] 本金档位已手动重置回第 1 档 ($${nextLadder.currentStakeUsd})`;

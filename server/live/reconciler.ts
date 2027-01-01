@@ -143,6 +143,64 @@ export class Reconciler {
     return { ...ladder };
   }
 
+  /**
+   * Pure local SQLite (<1ms, 0 REST) refresh of RiskSummary, StreakMeta, PendingAnchor,
+   * RecentOutcomes, and 8-tier LadderState — called immediately on Pause & Adjust apply
+   * so changed limits, engines, or manual ladder pins take effect with zero 5s cold-tick lag.
+   */
+  async refreshLocalStateCache(params: {
+    mode: ExecutionMode;
+    config: Pick<
+      LiveEngineConfig,
+      "stakesUsd" | "stakeUsd" | "cycleAfterEight" | "signalEngine"
+    >;
+    dailyLossLimitUsd: number;
+    maxConsecutiveLosses: number;
+    decaySlots: number;
+    notifyLock?: boolean;
+  }): Promise<LadderState> {
+    const nowSec = Math.floor(this.nowMs() / 1000);
+    const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
+    const streakMaxTier =
+      params.config.signalEngine === "lowstreak-20d" ? 6 : 4;
+    const [totals, streak, ladder, pendingAnchor, recentOutcomes] =
+      await Promise.all([
+        this.store.dailyRiskTotals(params.mode, nowSec),
+        this.store.computeExecStreak(
+          params.mode,
+          nextSlotT,
+          params.decaySlots,
+          null,
+          streakMaxTier,
+        ),
+        this.store.computeLadderState(params.mode, params.config),
+        this.store.getLatestPendingAnchor(params.mode),
+        this.store.listRecentExecOutcomes(params.mode, nextSlotT),
+      ]);
+    const wasLocked = this.cachedLadder.status === "locked";
+    this.cachedStreak = streak;
+    this.cachedLadder = ladder;
+    this.cachedPendingAnchor = pendingAnchor;
+    this.cachedRecentOutcomes = recentOutcomes;
+    this.cachedRisk = {
+      ...this.cachedRisk,
+      dailySpentUsd: totals.dailySpentUsd,
+      dailyRealizedPnlUsd: totals.dailyRealizedPnlUsd,
+      openExposureUsd: totals.openExposureUsd,
+      consecutiveLosses: totals.consecutiveLosses,
+      execPriorTier: streak.prior,
+      lastMissDir: streak.lastMissDir,
+      dailyLossTripped: -totals.dailyRealizedPnlUsd >= params.dailyLossLimitUsd,
+      streakBrakeTripped:
+        params.maxConsecutiveLosses > 0 &&
+        totals.consecutiveLosses >= params.maxConsecutiveLosses,
+    };
+    if (params.notifyLock !== false && !wasLocked && ladder.status === "locked") {
+      this.onLadderLocked?.(ladder);
+    }
+    return { ...ladder };
+  }
+
   setKillSwitch(active: boolean, reason: string | null = null): void {
     this.cachedRisk = {
       ...this.cachedRisk,
@@ -322,6 +380,8 @@ export class Reconciler {
 
       // 4. Audit & auto-reconcile any provisional-vs-official mismatches (including Step-8 lock/unlock safety!).
       let triggeredStep8MismatchLock = false;
+      const supersededByManual =
+        ladder.manualOverride === true && ladder.status === "ready";
       for (const m of settledMismatches) {
         const provLabel = m.row.provisionalWinner === 1 ? "上涨" : "下跌";
         const offLabel = m.winner === 1 ? "上涨" : "下跌";
@@ -331,19 +391,23 @@ export class Reconciler {
             ? `${m.row.provisionalDeltaBp >= 0 ? "+" : ""}${m.row.provisionalDeltaBp.toFixed(1)}bp`
             : "—";
         const lockedStep8 =
+          !supersededByManual &&
           m.row.step === 8 &&
           !fullCfg.cycleAfterEight &&
           m.winner !== m.row.side;
         const unlockedStep8 =
+          !supersededByManual &&
           m.row.step === 8 &&
           !fullCfg.cycleAfterEight &&
           m.winner === m.row.side &&
           m.row.provisionalWinner !== m.row.side;
-        const actionText = lockedStep8
-          ? "第 8 档官方确认未命中，已触发安全锁定并暂停新单"
-          : unlockedStep8
-            ? "官方命中，已自动解除第 8 档本地预判锁定并重置回第 1 档"
-            : `已按官方 Chainlink 纠偏对齐（当前第 ${ladder.currentStep}/8 档 · ${ladder.status}）`;
+        const actionText = supersededByManual
+          ? `已有后续手动档位指定（保持第 ${ladder.currentStep}/8 档），官方盈亏已准确入账`
+          : lockedStep8
+            ? "第 8 档官方确认未命中，已触发安全锁定并暂停新单"
+            : unlockedStep8
+              ? "官方命中，已自动解除第 8 档本地预判锁定并重置回第 1 档"
+              : `已按官方 Chainlink 纠偏对齐（当前第 ${ladder.currentStep}/8 档 · ${ladder.status}）`;
         const msg = `预判纠偏 [UTC ${new Date(m.row.slotT * 1000).toISOString().slice(11, 16)}Z / BJT ${fmtBjtSlot(m.row.slotT)}] 第${m.row.step}档买${sideLabel}：本地 60s-TWAP 预判${provLabel}(${bpStr}) ≠ 官方 Chainlink ${offLabel}（官方 PnL ${m.pnlUsd >= 0 ? "+" : ""}$${m.pnlUsd.toFixed(2)}），${actionText}`;
         await this.store.recordEvent(
           "warn",

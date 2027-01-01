@@ -275,6 +275,25 @@ async function handle(req, env, ctx) {
       confirmed: input?.confirmed !== false,
     });
   }
+  if (path === "/api/live/ladder/step") {
+    if (!post || !env.BACKGROUND) return fail(404);
+    const body = await req.text();
+    if (body.length > 1024) return fail(413);
+    let input;
+    try {
+      input = JSON.parse(body);
+    } catch {
+      return fail(400);
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return fail(400);
+    }
+    return env.BACKGROUND.handle({
+      op: "set_ladder_step",
+      step: input.step,
+      confirmed: input.confirmed !== false,
+    });
+  }
   if (path === "/api/live/background" || path === "/api/live/engine") {
     if (!post || !env.BACKGROUND) return fail(404);
     const body = await req.text();

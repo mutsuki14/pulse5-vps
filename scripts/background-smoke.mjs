@@ -120,7 +120,7 @@ try {
 
   // Initial standby snapshot
   const init = await cmd({ op: "snapshot" });
-  assert.equal(init.version, "3.3.0");
+  assert.equal(init.version, "3.4.0");
   assert.equal(init.phase, "idle");
   assert.equal(init.executionMode, "paper");
   assert.equal(init.config.signalEngine, "v24");
@@ -223,6 +223,24 @@ try {
   assert.equal(settled.ladder.status, "ready");
   assert.equal(settled.ladder.currentStep, 2);
   assert.equal(settled.ladder.currentStakeUsd, 20);
+
+  // Pause & Adjust: verify POST /api/live/ladder/step and atomic apply_and_resume keep session online.
+  await cmd({ op: "pause" });
+  const stepped = await cmd({ step: 3, confirmed: true }, 200, "ladder/step");
+  assert.equal(stepped.ladder.currentStep, 3);
+  assert.equal(stepped.ladder.currentStakeUsd, 40);
+  assert.equal(stepped.ladder.manualOverride, true);
+  const adjusted = await cmd({
+    op: "apply_and_resume",
+    config: { signalEngine: "lowstreak-20d", provisionalSettlementMode: "local_always" },
+    targetLadderStep: 2,
+    confirmed: true,
+  });
+  assert.equal(adjusted.phase, "running");
+  assert.equal(adjusted.config.signalEngine, "lowstreak-20d");
+  assert.equal(adjusted.config.provisionalSettlementMode, "local_always");
+  assert.equal(adjusted.ladder.currentStep, 2);
+  assert.equal(adjusted.ladder.currentStakeUsd, 20);
 
   // Pause and verify POST /api/live/ladder/reset resets cleanly back to Step 1 ($10).
   await cmd({ op: "pause" });

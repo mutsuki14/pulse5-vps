@@ -12,12 +12,14 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Zap,
 } from "lucide-react";
 import type {
   EightTierStakes,
   EngineSnapshot,
+  LadderStep,
   LiveEngineConfig,
   LivePreset,
   LowStreakPreset,
@@ -27,10 +29,12 @@ import type {
 } from "@shared/live-v3";
 import {
   defaultLadderState,
+  describeConfigChanges,
   isEscalatingStakes,
   presetDefaults,
   validateStakesUsd,
 } from "@shared/live-v3";
+import type { StreakSource } from "@shared/pulse";
 import {
   engineCommand,
   fetchTrngPreview,
@@ -50,10 +54,55 @@ const phaseLabel: Record<EngineSnapshot["phase"], string> = {
   preparing: "准备会话中",
   prepared: "等待 OKX 授权",
   running: "运行中",
-  paused: "已暂停",
+  paused: "暂停调整中",
   killed: "紧急停机 (Kill-Switch)",
   stopped: "已停止",
 };
+
+function configsEqual(a: LiveEngineConfig, b: LiveEngineConfig): boolean {
+  if (
+    a.executionMode !== b.executionMode ||
+    a.signalEngine !== b.signalEngine ||
+    a.lowStreakPreset !== b.lowStreakPreset ||
+    a.shieldMaxBuyPrice !== b.shieldMaxBuyPrice ||
+    a.trngMaxBuyPrice !== b.trngMaxBuyPrice ||
+    a.preset !== b.preset ||
+    a.leadSec !== b.leadSec ||
+    a.cycleAfterEight !== b.cycleAfterEight ||
+    a.preOpenMaxNotionalUsd !== b.preOpenMaxNotionalUsd ||
+    a.maxBuyPrice !== b.maxBuyPrice ||
+    a.dailySpendCapUsd !== b.dailySpendCapUsd ||
+    a.dailyLossLimitUsd !== b.dailyLossLimitUsd ||
+    a.maxOpenExposureUsd !== b.maxOpenExposureUsd ||
+    a.maxConsecutiveLosses !== b.maxConsecutiveLosses ||
+    a.streakSource !== b.streakSource ||
+    a.execStreakDecaySlots !== b.execStreakDecaySlots ||
+    a.fokCap !== b.fokCap ||
+    a.fokSweepCap !== b.fokSweepCap ||
+    a.enableMaker !== b.enableMaker ||
+    a.makerOffset !== b.makerOffset ||
+    a.makerCancelAfterOpenSec !== b.makerCancelAfterOpenSec ||
+    a.spotCancelBp !== b.spotCancelBp ||
+    a.minMarketProb !== b.minMarketProb ||
+    a.maxModelDivergence !== b.maxModelDivergence ||
+    a.maxClockDriftMs !== b.maxClockDriftMs ||
+    a.maxBookAgeMs !== b.maxBookAgeMs ||
+    a.provisionalSettlementMode !== b.provisionalSettlementMode ||
+    a.provisionalGuardBp !== b.provisionalGuardBp
+  ) {
+    return false;
+  }
+  if (a.stakesUsd.length !== b.stakesUsd.length) return false;
+  for (let i = 0; i < a.stakesUsd.length; i++) {
+    if (
+      !Number.isFinite(a.stakesUsd[i]) ||
+      Math.abs(a.stakesUsd[i] - b.stakesUsd[i]) > 1e-6
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const engineLabel: Record<SignalEngineId, string> = {
   v24: "V2.4 盘前主力",
@@ -84,12 +133,17 @@ export default function LiveConsole({ now }: { now: number }) {
 
   const [draft, setDraft] = useState<LiveEngineConfig | null>(null);
   const [tierInputs, setTierInputs] = useState<string[] | null>(null);
+  const [hasLocalEdits, setHasLocalEdits] = useState(false);
+  const [targetStepDraft, setTargetStepDraft] = useState<LadderStep | null>(
+    null,
+  );
   const [touchedTiers, setTouchedTiers] = useState<boolean[]>(() =>
     Array.from({ length: 8 }, () => false),
   );
   const [submittedConfig, setSubmittedConfig] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [statusNotice, setStatusNotice] = useState("");
   const [depositWallet, setDepositWallet] = useState("");
   const [relayerKey, setRelayerKey] = useState("");
   const [liveConfirmChecked, setLiveConfirmChecked] = useState(false);
@@ -102,13 +156,16 @@ export default function LiveConsole({ now }: { now: number }) {
   const killDialogRef = useRef<HTMLDialogElement>(null);
   const liveDialogRef = useRef<HTMLDialogElement>(null);
   const tierInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const configSectionRef = useRef<HTMLElement>(null);
 
+  // Keep draft synced with server config ONLY when user has no unsaved local edits
+  // (protects Pause & Adjust form inputs from being clobbered by 1s snapshot polling).
   useEffect(() => {
-    if (snap && !draft) {
+    if (snap && (!draft || !hasLocalEdits)) {
       setDraft(snap.config);
       setTierInputs(snap.config.stakesUsd.map((v) => String(v)));
     }
-  }, [snap, draft]);
+  }, [snap, draft, hasLocalEdits]);
 
   useEffect(() => {
     if (activeDialog === "kill") killDialogRef.current?.showModal();
@@ -134,11 +191,15 @@ export default function LiveConsole({ now }: { now: number }) {
 
   function updateDraft(patch: Partial<LiveEngineConfig>) {
     if (!cfg) return;
+    setHasLocalEdits(true);
+    setStatusNotice("");
     setDraft({ ...cfg, ...patch });
   }
 
   function updateTierValue(idx: number, raw: string) {
     if (!cfg) return;
+    setHasLocalEdits(true);
+    setStatusNotice("");
     const nextStrings = [...effectiveTierInputs];
     nextStrings[idx] = raw;
     setTierInputs(nextStrings);
@@ -154,6 +215,8 @@ export default function LiveConsole({ now }: { now: number }) {
 
   function applyFlatTiers() {
     if (!cfg) return;
+    setHasLocalEdits(true);
+    setStatusNotice("");
     const base = Number.isFinite(cfg.stakesUsd[0]) && cfg.stakesUsd[0] >= 1
       ? Number(cfg.stakesUsd[0].toFixed(2))
       : 10;
@@ -161,6 +224,20 @@ export default function LiveConsole({ now }: { now: number }) {
     setTierInputs(flat.map((v) => String(v)));
     setTouchedTiers(Array.from({ length: 8 }, () => false));
     setDraft({ ...cfg, stakesUsd: flat, stakeUsd: base });
+  }
+
+  function selectTargetStep(step: LadderStep) {
+    setStatusNotice("");
+    setTargetStepDraft(step);
+  }
+
+  function syncDraftFromSnapshot(updated: EngineSnapshot) {
+    setDraft(updated.config);
+    setTierInputs(updated.config.stakesUsd.map((v) => String(v)));
+    setHasLocalEdits(false);
+    setTargetStepDraft(null);
+    setSubmittedConfig(false);
+    setTouchedTiers(Array.from({ length: 8 }, () => false));
   }
 
   function tierError(idx: number): string {
@@ -188,6 +265,8 @@ export default function LiveConsole({ now }: { now: number }) {
 
   function selectPreset(preset: LivePreset) {
     if (!cfg) return;
+    setHasLocalEdits(true);
+    setStatusNotice("");
     setDraft({ ...cfg, ...presetDefaults(preset), preset });
   }
 
@@ -222,37 +301,117 @@ export default function LiveConsole({ now }: { now: number }) {
 
   async function handleStartPaper() {
     if (!cfg || !validateDraftOrFocus()) return;
-    await runCmd(() =>
-      engineCommand({
+    const currentLadder = snap?.ladder ?? defaultLadderState(cfg);
+    const hasStepOverride =
+      targetStepDraft !== null &&
+      (targetStepDraft !== currentLadder.currentStep ||
+        currentLadder.status === "locked" ||
+        currentLadder.status === "settling");
+    await runCmd(async () => {
+      const updated = await engineCommand<EngineSnapshot>({
         op: "start",
         executionMode: "paper",
         config: { ...cfg, executionMode: "paper" },
+        ...(hasStepOverride && targetStepDraft !== null
+          ? { targetLadderStep: targetStepDraft }
+          : {}),
         confirmed: true,
-      }),
-    );
+      });
+      syncDraftFromSnapshot(updated);
+      setStatusNotice("模拟/影子运行已启动");
+    });
   }
 
   async function handleSaveConfig(e?: FormEvent) {
     e?.preventDefault();
     if (!cfg || !validateDraftOrFocus()) return;
+    const currentLadder = snap?.ladder ?? defaultLadderState(cfg);
+    const hasStepOverride =
+      targetStepDraft !== null &&
+      (targetStepDraft !== currentLadder.currentStep ||
+        currentLadder.status === "locked" ||
+        currentLadder.status === "settling");
     await runCmd(async () => {
       const updated = await engineCommand<EngineSnapshot>({
         op: "configure",
         config: cfg,
+        ...(hasStepOverride && targetStepDraft !== null
+          ? { targetLadderStep: targetStepDraft }
+          : {}),
       });
-      setDraft(updated.config);
-      setTierInputs(updated.config.stakesUsd.map((v) => String(v)));
-      setSubmittedConfig(false);
+      syncDraftFromSnapshot(updated);
+      setStatusNotice(
+        updated.phase === "paused"
+          ? "已保存修改（引擎保持暂停，可点击「恢复运行」续跑）"
+          : "策略、预判与档位参数已保存",
+      );
     });
   }
 
+  async function handlePauseForAdjust() {
+    setStatusNotice("");
+    await runCmd(async () => {
+      const updated = await engineCommand<EngineSnapshot>({ op: "pause" });
+      syncDraftFromSnapshot(updated);
+      setStatusNotice(
+        "已进入暂停调整模式（自动交易会话保持在线），调整完成后点击「保存并恢复运行」即可续跑",
+      );
+    });
+    configSectionRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest",
+    });
+  }
+
+  async function handleApplyAndResume() {
+    if (!cfg || !validateDraftOrFocus()) return;
+    const currentLadder = snap?.ladder ?? defaultLadderState(cfg);
+    const hasStepOverride =
+      targetStepDraft !== null &&
+      (targetStepDraft !== currentLadder.currentStep ||
+        currentLadder.status === "locked" ||
+        currentLadder.status === "settling");
+    await runCmd(async () => {
+      const updated = await engineCommand<EngineSnapshot>({
+        op: "apply_and_resume",
+        config: cfg,
+        ...(hasStepOverride && targetStepDraft !== null
+          ? { targetLadderStep: targetStepDraft }
+          : {}),
+        confirmed: true,
+      });
+      syncDraftFromSnapshot(updated);
+      setStatusNotice("暂停调整已保存并恢复运行（会话未中断）");
+    });
+  }
+
+  async function handleDiscardEdits(andResume = false) {
+    if (!snap) return;
+    syncDraftFromSnapshot(snap);
+    setErr("");
+    if (andResume && snap.phase === "paused" && snap.ladder.status !== "locked") {
+      await runCmd(async () => {
+        const updated = await engineCommand<EngineSnapshot>({
+          op: "resume",
+          confirmed: true,
+        });
+        syncDraftFromSnapshot(updated);
+        setStatusNotice("已放弃未保存改动并恢复运行");
+      });
+    } else {
+      setStatusNotice("已还原为当前生效参数");
+    }
+  }
+
   async function handleResetLadder() {
-    await runCmd(() =>
-      engineCommand({
+    await runCmd(async () => {
+      const updated = await engineCommand<EngineSnapshot>({
         op: "reset_ladder",
         confirmed: true,
-      }),
-    );
+      });
+      syncDraftFromSnapshot(updated);
+      setStatusNotice("本金档位已重置回第 1 档");
+    });
   }
 
   async function handleTrngPreview() {
@@ -281,6 +440,12 @@ export default function LiveConsole({ now }: { now: number }) {
 
   async function handleAuthorizeAndStartLive() {
     if (!cfg || !liveConfirmChecked) return;
+    const currentLadder = snap?.ladder ?? defaultLadderState(cfg);
+    const hasStepOverride =
+      targetStepDraft !== null &&
+      (targetStepDraft !== currentLadder.currentStep ||
+        currentLadder.status === "locked" ||
+        currentLadder.status === "settling");
     await runCmd(async () => {
       const owner = await connectOwnerAddress();
       const ticket = await engineCommand<{
@@ -297,18 +462,23 @@ export default function LiveConsole({ now }: { now: number }) {
         sessionAddress: ticket.address,
         relayerApiKey: relayerKey.trim(),
       });
-      await engineCommand({
+      const updated = await engineCommand<EngineSnapshot>({
         op: "start",
         executionMode: "live",
         config: { ...cfg, executionMode: "live" },
+        ...(hasStepOverride && targetStepDraft !== null
+          ? { targetLadderStep: targetStepDraft }
+          : {}),
         token: ticket.token,
         validUntil: auth.validUntil,
         confirmed: true,
       });
+      syncDraftFromSnapshot(updated);
       setRelayerKey("");
       setLiveConfirmChecked(false);
       liveDialogRef.current?.close("authorized");
       setActiveDialog(null);
+      setStatusNotice("实盘会话已授权并启动");
     });
   }
 
@@ -352,6 +522,31 @@ export default function LiveConsole({ now }: { now: number }) {
   const validDraftStakes = cfg.stakesUsd.filter((v) => Number.isFinite(v) && v >= 0);
   const tierTotalUsd = validDraftStakes.reduce((a, b) => a + b, 0);
   const escalating = isEscalatingStakes(cfg.stakesUsd);
+  const configDirty = !configsEqual(cfg, snap.config);
+  const stepDirty =
+    targetStepDraft !== null &&
+    (targetStepDraft !== ladder.currentStep ||
+      ladder.status === "locked" ||
+      ladder.status === "settling");
+  const isDirty = configDirty || stepDirty;
+  const selectedStep: LadderStep = targetStepDraft ?? ladder.currentStep;
+  const changeSummary = (() => {
+    const diffs = describeConfigChanges(
+      snap.config,
+      cfg,
+      ladder.currentStep,
+      stepDirty ? selectedStep : ladder.currentStep,
+    );
+    if (
+      stepDirty &&
+      selectedStep === ladder.currentStep &&
+      (ladder.status === "locked" || ladder.status === "settling")
+    ) {
+      diffs.push(`手动指定第${selectedStep}档`);
+    }
+    return diffs;
+  })();
+  const canResumeAfterAdjust = ladder.status !== "locked" || stepDirty;
   const canResetLadder =
     !isRunning &&
     ladder.status !== "settling" &&
@@ -371,7 +566,9 @@ export default function LiveConsole({ now }: { now: number }) {
         ? `第 ${ladder.currentStep}/8 档 · 待官方结算`
         : ladder.provisional
           ? `本地预判第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}（待官方）`
-          : `当前第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`;
+          : ladder.manualOverride
+            ? `手动第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`
+            : `当前第 ${ladder.currentStep}/8 档 · ${fmtUsd(ladder.currentStakeUsd)}`;
 
   return (
     <div className="v3-shell">
@@ -431,21 +628,21 @@ export default function LiveConsole({ now }: { now: number }) {
               <button
                 type="button"
                 className="v3-btn primary"
-                disabled={busy || ladder.status === "locked"}
+                disabled={busy || !canResumeAfterAdjust}
                 onClick={() => void handleStartPaper()}
               >
-                <Play size={14} />
+                <Play size={14} aria-hidden="true" />
                 启动模拟/影子运行
               </button>
               <button
                 type="button"
                 className="v3-btn"
-                disabled={busy || ladder.status === "locked"}
+                disabled={busy || !canResumeAfterAdjust}
                 onClick={() => {
                   if (validateDraftOrFocus()) setActiveDialog("live-auth");
                 }}
               >
-                <ShieldCheck size={14} />
+                <ShieldCheck size={14} aria-hidden="true" />
                 授权并启动实盘
               </button>
             </>
@@ -453,27 +650,33 @@ export default function LiveConsole({ now }: { now: number }) {
           {isRunning && (
             <button
               type="button"
-              className="v3-btn"
+              className="v3-btn primary"
               disabled={busy}
-              onClick={() => void runCmd(() => engineCommand({ op: "pause" }))}
+              onClick={() => void handlePauseForAdjust()}
             >
-              <Pause size={14} />
-              暂停新单
+              <Pause size={14} aria-hidden="true" />
+              暂停并调整
             </button>
           )}
           {isPaused && (
             <button
               type="button"
               className="v3-btn primary"
-              disabled={busy || ladder.status === "locked"}
-              onClick={() =>
-                void runCmd(() =>
-                  engineCommand({ op: "resume", confirmed: true }),
-                )
-              }
+              disabled={busy || !canResumeAfterAdjust}
+              onClick={() => void handleApplyAndResume()}
             >
-              <Play size={14} />
-              确认恢复
+              <Play size={14} aria-hidden="true" />
+              {isDirty ? "保存并恢复运行" : "恢复运行"}
+            </button>
+          )}
+          {isPaused && isDirty && (
+            <button
+              type="button"
+              className="v3-btn"
+              disabled={busy}
+              onClick={() => void handleDiscardEdits(true)}
+            >
+              放弃修改并恢复
             </button>
           )}
           {isKilled && (
@@ -497,7 +700,7 @@ export default function LiveConsole({ now }: { now: number }) {
               disabled={busy}
               onClick={() => void runCmd(() => engineCommand({ op: "stop" }))}
             >
-              <Square size={14} />
+              <Square size={14} aria-hidden="true" />
               停止并清会话
             </button>
           )}
@@ -507,11 +710,17 @@ export default function LiveConsole({ now }: { now: number }) {
             disabled={busy || isKilled}
             onClick={() => setActiveDialog("kill")}
           >
-            <AlertOctagon size={14} />
+            <AlertOctagon size={14} aria-hidden="true" />
             紧急停机 Kill-Switch
           </button>
         </div>
       </header>
+
+      {statusNotice && (
+        <div role="status" aria-live="polite" className="v3-status-banner">
+          {statusNotice}
+        </div>
+      )}
 
       {err && (
         <div
@@ -784,7 +993,11 @@ export default function LiveConsole({ now }: { now: number }) {
 
       {/* 4. Strategy Preset, Eight-Tier Principal Ladder & Hard Risk Limits */}
       <div className="v3-grid-2">
-        <section className="v3-card" aria-labelledby="v3-config-title">
+        <section
+          ref={configSectionRef}
+          className="v3-card"
+          aria-labelledby="v3-config-title"
+        >
           <form
             aria-labelledby="v3-config-title"
             noValidate
@@ -793,17 +1006,107 @@ export default function LiveConsole({ now }: { now: number }) {
           >
             <div className="v3-card-head">
               <h2 id="v3-config-title">
-                <Activity size={17} />
+                <Activity size={17} aria-hidden="true" />
                 策略预设、八档本金与硬风控
               </h2>
-              <button
-                type="submit"
-                className="v3-btn"
-                disabled={busy || isRunning}
-              >
-                保存参数
-              </button>
+              <div className="v3-actions">
+                {isPaused && (
+                  <button
+                    type="button"
+                    className="v3-btn primary"
+                    disabled={busy || !canResumeAfterAdjust}
+                    onClick={() => void handleApplyAndResume()}
+                  >
+                    <Play size={14} aria-hidden="true" />
+                    {isDirty ? "保存并恢复运行" : "恢复运行"}
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="v3-btn"
+                  disabled={busy || isRunning}
+                >
+                  {isPaused ? "仅保存（保持暂停）" : "保存参数"}
+                </button>
+              </div>
             </div>
+
+            {isRunning && (
+              <div className="v3-running-hint">
+                <span>
+                  自动交易运行中 · 点击「暂停并调整」即可不停止会话修改算法、预判、当前档位与全部设置
+                </span>
+                <button
+                  type="button"
+                  className="v3-btn v3-btn-sm"
+                  disabled={busy}
+                  onClick={() => void handlePauseForAdjust()}
+                >
+                  <SlidersHorizontal size={13} aria-hidden="true" />
+                  暂停并调整
+                </button>
+              </div>
+            )}
+
+            {isPaused && (
+              <div className="v3-pause-adjust-banner">
+                <div className="v3-pause-adjust-head">
+                  <strong>
+                    <SlidersHorizontal size={15} aria-hidden="true" />{" "}
+                    暂停调整模式 · 自动交易会话保持在线
+                  </strong>
+                  {isDirty && (
+                    <span className="v3-badge warn">
+                      有 {Math.max(1, changeSummary.length)} 项待生效修改
+                    </span>
+                  )}
+                </div>
+                <p>
+                  {snap.executionMode === "live"
+                    ? "OKX 实盘会话授权与行情长连接保持在线（无需停机或重新签名），已成交单继续由官方 Chainlink 结算对账。"
+                    : "模拟会话与行情长连接保持在线，已成交单继续由官方 Chainlink 结算对账。"}
+                </p>
+                {changeSummary.length > 0 ? (
+                  <p className="v3-pause-adjust-diff">
+                    待生效变更：{changeSummary.join(" · ")}
+                  </p>
+                ) : (
+                  <p className="v3-pause-adjust-diff">
+                    {ladder.status === "locked"
+                      ? "当前第 8 档已锁定：在下方选择新的生效档位（如第 1 档）后点击「保存并恢复运行」即可解锁续跑。"
+                      : "可直接修改下方算法、连续结算预判、当前档位（1–8 档）、八档本金及全部参数，完成后点击「保存并恢复运行」。"}
+                  </p>
+                )}
+                <div className="v3-actions">
+                  <button
+                    type="button"
+                    className="v3-btn primary v3-btn-sm"
+                    disabled={busy || !canResumeAfterAdjust}
+                    onClick={() => void handleApplyAndResume()}
+                  >
+                    <Play size={13} aria-hidden="true" />
+                    {isDirty ? "保存并恢复运行" : "恢复运行"}
+                  </button>
+                  <button
+                    type="submit"
+                    className="v3-btn v3-btn-sm"
+                    disabled={busy}
+                  >
+                    仅保存（保持暂停）
+                  </button>
+                  {isDirty && (
+                    <button
+                      type="button"
+                      className="v3-btn v3-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleDiscardEdits(true)}
+                    >
+                      放弃修改并恢复
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             <fieldset className="v3-tier-fieldset">
               <legend>信号引擎选择（全部引擎热路径 0 阻塞 REST）</legend>
@@ -1165,23 +1468,88 @@ export default function LiveConsole({ now }: { now: number }) {
                 </button>
               </div>
 
+              <div className="v3-step-selector">
+                <div className="v3-field" style={{ flex: "1 1 220px" }}>
+                  <label htmlFor="v3-target-step">
+                    当前生效档位（暂停/待命可自由切至第 1–8 档）
+                  </label>
+                  <span id="v3-target-step-hint" className="v3-field-hint">
+                    手动切换后将作为下一笔下单档位，旧未结算单仍独立按官方对账且不会冲刷当前档位
+                  </span>
+                  <select
+                    id="v3-target-step"
+                    name="targetLadderStep"
+                    disabled={isRunning}
+                    aria-describedby="v3-target-step-hint"
+                    value={selectedStep}
+                    onChange={(e) =>
+                      selectTargetStep(Number(e.target.value) as LadderStep)
+                    }
+                  >
+                    {Array.from({ length: 8 }, (_, idx) => {
+                      const s = (idx + 1) as LadderStep;
+                      const amt = cfg.stakesUsd[idx];
+                      const amtStr = Number.isFinite(amt)
+                        ? `$${num(amt, 2)}`
+                        : "待填写";
+                      const tag =
+                        s === ladder.currentStep
+                          ? ladder.status === "locked"
+                            ? "（当前已锁定）"
+                            : "（当前生效）"
+                          : "";
+                      return (
+                        <option key={s} value={s}>
+                          第 {s} 档 · {amtStr} {tag}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                {stepDirty && (
+                  <span className="v3-badge warn">
+                    保存后生效：第 {selectedStep} 档 (
+                    {Number.isFinite(cfg.stakesUsd[selectedStep - 1])
+                      ? fmtUsd(cfg.stakesUsd[selectedStep - 1])
+                      : "—"}
+                    )
+                  </span>
+                )}
+              </div>
+
               <div className="v3-tier-grid">
                 {Array.from({ length: 8 }, (_, idx) => {
-                  const stepNum = idx + 1;
+                  const stepNum = (idx + 1) as LadderStep;
                   const isActive = ladder.currentStep === stepNum;
+                  const isPendingTarget = stepDirty && selectedStep === stepNum;
                   const fieldErr = tierError(idx);
                   const errId = `v3-tier-err-${stepNum}`;
                   const inputId = `v3-tier-${stepNum}`;
                   return (
                     <div
                       key={stepNum}
-                      className={`v3-tier-cell ${isActive ? "current" : ""}`}
+                      className={`v3-tier-cell ${isPendingTarget ? "pending-target" : isActive ? "current" : ""}`}
                       aria-current={isActive ? "step" : undefined}
                     >
-                      <label htmlFor={inputId} className="v3-tier-label">
-                        <span>第 {stepNum} 档 (USD)</span>
-                        {isActive && <span className="v3-tier-pill">当前</span>}
-                      </label>
+                      <div className="v3-tier-label">
+                        <label htmlFor={inputId}>第 {stepNum} 档 (USD)</label>
+                        {isPendingTarget ? (
+                          <span className="v3-tier-pill pending">将切至此档</span>
+                        ) : isActive ? (
+                          <span className="v3-tier-pill">当前</span>
+                        ) : (
+                          !isRunning && (
+                            <button
+                              type="button"
+                              className="v3-tier-pick-btn"
+                              disabled={busy}
+                              onClick={() => selectTargetStep(stepNum)}
+                            >
+                              设第{stepNum}档
+                            </button>
+                          )
+                        )}
+                      </div>
                       <input
                         ref={(el) => {
                           tierInputRefs.current[idx] = el;
@@ -1359,6 +1727,186 @@ export default function LiveConsole({ now }: { now: number }) {
                 />
               </div>
             </div>
+
+            <details className="v3-advanced-details">
+              <summary>高级执行、Maker 挂单与连错/时钟参数</summary>
+              <div className="v3-advanced-body">
+                <div className="v3-form-grid">
+                  <div className="v3-field">
+                    <label htmlFor="v3-fok-cap">FOK 直吃上限 (0.50–0.85)</label>
+                    <input
+                      id="v3-fok-cap"
+                      name="fokCap"
+                      type="number"
+                      inputMode="decimal"
+                      step={0.01}
+                      min={0.5}
+                      max={0.85}
+                      disabled={isRunning}
+                      value={cfg.fokCap}
+                      onChange={(e) =>
+                        updateDraft({ fokCap: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-fok-sweep">FOK 扫盘上限 (0.50–0.88)</label>
+                    <input
+                      id="v3-fok-sweep"
+                      name="fokSweepCap"
+                      type="number"
+                      inputMode="decimal"
+                      step={0.01}
+                      min={0.5}
+                      max={0.88}
+                      disabled={isRunning}
+                      value={cfg.fokSweepCap}
+                      onChange={(e) =>
+                        updateDraft({ fokSweepCap: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-maker-offset">Maker 挂单让价 (0.01–0.08)</label>
+                    <input
+                      id="v3-maker-offset"
+                      name="makerOffset"
+                      type="number"
+                      inputMode="decimal"
+                      step={0.01}
+                      min={0.01}
+                      max={0.08}
+                      disabled={isRunning}
+                      value={cfg.makerOffset}
+                      onChange={(e) =>
+                        updateDraft({ makerOffset: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-spot-cancel">反向撤单阈值 (0.5–20 bp)</label>
+                    <input
+                      id="v3-spot-cancel"
+                      name="spotCancelBp"
+                      type="number"
+                      inputMode="decimal"
+                      step={0.5}
+                      min={0.5}
+                      max={20}
+                      disabled={isRunning}
+                      value={cfg.spotCancelBp}
+                      onChange={(e) =>
+                        updateDraft({ spotCancelBp: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-maker-cancel-sec">开盘后主动撤单 (5–60s)</label>
+                    <input
+                      id="v3-maker-cancel-sec"
+                      name="makerCancelAfterOpenSec"
+                      type="number"
+                      inputMode="numeric"
+                      min={5}
+                      max={60}
+                      disabled={isRunning}
+                      value={cfg.makerCancelAfterOpenSec}
+                      onChange={(e) =>
+                        updateDraft({
+                          makerCancelAfterOpenSec: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-streak-source">连错统计口径</label>
+                    <select
+                      id="v3-streak-source"
+                      name="streakSource"
+                      disabled={isRunning}
+                      value={cfg.streakSource}
+                      onChange={(e) =>
+                        updateDraft({
+                          streakSource: e.target.value as StreakSource,
+                        })
+                      }
+                    >
+                      <option value="exec">执行态回执（推荐）</option>
+                      <option value="spot">现货模型信号</option>
+                      <option value="dual">双锁（执行+现货）</option>
+                    </select>
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-decay-slots">空闲衰减轮数 (0–288)</label>
+                    <input
+                      id="v3-decay-slots"
+                      name="execStreakDecaySlots"
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      max={288}
+                      disabled={isRunning}
+                      value={cfg.execStreakDecaySlots}
+                      onChange={(e) =>
+                        updateDraft({
+                          execStreakDecaySlots: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-book-age">最大盘口龄期 (300–8000ms)</label>
+                    <input
+                      id="v3-book-age"
+                      name="maxBookAgeMs"
+                      type="number"
+                      inputMode="numeric"
+                      step={100}
+                      min={300}
+                      max={8000}
+                      disabled={isRunning}
+                      value={cfg.maxBookAgeMs}
+                      onChange={(e) =>
+                        updateDraft({ maxBookAgeMs: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="v3-field">
+                    <label htmlFor="v3-clock-drift">最大时钟漂移 (30–500ms)</label>
+                    <input
+                      id="v3-clock-drift"
+                      name="maxClockDriftMs"
+                      type="number"
+                      inputMode="numeric"
+                      step={10}
+                      min={30}
+                      max={500}
+                      disabled={isRunning}
+                      value={cfg.maxClockDriftMs}
+                      onChange={(e) =>
+                        updateDraft({ maxClockDriftMs: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="v3-switch-row">
+                  <input
+                    id="v3-enable-maker"
+                    name="enableMaker"
+                    type="checkbox"
+                    {...({ switch: "" } as Record<string, string>)}
+                    disabled={isRunning}
+                    checked={cfg.enableMaker}
+                    onChange={(e) =>
+                      updateDraft({ enableMaker: e.target.checked })
+                    }
+                  />
+                  <label htmlFor="v3-enable-maker">
+                    启用盘前 PostOnly Maker 挂单通道（70–76¢ 且连错 &lt; 2 时生效）
+                  </label>
+                </div>
+              </div>
+            </details>
           </form>
         </section>
 

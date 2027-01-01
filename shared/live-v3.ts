@@ -5,7 +5,7 @@ import type { TrngStatusSnapshot } from "./tianjin-trng";
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
 
-export const LIVE_ENGINE_VERSION = "3.3.0" as const;
+export const LIVE_ENGINE_VERSION = "3.4.0" as const;
 
 export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
 
@@ -47,6 +47,10 @@ export type LadderState = {
   provisionalGuardBp?: number | null;
   /** Seconds remaining until official slot close when provisionally evaluated. */
   provisionalRemainingSec?: number | null;
+  /** True when the current active step was manually pinned via Pause & Adjust and not yet superseded by a new order. */
+  manualOverride?: boolean;
+  /** Epoch ms when the manual ladder step pin was applied. */
+  manualOverrideAtMs?: number | null;
   reason: string;
 };
 
@@ -191,6 +195,120 @@ export function clampLadderStep(step: number): LadderStep {
   if (n <= 1) return 1;
   if (n >= 8) return 8;
   return n as LadderStep;
+}
+
+export function validateLadderStep(step: unknown): string {
+  if (
+    typeof step !== "number" ||
+    !Number.isInteger(step) ||
+    step < 1 ||
+    step > LADDER_STEPS
+  ) {
+    return "目标档位须为 1–8 的整数";
+  }
+  return "";
+}
+
+const ENGINE_DIFF_NAMES: Record<SignalEngineId, string> = {
+  v24: "V2.4",
+  "lowstreak-20d": "LowStreak-20D",
+  "tianjin-trng": "TianjinTRNG",
+};
+
+const PROV_DIFF_NAMES: Record<ProvisionalSettlementMode, string> = {
+  local_guarded: "置信边界秒判",
+  local_always: "100% 立即秒判",
+  official_only: "严格等官方",
+};
+
+/**
+ * Produces a concise, sanitized Chinese diff summary for Pause & Adjust audit logs and UI banners.
+ * Never includes credentials, keys, or wallet secrets.
+ */
+export function describeConfigChanges(
+  prev: LiveEngineConfig,
+  next: LiveEngineConfig,
+  prevStep?: LadderStep,
+  nextStep?: LadderStep,
+): string[] {
+  const changes: string[] = [];
+  if (prev.signalEngine !== next.signalEngine) {
+    changes.push(
+      `信号算法 ${ENGINE_DIFF_NAMES[prev.signalEngine]}→${ENGINE_DIFF_NAMES[next.signalEngine]}`,
+    );
+  } else if (
+    next.signalEngine === "lowstreak-20d" &&
+    (prev.lowStreakPreset !== next.lowStreakPreset ||
+      prev.shieldMaxBuyPrice !== next.shieldMaxBuyPrice)
+  ) {
+    changes.push(
+      `LowStreak 参数(${next.lowStreakPreset} · 护盾≤${(next.shieldMaxBuyPrice * 100).toFixed(0)}¢)`,
+    );
+  } else if (
+    next.signalEngine === "tianjin-trng" &&
+    prev.trngMaxBuyPrice !== next.trngMaxBuyPrice
+  ) {
+    changes.push(
+      `TRNG 最高买价 ${(prev.trngMaxBuyPrice * 100).toFixed(0)}¢→${(next.trngMaxBuyPrice * 100).toFixed(0)}¢`,
+    );
+  }
+
+  if (
+    prev.provisionalSettlementMode !== next.provisionalSettlementMode ||
+    (next.provisionalSettlementMode === "local_guarded" &&
+      prev.provisionalGuardBp !== next.provisionalGuardBp)
+  ) {
+    const label =
+      next.provisionalSettlementMode === "local_guarded"
+        ? `${PROV_DIFF_NAMES[next.provisionalSettlementMode]}(${next.provisionalGuardBp}bp)`
+        : PROV_DIFF_NAMES[next.provisionalSettlementMode];
+    changes.push(`预判模式→${label}`);
+  }
+
+  if (prevStep !== undefined && nextStep !== undefined && prevStep !== nextStep) {
+    changes.push(`当前档位 第${prevStep}档→第${nextStep}档`);
+  }
+
+  const stakesChanged = prev.stakesUsd.some(
+    (v, i) => Math.abs(v - (next.stakesUsd[i] ?? v)) > 1e-6,
+  );
+  if (stakesChanged || prev.cycleAfterEight !== next.cycleAfterEight) {
+    const parts: string[] = [];
+    if (stakesChanged) parts.push(`[$${next.stakesUsd.join("/$")}]`);
+    if (prev.cycleAfterEight !== next.cycleAfterEight) {
+      parts.push(next.cycleAfterEight ? "第8档循环" : "第8档锁定");
+    }
+    changes.push(`八档本金(${parts.join(" · ")})`);
+  }
+
+  if (prev.preset !== next.preset || prev.leadSec !== next.leadSec) {
+    changes.push(`盘前路由 ${next.preset}(t-${next.leadSec}s)`);
+  }
+
+  const riskOrExecChanged =
+    prev.preOpenMaxNotionalUsd !== next.preOpenMaxNotionalUsd ||
+    prev.maxBuyPrice !== next.maxBuyPrice ||
+    prev.dailySpendCapUsd !== next.dailySpendCapUsd ||
+    prev.dailyLossLimitUsd !== next.dailyLossLimitUsd ||
+    prev.maxOpenExposureUsd !== next.maxOpenExposureUsd ||
+    prev.maxConsecutiveLosses !== next.maxConsecutiveLosses ||
+    prev.streakSource !== next.streakSource ||
+    prev.execStreakDecaySlots !== next.execStreakDecaySlots ||
+    prev.fokCap !== next.fokCap ||
+    prev.fokSweepCap !== next.fokSweepCap ||
+    prev.enableMaker !== next.enableMaker ||
+    prev.makerOffset !== next.makerOffset ||
+    prev.makerCancelAfterOpenSec !== next.makerCancelAfterOpenSec ||
+    prev.spotCancelBp !== next.spotCancelBp ||
+    prev.minMarketProb !== next.minMarketProb ||
+    prev.maxModelDivergence !== next.maxModelDivergence ||
+    prev.maxClockDriftMs !== next.maxClockDriftMs ||
+    prev.maxBookAgeMs !== next.maxBookAgeMs;
+  if (riskOrExecChanged) {
+    changes.push("风控与执行参数");
+  }
+
+  return changes;
 }
 
 export function stakeForStep(
@@ -679,21 +797,33 @@ export type EngineSnapshot = {
 export type EngineCommand =
   | { op: "snapshot" }
   | { op: "status"; compact?: boolean }
-  | { op: "configure"; config: Partial<LiveEngineConfig> }
+  | {
+      op: "configure";
+      config: Partial<LiveEngineConfig>;
+      targetLadderStep?: LadderStep;
+    }
   | { op: "prepare"; owner: string; wallet: string; country?: string }
   | {
       op: "start";
       executionMode: ExecutionMode;
       config?: Partial<LiveEngineConfig>;
+      targetLadderStep?: LadderStep;
       token?: string;
       validUntil?: number;
       confirmed: boolean;
     }
   | { op: "pause" }
   | { op: "resume"; confirmed: boolean }
+  | {
+      op: "apply_and_resume";
+      config?: Partial<LiveEngineConfig>;
+      targetLadderStep?: LadderStep;
+      confirmed: boolean;
+    }
   | { op: "kill_switch"; reason?: string }
   | { op: "clear_kill_switch"; confirmed: boolean }
   | { op: "reset_ladder"; confirmed: boolean }
+  | { op: "set_ladder_step"; step: LadderStep; confirmed: boolean }
   | { op: "trng_preview" }
   | { op: "stop" }
   | { op: "reconcile" }
