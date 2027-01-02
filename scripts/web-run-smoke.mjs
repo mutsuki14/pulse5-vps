@@ -194,7 +194,7 @@ try {
     ),
   );
   for (const expected of [
-    "Live Engine v3.7.0",
+    "Live Engine v3.7.1",
     "连续轮次结算判定",
     "当前生效档位",
     "信号引擎选择",

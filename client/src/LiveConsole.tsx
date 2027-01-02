@@ -32,10 +32,15 @@ import type {
   VolRevPreset,
 } from "@shared/live-v3";
 import {
+  applyBookLeadPresetDefaults,
+  applyLowStreakPresetDefaults,
+  applyProvisionalModeDefaults,
+  applyRoutePresetDefaults,
+  applyTrngBoostModeDefaults,
+  applyVolRevPresetDefaults,
   defaultLadderState,
   describeConfigChanges,
   isEscalatingStakes,
-  presetDefaults,
   validatePriceBands,
   validateStakesUsd,
 } from "@shared/live-v3";
@@ -387,11 +392,78 @@ export default function LiveConsole({ now }: { now: number }) {
     return "";
   }
 
-  function selectPreset(preset: LivePreset) {
-    if (!cfg) return;
+  const routePresetLabel: Record<LivePreset, string> = {
+    "fast-hybrid": "Route-3b 极速混合",
+    early20s: "Early20s 提前20秒早鸟",
+    "fast-fak": "Fast-FAK 极速直吃",
+  };
+
+  function applyPresetDraft(
+    next: LiveEngineConfig,
+    label: string,
+    clearBands?: Partial<{ volRev: boolean; trng: boolean; bookLead: boolean }>,
+  ) {
     setHasLocalEdits(true);
-    setStatusNotice("");
-    setDraft({ ...cfg, ...presetDefaults(preset), preset });
+    setErr("");
+    if (clearBands) {
+      setTouchedBands((prev) => ({
+        volRev: clearBands.volRev ? false : prev.volRev,
+        trng: clearBands.trng ? false : prev.trng,
+        bookLead: clearBands.bookLead ? false : prev.bookLead,
+      }));
+    }
+    setDraft(next);
+    setStatusNotice(
+      `已切换并恢复「${label}」预设默认参数（八档本金与全局风控不变）`,
+    );
+  }
+
+  function selectPreset(preset: LivePreset) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(
+      applyRoutePresetDefaults(cfg, preset),
+      routePresetLabel[preset],
+    );
+  }
+
+  function selectLowStreakPreset(preset: LowStreakPreset) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(applyLowStreakPresetDefaults(cfg, preset), preset);
+  }
+
+  function selectVolRevPreset(preset: VolRevPreset) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(applyVolRevPresetDefaults(cfg, preset), preset, {
+      volRev: true,
+      trng: preset !== "volrev-pure",
+    });
+  }
+
+  function selectBookLeadPreset(preset: BookLeadPreset) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(applyBookLeadPresetDefaults(cfg, preset), preset, {
+      bookLead: true,
+    });
+  }
+
+  function selectTrngBoostMode(mode: TrngBoostMode) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(
+      applyTrngBoostModeDefaults(cfg, mode),
+      trngBoostModeLabel[mode],
+      {
+        trng: true,
+        bookLead: TRNG_BOOST_PRESETS[mode]?.bookLeadFusion !== null,
+      },
+    );
+  }
+
+  function selectProvisionalMode(mode: ProvisionalSettlementMode) {
+    if (!cfg || snap?.phase === "running") return;
+    applyPresetDraft(
+      applyProvisionalModeDefaults(cfg, mode),
+      provisionalModeLabel[mode],
+    );
   }
 
   function validateDraftOrFocus(): boolean {
@@ -1497,10 +1569,13 @@ export default function LiveConsole({ now }: { now: number }) {
                             disabled={isRunning}
                             checked={selected}
                             onChange={() =>
-                              updateDraft({
-                                lowStreakPreset: pid as LowStreakPreset,
-                              })
+                              selectLowStreakPreset(pid as LowStreakPreset)
                             }
+                            onClick={() => {
+                              if (selected) {
+                                selectLowStreakPreset(pid as LowStreakPreset);
+                              }
+                            }}
                           />
                           <span>
                             <b>{title}</b>
@@ -1579,10 +1654,13 @@ export default function LiveConsole({ now }: { now: number }) {
                               disabled={isRunning}
                               checked={selected}
                               onChange={() =>
-                                updateDraft({
-                                  volRevPreset: pid as VolRevPreset,
-                                })
+                                selectVolRevPreset(pid as VolRevPreset)
                               }
+                              onClick={() => {
+                                if (selected) {
+                                  selectVolRevPreset(pid as VolRevPreset);
+                                }
+                              }}
                             />
                             <span>
                               <b>{title}</b>
@@ -1840,10 +1918,13 @@ export default function LiveConsole({ now }: { now: number }) {
                                 disabled={isRunning}
                                 checked={selected}
                                 onChange={() =>
-                                  updateDraft({
-                                    bookLeadPreset: pid as BookLeadPreset,
-                                  })
+                                  selectBookLeadPreset(pid as BookLeadPreset)
                                 }
+                                onClick={() => {
+                                  if (selected) {
+                                    selectBookLeadPreset(pid as BookLeadPreset);
+                                  }
+                                }}
                               />
                               <span>
                                 <b>{title}</b>
@@ -2068,10 +2149,13 @@ export default function LiveConsole({ now }: { now: number }) {
                               disabled={isRunning}
                               checked={selected}
                               onChange={() =>
-                                updateDraft({
-                                  trngBoostMode: mid as TrngBoostMode,
-                                })
+                                selectTrngBoostMode(mid as TrngBoostMode)
                               }
+                              onClick={() => {
+                                if (selected) {
+                                  selectTrngBoostMode(mid as TrngBoostMode);
+                                }
+                              }}
                             />
                             <span>
                               <b>{title}</b>
@@ -2133,10 +2217,13 @@ export default function LiveConsole({ now }: { now: number }) {
                               disabled={isRunning}
                               checked={selected}
                               onChange={() =>
-                                updateDraft({
-                                  trngBoostMode: mid as TrngBoostMode,
-                                })
+                                selectTrngBoostMode(mid as TrngBoostMode)
                               }
+                              onClick={() => {
+                                if (selected) {
+                                  selectTrngBoostMode(mid as TrngBoostMode);
+                                }
+                              }}
                             />
                             <span>
                               <b>{title}</b>
@@ -2479,40 +2566,49 @@ export default function LiveConsole({ now }: { now: number }) {
                 </div>
                 );
               })()}
+              <p className="v3-field-hint" style={{ margin: 0 }}>
+                提示：点击任意策略/模式预设（含再次点击当前预设）将同步恢复该预设对应的推荐参数，不影响八档本金与全局风控上限。
+              </p>
             </fieldset>
 
-            <div className="v3-preset-bar">
-              {(
-                [
+            <fieldset className="v3-tier-fieldset">
+              <legend>
+                盘前执行与路由预设（点击恢复对应提前秒数、买价上限与 FOK/Maker 默认，不影响八档本金与风控）
+              </legend>
+              <div className="v3-preset-bar">
+                {(
                   [
-                    "fast-hybrid",
-                    "Route-3b 极速混合（默认）",
-                    "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel)",
-                  ],
-                  [
-                    "early20s",
-                    "Early20s 提前20秒早鸟",
-                    "t∈[-20s,-1s] 1Hz扫描 · 时间衰减门槛 + -5pp未锁折价",
-                  ],
-                  [
-                    "fast-fak",
-                    "Fast-FAK 极速直吃",
-                    "t=-3s..-1s · 免排队等待 · ≤76¢ 直接 FAK/FOK 成交优先",
-                  ],
-                ] as const
-              ).map(([id, title, desc]) => (
-                <button
-                  key={id}
-                  type="button"
-                  disabled={isRunning}
-                  className={`v3-preset ${cfg.preset === id ? "selected" : ""}`}
-                  onClick={() => selectPreset(id)}
-                >
-                  <b>{title}</b>
-                  <small>{desc}</small>
-                </button>
-              ))}
-            </div>
+                    [
+                      "fast-hybrid",
+                      "Route-3b 极速混合（默认）",
+                      "t=-2s · ≤70¢ FOK + 70–76¢ PostOnly(2bp SpotCancel)",
+                    ],
+                    [
+                      "early20s",
+                      "Early20s 提前20秒早鸟",
+                      "t∈[-20s,-1s] 1Hz扫描 · 时间衰减门槛 + -5pp未锁折价",
+                    ],
+                    [
+                      "fast-fak",
+                      "Fast-FAK 极速直吃",
+                      "t=-3s..-1s · 免排队等待 · ≤76¢ 直接 FAK/FOK 成交优先",
+                    ],
+                  ] as const
+                ).map(([id, title, desc]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    disabled={isRunning}
+                    aria-pressed={cfg.preset === id}
+                    className={`v3-preset ${cfg.preset === id ? "selected" : ""}`}
+                    onClick={() => selectPreset(id)}
+                  >
+                    <b>{title}</b>
+                    <small>{desc}</small>
+                  </button>
+                ))}
+              </div>
+            </fieldset>
 
             <fieldset className="v3-tier-fieldset">
               <legend>
@@ -2555,11 +2651,17 @@ export default function LiveConsole({ now }: { now: number }) {
                         disabled={isRunning}
                         checked={selected}
                         onChange={() =>
-                          updateDraft({
-                            provisionalSettlementMode:
-                              mid as ProvisionalSettlementMode,
-                          })
+                          selectProvisionalMode(
+                            mid as ProvisionalSettlementMode,
+                          )
                         }
+                        onClick={() => {
+                          if (selected) {
+                            selectProvisionalMode(
+                              mid as ProvisionalSettlementMode,
+                            );
+                          }
+                        }}
                       />
                       <span>
                         <b>{title}</b>

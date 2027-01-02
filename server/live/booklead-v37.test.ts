@@ -188,7 +188,7 @@ function buildTrngWithUniform(
 
 describe("Pulse5 v3.7.0 BookLead20s Engine & TianjinTRNG Fusion Suite (0 REST, 0 Maker)", () => {
   it("preserves v3.7.0 defaults, validates new BookLead/Coincide bands, and migrates v3.6.0 configs seamlessly", () => {
-    expect(LIVE_ENGINE_VERSION).toBe("3.7.0");
+    expect(LIVE_ENGINE_VERSION).toBe("3.7.1");
     expect(DEFAULT_LIVE_CONFIG.executionMode).toBe("paper");
     expect(DEFAULT_LIVE_CONFIG.signalEngine).toBe("v24");
     expect(DEFAULT_LIVE_CONFIG.stakesUsd).toEqual([10, 10, 10, 10, 10, 10, 10, 10]);

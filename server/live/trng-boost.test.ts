@@ -108,7 +108,7 @@ function mulberry32(seed: number) {
 
 describe("Pulse5 v3.6.0 TianjinTRNG 5-Mode Boost Suite (Zero-REST, Zero-Maker)", () => {
   it("preserves exact MSB parity at theta=0.5, matches sigmoid(gamma*logit(p)) bit-for-bit, and hits exact statistical tilt frequencies", () => {
-    expect(LIVE_ENGINE_VERSION).toBe("3.7.0");
+    expect(LIVE_ENGINE_VERSION).toBe("3.7.1");
     expect(DEFAULT_LIVE_CONFIG.signalEngine).toBe("v24");
     expect(DEFAULT_LIVE_CONFIG.trngBoostMode).toBe("balanced-boost");
     expect(DEFAULT_LIVE_CONFIG.trngBoostMaxBuyPrice).toBe(0.72);

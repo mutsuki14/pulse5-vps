@@ -186,12 +186,15 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.7.0",
+      "Live Engine v3.7.1",
       "信号引擎选择",
       "LowStreak-20D",
       "VolRev-TRNG",
       "BookLead20s",
       "TianjinTRNG",
+      "点击任意策略/模式预设（含再次点击当前预设）将同步恢复该预设对应的推荐参数",
+      "盘前执行与路由预设",
+      'aria-pressed="true"',
       "连续轮次结算判定",
       "本地 60s-TWAP 置信边界秒判",
       "当前生效档位",
@@ -225,7 +228,7 @@ it("renders Pause & Adjust banner, tier selector and save-and-resume controls wh
     provisionalSettlementMode: "local_guarded",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.7.0",
+    version: "3.7.1",
     nowMs: 1800000298000,
     phase: "paused",
     executionMode: "live",
@@ -492,7 +495,7 @@ it("renders all 8 TianjinTRNG fusion/boost modes and active boost leg badge when
     trngBoostMode: "balanced-boost",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.7.0",
+    version: "3.7.1",
     nowMs: 1800000298000,
     phase: "idle",
     executionMode: "paper",
@@ -700,7 +703,7 @@ it("renders BookLead20s 3 positive-EV presets, debounce telemetry, and excludes 
     bookLeadPreset: "booklead-balanced",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.7.0",
+    version: "3.7.1",
     nowMs: 1800000291000,
     phase: "idle",
     executionMode: "paper",

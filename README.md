@@ -4,6 +4,11 @@
 
 研究看板保留行情图、历史回放、风控统计和 Gemini Decision 2（支持 Coinbase、Kraken、Bitstamp、Gate.io 及自动来源）。实盘引擎提供五套零阻塞信号引擎（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `BookLead20s` / `TianjinTRNG`）、用户自定义八档本金阶梯、可切换的本地 60s-TWAP 连续轮次防漏单预判与**不停机「暂停调整」机制**。详见[功能与工作台说明](docs/workbench.md)。
 
+## 3.7.1 点击预设自动回归默认参数（Live Engine v3.7）
+
+- **点击预设同步复位推荐参数**：在 `/live` 控制台中点击任意策略/模式预设（含 `BookLead20s` 3 档、`TianjinTRNG` 8 档融合/增效、`VolRev-TRNG` 3 档、`LowStreak-20D` 3 档、盘前路由预设 `fast-hybrid`/`early20s`/`fast-fak` 及本地预判模式 `local_guarded`，支持再次点击当前已选预设一键复位）时，自动把该预设管辖的可自定义参数回归为经盲测验证的默认值。
+- **全局资金与风控零误改**：切换或复位预设严格保留用户的八档本金、第 8 档循环开关、模拟/实盘模式、当前档位及单日支出/亏损/敞口/连错/时钟/盘口龄期上限，全面兼容不停机「暂停调整」。
+
 ## 3.7.0 新增 BookLead20s 优势开局引擎与天津天气融合三档（Live Engine v3.7）
 
 **默认保持 `v24` 信号引擎、八档等额（`$10 × 8`）、安全模拟模式（Paper）与「本地 60s-TWAP 置信边界秒判（`4.0bp`）」。** 3.7.0 新增第 5 套零阻塞正 EV 实盘引擎 **`BookLead20s`（`booklead-20s`）**（仅开放经 19.16 天 Blind OOS 验证的正 EV 优势方 3 档：`booklead-balanced`[默认推荐]、`booklead-pure`、`booklead-pure-20s`，采用整秒去重防抖与健康点差过滤，严禁已证伪的高危劣势方），并在现有 **`TianjinTRNG`** 内新增 3 档经盲测胜出的优势开局融合模式：`booklead-k1`（★ 0 错提前 45s 天气 → ≥1 错切 61¢ 正 EV 优势开局回本）、`booklead-3tier`（0 错天气 → 1–3 错优势开局 → 仅极端 ≥4 错切 `+60s` 护盾兜底）与 `booklead-coincide`（优势开局 × 天气同向共振门控，支持 75% C3 / 50% C2，反向跳过绝不吃毒单），全模式纯 FOK/FAK 吃单（禁用已证伪的平盘互补与 Maker），热路径保持 **0 阻塞 REST**，全面兼容暂停调整、八档本金与本地 60s-TWAP 预判，SQLite `v3.0`–`v3.6` 无损升级。

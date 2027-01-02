@@ -8,7 +8,11 @@ import type {
   TrngStatusSnapshot,
 } from "./tianjin-trng";
 import { TRNG_BOOST_PRESETS } from "./tianjin-trng";
-import type { VolRevPreset, VolRevRegime } from "./volrev-trng";
+import {
+  VOLREV_PRESETS,
+  type VolRevPreset,
+  type VolRevRegime,
+} from "./volrev-trng";
 
 export type { BookLeadPreset } from "./booklead-20s";
 export type { LowStreakPreset } from "./lowstreak-20d";
@@ -20,7 +24,7 @@ export type {
 } from "./tianjin-trng";
 export type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
-export const LIVE_ENGINE_VERSION = "3.7.0" as const;
+export const LIVE_ENGINE_VERSION = "3.7.1" as const;
 
 export type SignalEngineId =
   | "v24"
@@ -673,20 +677,27 @@ export function validateStakesUsd(
 }
 
 export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
+  const sharedRouteDefaults = {
+    maxBuyPrice: DEFAULT_LIVE_CONFIG.maxBuyPrice,
+    makerOffset: DEFAULT_LIVE_CONFIG.makerOffset,
+    makerCancelAfterOpenSec: DEFAULT_LIVE_CONFIG.makerCancelAfterOpenSec,
+    spotCancelBp: DEFAULT_LIVE_CONFIG.spotCancelBp,
+    minMarketProb: DEFAULT_LIVE_CONFIG.minMarketProb,
+    maxModelDivergence: DEFAULT_LIVE_CONFIG.maxModelDivergence,
+  };
   if (preset === "early20s") {
     return {
+      ...sharedRouteDefaults,
       preset: "early20s",
       leadSec: 20,
       fokCap: 0.7,
       fokSweepCap: 0.74,
       enableMaker: true,
-      makerOffset: 0.02,
-      makerCancelAfterOpenSec: 20,
-      spotCancelBp: 2.0,
     };
   }
   if (preset === "fast-fak") {
     return {
+      ...sharedRouteDefaults,
       preset: "fast-fak",
       leadSec: 3,
       fokCap: 0.76,
@@ -695,15 +706,148 @@ export function presetDefaults(preset: LivePreset): Partial<LiveEngineConfig> {
     };
   }
   return {
+    ...sharedRouteDefaults,
     preset: "fast-hybrid",
     leadSec: 2,
     fokCap: 0.7,
     fokSweepCap: 0.74,
     enableMaker: true,
-    makerOffset: 0.02,
-    makerCancelAfterOpenSec: 20,
-    spotCancelBp: 2.0,
   };
+}
+
+/** Single-source-of-truth default parameter patch for BookLead20s sub-presets. */
+export function bookLeadPresetDefaults(
+  preset: BookLeadPreset,
+): Partial<LiveEngineConfig> {
+  const rule =
+    BOOKLEAD_PRESETS[preset] ?? BOOKLEAD_PRESETS["booklead-balanced"];
+  return {
+    bookLeadPreset: rule.id,
+    bookLeadMinDiff: rule.minDiff,
+    bookLeadMinBuyPrice: rule.minAsk,
+    bookLeadMaxBuyPrice: rule.maxAsk,
+    bookLeadMaxOverround: rule.maxOverround,
+  };
+}
+
+/** Single-source-of-truth default parameter patch for TianjinTRNG 8 boost/fusion modes. */
+export function trngBoostModeDefaults(
+  mode: TrngBoostMode,
+): Partial<LiveEngineConfig> {
+  const rule =
+    TRNG_BOOST_PRESETS[mode] ?? TRNG_BOOST_PRESETS["balanced-boost"];
+  const blBal = BOOKLEAD_PRESETS["booklead-balanced"];
+  const patch: Partial<LiveEngineConfig> = {
+    trngBoostMode: rule.id,
+    trngMinBuyPrice:
+      rule.minAskFloorOverride ?? DEFAULT_LIVE_CONFIG.trngMinBuyPrice,
+    trngMaxBuyPrice: DEFAULT_LIVE_CONFIG.trngMaxBuyPrice,
+  };
+  if (rule.usesBoostMaxBuyPrice) {
+    patch.trngBoostMaxBuyPrice = DEFAULT_LIVE_CONFIG.trngBoostMaxBuyPrice;
+  }
+  if (rule.shield60Prior < 99) {
+    patch.shieldMaxBuyPrice = DEFAULT_LIVE_CONFIG.shieldMaxBuyPrice;
+  }
+  if (rule.bookLeadFusion !== null) {
+    patch.bookLeadMinDiff = blBal.minDiff;
+    patch.bookLeadMinBuyPrice = blBal.minAsk;
+    patch.bookLeadMaxBuyPrice = blBal.maxAsk;
+    patch.bookLeadMaxOverround = blBal.maxOverround;
+    if (rule.bookLeadFusion === "coincide") {
+      patch.trngCoincideTilt = DEFAULT_LIVE_CONFIG.trngCoincideTilt;
+    }
+  }
+  return patch;
+}
+
+/** Single-source-of-truth default parameter patch for VolRev-TRNG sub-presets. */
+export function volRevPresetDefaults(
+  preset: VolRevPreset,
+): Partial<LiveEngineConfig> {
+  const rule = VOLREV_PRESETS[preset] ?? VOLREV_PRESETS["volrev-pro"];
+  return {
+    volRevPreset: rule.id,
+    volRevMinBuyPrice: rule.revPriceBand[0],
+    volRevMaxBuyPrice: rule.revPriceBand[1],
+    ...(rule.enableTrng
+      ? {
+          trngMinBuyPrice: rule.trngPriceBand[0],
+          trngMaxBuyPrice: rule.trngPriceBand[1],
+        }
+      : {}),
+  };
+}
+
+/** Single-source-of-truth default parameter patch for LowStreak-20D sub-presets. */
+export function lowStreakPresetDefaults(
+  preset: LowStreakPreset,
+): Partial<LiveEngineConfig> {
+  return {
+    lowStreakPreset: preset,
+    shieldMaxBuyPrice: DEFAULT_LIVE_CONFIG.shieldMaxBuyPrice,
+  };
+}
+
+/** Single-source-of-truth default parameter patch for provisional settlement modes. */
+export function provisionalModeDefaults(
+  mode: ProvisionalSettlementMode,
+): Partial<LiveEngineConfig> {
+  return mode === "local_guarded"
+    ? {
+        provisionalSettlementMode: "local_guarded",
+        provisionalGuardBp: DEFAULT_LIVE_CONFIG.provisionalGuardBp,
+      }
+    : {
+        provisionalSettlementMode: mode,
+      };
+}
+
+/**
+ * Pure preset-reset appliers: reset ONLY preset-scoped customizable parameters to
+ * verified preset defaults while strictly preserving global capital/risk settings
+ * (executionMode, stakesUsd, cycleAfterEight, daily caps, exposure caps, clock/book age).
+ */
+export function applyRoutePresetDefaults(
+  cfg: LiveEngineConfig,
+  preset: LivePreset,
+): LiveEngineConfig {
+  return { ...cfg, ...presetDefaults(preset), preset };
+}
+
+export function applyBookLeadPresetDefaults(
+  cfg: LiveEngineConfig,
+  preset: BookLeadPreset,
+): LiveEngineConfig {
+  return { ...cfg, ...bookLeadPresetDefaults(preset) };
+}
+
+export function applyTrngBoostModeDefaults(
+  cfg: LiveEngineConfig,
+  mode: TrngBoostMode,
+): LiveEngineConfig {
+  return { ...cfg, ...trngBoostModeDefaults(mode) };
+}
+
+export function applyVolRevPresetDefaults(
+  cfg: LiveEngineConfig,
+  preset: VolRevPreset,
+): LiveEngineConfig {
+  return { ...cfg, ...volRevPresetDefaults(preset) };
+}
+
+export function applyLowStreakPresetDefaults(
+  cfg: LiveEngineConfig,
+  preset: LowStreakPreset,
+): LiveEngineConfig {
+  return { ...cfg, ...lowStreakPresetDefaults(preset) };
+}
+
+export function applyProvisionalModeDefaults(
+  cfg: LiveEngineConfig,
+  mode: ProvisionalSettlementMode,
+): LiveEngineConfig {
+  return { ...cfg, ...provisionalModeDefaults(mode) };
 }
 
 export function normalizeLiveConfig(
