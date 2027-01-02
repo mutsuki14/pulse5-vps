@@ -1,4 +1,6 @@
 import type { Direction, Signal, StreakSource } from "./pulse";
+import type { BookLeadPreset } from "./booklead-20s";
+import { BOOKLEAD_PRESETS } from "./booklead-20s";
 import type { LowStreakPreset } from "./lowstreak-20d";
 import type {
   TrngBoostLeg,
@@ -8,6 +10,7 @@ import type {
 import { TRNG_BOOST_PRESETS } from "./tianjin-trng";
 import type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
+export type { BookLeadPreset } from "./booklead-20s";
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type {
   TrngBoostLeg,
@@ -17,12 +20,13 @@ export type {
 } from "./tianjin-trng";
 export type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
-export const LIVE_ENGINE_VERSION = "3.6.0" as const;
+export const LIVE_ENGINE_VERSION = "3.7.0" as const;
 
 export type SignalEngineId =
   | "v24"
   | "lowstreak-20d"
   | "volrev-trng"
+  | "booklead-20s"
   | "tianjin-trng";
 
 export type ProvisionalSettlementMode =
@@ -105,11 +109,11 @@ export type FeedSourceId = "coinbase" | "kraken" | "bitstamp" | "binance_1s";
 export type LiveEngineConfig = {
   /** Paper/Shadow mode is the mandatory safe default; Live requires explicit unlock + session grant. */
   executionMode: ExecutionMode;
-  /** First-class signal engine: proven V2.4 (default), LowStreak-20D, VolRev-TRNG, or TianjinTRNG. */
+  /** First-class signal engine: proven V2.4 (default), LowStreak-20D, VolRev-TRNG, BookLead20s, or TianjinTRNG. */
   signalEngine: SignalEngineId;
   /** Preset for LowStreak-20D HybridGuard K=2 (`hybrid-quality` default, `hybrid-floor20`, `hybrid-balanced`). */
   lowStreakPreset: LowStreakPreset;
-  /** Dedicated max buy price for LowStreak-20D 2+ consecutive-loss t+60s confirmation shield (0.60..0.96, default 0.90). */
+  /** Dedicated max buy price for LowStreak-20D / TianjinTRNG t+60s confirmation shield (0.60..0.96, default 0.90). */
   shieldMaxBuyPrice: number;
   /** Preset for VolRev-TRNG (`volrev-pro` default, `volrev-pure`, `volrev-allweather`). */
   volRevPreset: VolRevPreset;
@@ -117,14 +121,26 @@ export type LiveEngineConfig = {
   volRevMinBuyPrice: number;
   /** Dedicated max buy price for VolRev-TRNG exhaustion reversal orders (0.50..0.90, default 0.70). */
   volRevMaxBuyPrice: number;
+  /** Preset for standalone BookLead20s positive-EV favorite-follow (`booklead-balanced` default, `booklead-pure`, `booklead-pure-20s`). */
+  bookLeadPreset: BookLeadPreset;
+  /** Minimum dual-side ask spread |upAsk - downAsk| for BookLead20s & TRNG fusion (0.04..0.40, default 0.16). */
+  bookLeadMinDiff: number;
+  /** Minimum favorite ask price for BookLead20s & TRNG fusion (0.50..0.85, default 0.58). */
+  bookLeadMinBuyPrice: number;
+  /** Maximum favorite ask price for BookLead20s & TRNG fusion (0.54..0.90, default 0.68). */
+  bookLeadMaxBuyPrice: number;
+  /** Maximum healthy book overround upAsk + downAsk for BookLead20s & TRNG fusion (1.00..1.10, default 1.03). */
+  bookLeadMaxOverround: number;
   /** Dedicated min buy price for TianjinTRNG & VolRev TRNG fallback balanced band (0.05..0.80, default 0.45). */
   trngMinBuyPrice: number;
   /** Dedicated max buy price for classic/early45 TianjinTRNG & VolRev TRNG fallback balanced band (0.50..0.85, default 0.55). */
   trngMaxBuyPrice: number;
-  /** Boost mode for standalone TianjinTRNG (`balanced-boost` default, `pure-shield`, `low-bleed`, `early45`, `classic`). */
+  /** Boost/fusion mode for standalone TianjinTRNG (8 verified modes; default `balanced-boost`, recommends `booklead-k1`). */
   trngBoostMode: TrngBoostMode;
   /** Dedicated max buy price for TianjinTRNG boost modes (`balanced-boost`/`pure-shield`/`low-bleed`, 0.55..0.85, default 0.72). */
   trngBoostMaxBuyPrice: number;
+  /** Favorite-side coincidence probability tilt for `tianjin-trng` `booklead-coincide` mode (0.50..0.90, default 0.75 = C3, 0.50 = C2). */
+  trngCoincideTilt: number;
   preset: LivePreset;
   /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
   leadSec: number;
@@ -192,10 +208,16 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   volRevPreset: "volrev-pro",
   volRevMinBuyPrice: 0.45,
   volRevMaxBuyPrice: 0.7,
+  bookLeadPreset: "booklead-balanced",
+  bookLeadMinDiff: 0.16,
+  bookLeadMinBuyPrice: 0.58,
+  bookLeadMaxBuyPrice: 0.68,
+  bookLeadMaxOverround: 1.03,
   trngMinBuyPrice: 0.45,
   trngMaxBuyPrice: 0.55,
   trngBoostMode: "balanced-boost",
   trngBoostMaxBuyPrice: 0.72,
+  trngCoincideTilt: 0.75,
   preset: "fast-hybrid",
   leadSec: 2,
   stakesUsd: [...DEFAULT_EIGHT_TIER_STAKES] as EightTierStakes,
@@ -247,6 +269,7 @@ const ENGINE_DIFF_NAMES: Record<SignalEngineId, string> = {
   v24: "V2.4",
   "lowstreak-20d": "LowStreak-20D",
   "volrev-trng": "VolRev-TRNG",
+  "booklead-20s": "BookLead20s",
   "tianjin-trng": "TianjinTRNG",
 };
 
@@ -257,6 +280,9 @@ const PROV_DIFF_NAMES: Record<ProvisionalSettlementMode, string> = {
 };
 
 const TRNG_BOOST_DIFF_NAMES: Record<TrngBoostMode, string> = {
+  "booklead-k1": "优势开局回本(K=1)",
+  "booklead-3tier": "三阶神盾(天气→优势→4错60s)",
+  "booklead-coincide": "优势×天气同向共振",
   "balanced-boost": "均衡增效",
   "pure-shield": "原味护盾",
   "low-bleed": "低抽水冲正",
@@ -265,13 +291,43 @@ const TRNG_BOOST_DIFF_NAMES: Record<TrngBoostMode, string> = {
 };
 
 /**
- * Effective pre-open actionable lead window in seconds (expands to 45s for `tianjin-trng` + `early45`).
+ * Effective pre-open actionable lead window in seconds:
+ *   - `booklead-20s`: preset window (`booklead-balanced`: 10s, `booklead-pure`: 15s, `booklead-pure-20s`: 20s).
+ *   - `tianjin-trng`:
+ *       * `early45`: max(leadSec, 45)
+ *       * `booklead-k1`: prior === 0 -> max(leadSec, 45), prior >= 1 -> 10
+ *       * `booklead-3tier`: prior === 0 -> max(leadSec, 45), prior in 1..3 -> 10, prior >= 4 -> 0 (+60s shield)
+ *       * `booklead-coincide`: 10
+ *       * others: config.leadSec
  */
 export function effectivePreOpenLeadSec(
-  config: Pick<LiveEngineConfig, "signalEngine" | "trngBoostMode" | "leadSec">,
+  config: Pick<
+    LiveEngineConfig,
+    "signalEngine" | "trngBoostMode" | "leadSec"
+  > & { bookLeadPreset?: BookLeadPreset },
+  streakPrior = 0,
 ): number {
+  const prior =
+    Number.isSafeInteger(streakPrior) && streakPrior >= 0 ? streakPrior : 0;
+  if (config.signalEngine === "booklead-20s") {
+    const preset = config.bookLeadPreset ?? "booklead-balanced";
+    const rule = BOOKLEAD_PRESETS[preset] ?? BOOKLEAD_PRESETS["booklead-balanced"];
+    return Math.abs(rule.dtStart);
+  }
   if (config.signalEngine === "tianjin-trng") {
-    const override = TRNG_BOOST_PRESETS[config.trngBoostMode]?.leadSecOverride;
+    const rule = TRNG_BOOST_PRESETS[config.trngBoostMode];
+    if (rule?.bookLeadFusion === "k1") {
+      return prior === 0 ? Math.max(config.leadSec, 45) : 10;
+    }
+    if (rule?.bookLeadFusion === "3tier") {
+      if (prior === 0) return Math.max(config.leadSec, 45);
+      if (prior <= 3) return 10;
+      return 0;
+    }
+    if (rule?.bookLeadFusion === "coincide") {
+      return 10;
+    }
+    const override = rule?.leadSecOverride;
     if (override !== null && override !== undefined) {
       return Math.max(config.leadSec, override);
     }
@@ -284,11 +340,15 @@ export function effectivePreOpenLeadSec(
  */
 export function engineUsesShield60(
   config: Pick<LiveEngineConfig, "signalEngine" | "trngBoostMode">,
+  streakPrior?: number,
 ): boolean {
-  if (config.signalEngine === "lowstreak-20d") return true;
+  if (config.signalEngine === "lowstreak-20d") {
+    return streakPrior === undefined ? true : streakPrior >= 2;
+  }
   if (config.signalEngine === "tianjin-trng") {
     const rule = TRNG_BOOST_PRESETS[config.trngBoostMode];
-    return !!rule && rule.shield60Prior < 99;
+    if (!rule || rule.shield60Prior >= 99) return false;
+    return streakPrior === undefined ? true : streakPrior >= rule.shield60Prior;
   }
   return false;
 }
@@ -328,25 +388,46 @@ export function describeConfigChanges(
       `VolRev 参数(${next.volRevPreset} · 反转 ${(next.volRevMinBuyPrice * 100).toFixed(0)}–${(next.volRevMaxBuyPrice * 100).toFixed(0)}¢ · 天气 ${(next.trngMinBuyPrice * 100).toFixed(0)}–${(next.trngMaxBuyPrice * 100).toFixed(0)}¢)`,
     );
   } else if (
+    next.signalEngine === "booklead-20s" &&
+    (prev.bookLeadPreset !== next.bookLeadPreset ||
+      prev.bookLeadMinDiff !== next.bookLeadMinDiff ||
+      prev.bookLeadMinBuyPrice !== next.bookLeadMinBuyPrice ||
+      prev.bookLeadMaxBuyPrice !== next.bookLeadMaxBuyPrice ||
+      prev.bookLeadMaxOverround !== next.bookLeadMaxOverround)
+  ) {
+    changes.push(
+      `BookLead20s(${next.bookLeadPreset} · 差≥${(next.bookLeadMinDiff * 100).toFixed(0)}¢ · ${(next.bookLeadMinBuyPrice * 100).toFixed(0)}–${(next.bookLeadMaxBuyPrice * 100).toFixed(0)}¢ · ov≤${next.bookLeadMaxOverround.toFixed(2)})`,
+    );
+  } else if (
     next.signalEngine === "tianjin-trng" &&
     (prev.trngBoostMode !== next.trngBoostMode ||
       prev.trngMinBuyPrice !== next.trngMinBuyPrice ||
       prev.trngMaxBuyPrice !== next.trngMaxBuyPrice ||
       prev.trngBoostMaxBuyPrice !== next.trngBoostMaxBuyPrice ||
+      prev.trngCoincideTilt !== next.trngCoincideTilt ||
+      prev.bookLeadMinDiff !== next.bookLeadMinDiff ||
+      prev.bookLeadMinBuyPrice !== next.bookLeadMinBuyPrice ||
+      prev.bookLeadMaxBuyPrice !== next.bookLeadMaxBuyPrice ||
+      prev.bookLeadMaxOverround !== next.bookLeadMaxOverround ||
       prev.shieldMaxBuyPrice !== next.shieldMaxBuyPrice)
   ) {
-    const usesBoostCap =
-      TRNG_BOOST_PRESETS[next.trngBoostMode]?.usesBoostMaxBuyPrice ?? false;
+    const rule = TRNG_BOOST_PRESETS[next.trngBoostMode];
+    const usesBoostCap = rule?.usesBoostMaxBuyPrice ?? false;
     const cap = usesBoostCap ? next.trngBoostMaxBuyPrice : next.trngMaxBuyPrice;
-    const lo =
-      TRNG_BOOST_PRESETS[next.trngBoostMode]?.minAskFloorOverride ??
-      next.trngMinBuyPrice;
+    const lo = rule?.minAskFloorOverride ?? next.trngMinBuyPrice;
     const shieldPart =
-      (TRNG_BOOST_PRESETS[next.trngBoostMode]?.shield60Prior ?? 99) < 99
+      (rule?.shield60Prior ?? 99) < 99
         ? ` · 护盾≤${(next.shieldMaxBuyPrice * 100).toFixed(0)}¢`
         : "";
+    const fusionPart = rule?.bookLeadFusion
+      ? ` · 优势 ${(next.bookLeadMinBuyPrice * 100).toFixed(0)}–${(next.bookLeadMaxBuyPrice * 100).toFixed(0)}¢${
+          rule.bookLeadFusion === "coincide"
+            ? ` θ=${Math.round(next.trngCoincideTilt * 100)}%`
+            : ""
+        }`
+      : "";
     changes.push(
-      `TRNG 模式(${TRNG_BOOST_DIFF_NAMES[next.trngBoostMode]} · ${(lo * 100).toFixed(0)}–${(cap * 100).toFixed(0)}¢${shieldPart})`,
+      `TRNG 模式(${TRNG_BOOST_DIFF_NAMES[next.trngBoostMode]} · ${(lo * 100).toFixed(0)}–${(cap * 100).toFixed(0)}¢${fusionPart}${shieldPart})`,
     );
   }
 
@@ -449,7 +530,14 @@ export function validatePriceBands(
     | "trngMaxBuyPrice"
     | "volRevMinBuyPrice"
     | "volRevMaxBuyPrice"
-  > & { trngBoostMaxBuyPrice?: number },
+  > & {
+    trngBoostMaxBuyPrice?: number;
+    bookLeadMinDiff?: number;
+    bookLeadMinBuyPrice?: number;
+    bookLeadMaxBuyPrice?: number;
+    bookLeadMaxOverround?: number;
+    trngCoincideTilt?: number;
+  },
 ): string {
   const {
     trngMinBuyPrice,
@@ -457,6 +545,11 @@ export function validatePriceBands(
     trngBoostMaxBuyPrice = 0.72,
     volRevMinBuyPrice,
     volRevMaxBuyPrice,
+    bookLeadMinDiff = 0.16,
+    bookLeadMinBuyPrice = 0.58,
+    bookLeadMaxBuyPrice = 0.68,
+    bookLeadMaxOverround = 1.03,
+    trngCoincideTilt = 0.75,
   } = cfg;
   if (
     !Number.isFinite(trngMinBuyPrice) ||
@@ -501,6 +594,44 @@ export function validatePriceBands(
   }
   if (volRevMinBuyPrice >= volRevMaxBuyPrice - 1e-6) {
     return `VolRev 反转最低买价 (${(volRevMinBuyPrice * 100).toFixed(0)}¢) 须严格低于最高买价 (${(volRevMaxBuyPrice * 100).toFixed(0)}¢)`;
+  }
+  if (
+    !Number.isFinite(bookLeadMinDiff) ||
+    bookLeadMinDiff < 0.04 ||
+    bookLeadMinDiff > 0.4
+  ) {
+    return "BookLead 最小卖价差须在 0.04–0.40 之间";
+  }
+  if (
+    !Number.isFinite(bookLeadMinBuyPrice) ||
+    bookLeadMinBuyPrice < 0.5 ||
+    bookLeadMinBuyPrice > 0.85
+  ) {
+    return "BookLead 优势最低买价须在 0.50–0.85 之间";
+  }
+  if (
+    !Number.isFinite(bookLeadMaxBuyPrice) ||
+    bookLeadMaxBuyPrice < 0.54 ||
+    bookLeadMaxBuyPrice > 0.9
+  ) {
+    return "BookLead 优势最高买价须在 0.54–0.90 之间";
+  }
+  if (bookLeadMinBuyPrice >= bookLeadMaxBuyPrice - 1e-6) {
+    return `BookLead 优势最低买价 (${(bookLeadMinBuyPrice * 100).toFixed(0)}¢) 须严格低于最高买价 (${(bookLeadMaxBuyPrice * 100).toFixed(0)}¢)`;
+  }
+  if (
+    !Number.isFinite(bookLeadMaxOverround) ||
+    bookLeadMaxOverround < 1.0 ||
+    bookLeadMaxOverround > 1.1
+  ) {
+    return "BookLead 点差过充上限须在 1.00–1.10 之间";
+  }
+  if (
+    !Number.isFinite(trngCoincideTilt) ||
+    trngCoincideTilt < 0.5 ||
+    trngCoincideTilt > 0.9
+  ) {
+    return "同向共振顺势概率须在 0.50–0.90 之间";
   }
   return "";
 }
@@ -593,6 +724,7 @@ export function normalizeLiveConfig(
   const signalEngine: SignalEngineId =
     merged.signalEngine === "lowstreak-20d" ||
     merged.signalEngine === "volrev-trng" ||
+    merged.signalEngine === "booklead-20s" ||
     merged.signalEngine === "tianjin-trng"
       ? merged.signalEngine
       : "v24";
@@ -618,6 +750,27 @@ export function normalizeLiveConfig(
       clamp(merged.volRevMinBuyPrice, 0.05, 0.8, 0.45),
     ).toFixed(2),
   );
+  const bookLeadPreset: BookLeadPreset =
+    merged.bookLeadPreset === "booklead-pure" ||
+    merged.bookLeadPreset === "booklead-pure-20s" ||
+    merged.bookLeadPreset === "booklead-balanced"
+      ? merged.bookLeadPreset
+      : "booklead-balanced";
+  const bookLeadMinDiff = Number(
+    clamp(merged.bookLeadMinDiff, 0.04, 0.4, 0.16).toFixed(2),
+  );
+  const bookLeadMaxBuyPrice = Number(
+    clamp(merged.bookLeadMaxBuyPrice, 0.54, 0.9, 0.68).toFixed(2),
+  );
+  const bookLeadMinBuyPrice = Number(
+    Math.min(
+      Number((bookLeadMaxBuyPrice - 0.01).toFixed(2)),
+      clamp(merged.bookLeadMinBuyPrice, 0.5, 0.85, 0.58),
+    ).toFixed(2),
+  );
+  const bookLeadMaxOverround = Number(
+    clamp(merged.bookLeadMaxOverround, 1.0, 1.1, 1.03).toFixed(2),
+  );
   const trngMaxBuyPrice = Number(
     clamp(merged.trngMaxBuyPrice, 0.5, 0.85, 0.55).toFixed(2),
   );
@@ -631,6 +784,9 @@ export function normalizeLiveConfig(
     ).toFixed(2),
   );
   const trngBoostMode: TrngBoostMode =
+    merged.trngBoostMode === "booklead-k1" ||
+    merged.trngBoostMode === "booklead-3tier" ||
+    merged.trngBoostMode === "booklead-coincide" ||
     merged.trngBoostMode === "pure-shield" ||
     merged.trngBoostMode === "low-bleed" ||
     merged.trngBoostMode === "early45" ||
@@ -638,6 +794,9 @@ export function normalizeLiveConfig(
     merged.trngBoostMode === "balanced-boost"
       ? merged.trngBoostMode
       : "balanced-boost";
+  const trngCoincideTilt = Number(
+    clamp(merged.trngCoincideTilt, 0.5, 0.9, 0.75).toFixed(2),
+  );
   const streakSource: StreakSource =
     merged.streakSource === "spot" ||
     merged.streakSource === "dual" ||
@@ -698,10 +857,16 @@ export function normalizeLiveConfig(
     volRevPreset,
     volRevMinBuyPrice,
     volRevMaxBuyPrice,
+    bookLeadPreset,
+    bookLeadMinDiff,
+    bookLeadMinBuyPrice,
+    bookLeadMaxBuyPrice,
+    bookLeadMaxOverround,
     trngMinBuyPrice,
     trngMaxBuyPrice,
     trngBoostMode,
     trngBoostMaxBuyPrice,
+    trngCoincideTilt,
     preset,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
     stakesUsd,
@@ -840,7 +1005,23 @@ export type NextSlotTrngSummary = {
   flippedFromToxic?: boolean;
   toxicOriginalAsk?: number | null;
   signalFallbackToPure?: boolean;
+  coincideTilt?: number | null;
   priceBand?: [number, number];
+};
+
+export type NextSlotBookLeadSummary = {
+  preset: BookLeadPreset;
+  upAsk: number | null;
+  downAsk: number | null;
+  askDiff: number | null;
+  overround: number | null;
+  favSide: Signal;
+  favAsk: number | null;
+  sustainSec: number;
+  needSustainSec: number;
+  spotGapBp: number | null;
+  spotConfirmed: boolean;
+  stageNote: string;
 };
 
 export type NextSlotVolRevSummary = {
@@ -877,6 +1058,7 @@ export type NextSlotPrediction = {
   lowStreakLeg?: "open0" | "rev60" | null;
   trng?: NextSlotTrngSummary | null;
   volRev?: NextSlotVolRevSummary | null;
+  bookLead?: NextSlotBookLeadSummary | null;
   twapLockedSec: number;
   twapLockedPct: number;
   twapKnown: number | null;

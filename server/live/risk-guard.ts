@@ -1,4 +1,6 @@
 import { polymarketTakerFee } from "../../shared/engine";
+import { bookLeadRequiresSpot } from "../../shared/booklead-20s";
+import { TRNG_BOOST_PRESETS } from "../../shared/tianjin-trng";
 import {
   defaultLadderState,
   type LadderState,
@@ -25,6 +27,7 @@ export function evaluateHotGuard(params: {
   paused: boolean;
   config: LiveEngineConfig;
   ladder?: LadderState;
+  streakPrior?: number;
   risk: RiskSummary;
   prewarm: PrewarmSnapshot;
   signalHub: SignalHubSnapshot;
@@ -77,10 +80,34 @@ export function evaluateHotGuard(params: {
     };
   }
 
-  // 3. Signal Hub health quorum (v24 / lowstreak-20d / volrev-trng and ALL +60s confirmation shields require live spot feeds;
-  //    standalone tianjin-trng pre-open classic/early45/fallback-pure uses OS CSPRNG + prewarmed weather/drand/BTC tip so exchange WS is fail-soft).
-  const requiresLiveSpot =
-    config.signalEngine !== "tianjin-trng" || !isPreOpen;
+  // 3. Signal Hub health quorum:
+  //    - ALL +60s confirmation shields require live spot feeds.
+  //    - `booklead-20s`: `booklead-balanced` requires live spot (>=3bp TWAP confirm);
+  //      `booklead-pure` / `booklead-pure-20s` are 0-spot pure-book modes (fail-soft).
+  //    - `tianjin-trng`: `booklead-coincide` and `booklead-k1`/`booklead-3tier` at prior >= 1
+  //      require live spot (booklead-balanced / +60s shield); classic/early45/prior=0/other pre-open modes are fail-soft.
+  const prior =
+    typeof params.streakPrior === "number" && Number.isFinite(params.streakPrior)
+      ? params.streakPrior
+      : 0;
+  let requiresLiveSpot = true;
+  if (isPreOpen) {
+    if (config.signalEngine === "booklead-20s") {
+      requiresLiveSpot = bookLeadRequiresSpot(config.bookLeadPreset);
+    } else if (config.signalEngine === "tianjin-trng") {
+      const trngRule = TRNG_BOOST_PRESETS[config.trngBoostMode];
+      if (trngRule?.bookLeadFusion === "coincide") {
+        requiresLiveSpot = true;
+      } else if (
+        trngRule?.bookLeadFusion === "k1" ||
+        trngRule?.bookLeadFusion === "3tier"
+      ) {
+        requiresLiveSpot = prior >= 1;
+      } else {
+        requiresLiveSpot = false;
+      }
+    }
+  }
   if (requiresLiveSpot && !signalHub.usable) {
     return {
       ok: false,

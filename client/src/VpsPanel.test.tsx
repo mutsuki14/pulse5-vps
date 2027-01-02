@@ -186,10 +186,11 @@ it.each([true, false])(
       );
     const html = render();
     for (const phrase of [
-      "Live Engine v3.6.0",
+      "Live Engine v3.7.0",
       "信号引擎选择",
       "LowStreak-20D",
       "VolRev-TRNG",
+      "BookLead20s",
       "TianjinTRNG",
       "连续轮次结算判定",
       "本地 60s-TWAP 置信边界秒判",
@@ -224,7 +225,7 @@ it("renders Pause & Adjust banner, tier selector and save-and-resume controls wh
     provisionalSettlementMode: "local_guarded",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.6.0",
+    version: "3.7.0",
     nowMs: 1800000298000,
     phase: "paused",
     executionMode: "live",
@@ -481,7 +482,7 @@ it("accepts only a boolean daily opt-in and never caches the persisted digest cu
   daily = "yes";
   await expect(vpsCommand({ op: "status" })).rejects.toThrow("不完整");
 });
-it("renders all 5 TianjinTRNG boost modes and active boost leg badge when tianjin-trng is selected", () => {
+it("renders all 8 TianjinTRNG fusion/boost modes and active boost leg badge when tianjin-trng is selected", () => {
   tag(true);
   const cache = new QueryClient();
   cache.setQueryData(vpsQueryKey, server);
@@ -491,7 +492,7 @@ it("renders all 5 TianjinTRNG boost modes and active boost leg badge when tianji
     trngBoostMode: "balanced-boost",
   });
   cache.setQueryData(liveEngineKey, {
-    version: "3.6.0",
+    version: "3.7.0",
     nowMs: 1800000298000,
     phase: "idle",
     executionMode: "paper",
@@ -669,7 +670,11 @@ it("renders all 5 TianjinTRNG boost modes and active boost leg badge when tianji
     </QueryClientProvider>,
   );
   for (const phrase of [
-    "TianjinTRNG 增效模式",
+    "优势开局融合模式",
+    "经典与护盾增效模式",
+    "booklead-k1",
+    "booklead-3tier",
+    "booklead-coincide",
     "balanced-boost",
     "pure-shield",
     "low-bleed",
@@ -682,5 +687,203 @@ it("renders all 5 TianjinTRNG boost modes and active boost leg badge when tianji
   ]) {
     expect(html).toContain(phrase);
   }
+  cache.clear();
+});
+
+it("renders BookLead20s 3 positive-EV presets, debounce telemetry, and excludes underdog options", () => {
+  tag(true);
+  const cache = new QueryClient();
+  cache.setQueryData(vpsQueryKey, server);
+  const cfg = normalizeLiveConfig({
+    executionMode: "paper",
+    signalEngine: "booklead-20s",
+    bookLeadPreset: "booklead-balanced",
+  });
+  cache.setQueryData(liveEngineKey, {
+    version: "3.7.0",
+    nowMs: 1800000291000,
+    phase: "idle",
+    executionMode: "paper",
+    paused: false,
+    message: "引擎待命",
+    config: cfg,
+    wallet: {
+      owner: null,
+      wallet: null,
+      sessionAddress: null,
+      validUntil: null,
+      authorized: false,
+    },
+    signalHub: {
+      running: true,
+      usable: true,
+      activeSource: "coinbase",
+      spotUsd: 70030,
+      basisBp: 2,
+      crossReturnDiffBp: 0.1,
+      contextBarsReady: true,
+      contextLastBarT: 1800000240,
+      contextSource: "coinbase",
+      healthyUsdCount: 2,
+      sources: [],
+      reason: "ok",
+    },
+    trngStatus: {
+      running: true,
+      tianjinForecastMaxTempC: 2.5,
+      tianjinTempMinC: -4,
+      tianjinCurrentTempC: 0,
+      tianjinHumidityPct: 35,
+      weatherSource: "open-meteo",
+      weatherForecastDateBjt: "2027-01-02",
+      weatherUpdatedAtMs: 1800000000000,
+      drandRound: 35340000,
+      drandSource: "drand-quicknet",
+      drandUpdatedAtMs: 1800000000000,
+      btcBlockHeight: 982700,
+      btcTipSource: "mempool.space",
+      btcTipUpdatedAtMs: 1800000000000,
+      activeSourceCount: 7,
+      activeSources: [],
+    },
+    nextSlot: {
+      signalEngine: "booklead-20s",
+      slotT: 1800000300,
+      slotEndT: 1800000600,
+      nowMs: 1800000291000,
+      secondsToOpen: 9,
+      stage: "actionable",
+      lowStreakLeg: null,
+      trng: null,
+      volRev: null,
+      bookLead: {
+        preset: "booklead-balanced",
+        upAsk: 0.61,
+        downAsk: 0.4,
+        askDiff: 0.21,
+        overround: 1.01,
+        favSide: 1,
+        favAsk: 0.61,
+        sustainSec: 2,
+        needSustainSec: 2,
+        spotGapBp: 5.4,
+        spotConfirmed: true,
+        stageNote: "优势达标 2/2s · 准备直吃",
+      },
+      twapLockedSec: 51,
+      twapLockedPct: 85.0,
+      twapKnown: 70000,
+      spotUsd: 70038,
+      sourceUsed: "coinbase",
+      side: 1,
+      rawSide: 1,
+      zPre: null,
+      probSpot: 0.61,
+      probPosterior: 0.61,
+      needProb: null,
+      priorLosses: 0,
+      veto: null,
+      route: "fok",
+      routeReason: "booklead_fav_spot_ok · booklead_fok_ready",
+      bestAsk: 0.61,
+      vwapAsk: 0.61,
+      depthUsd: 260,
+      netEvCents: null,
+      limitPrice: 0.63,
+      prewarmed: true,
+      readyToFire: true,
+    },
+    prewarm: {
+      slotT: 1800000300,
+      slotEndT: 1800000600,
+      ready: true,
+      conditionId: "0x" + "cd".repeat(32),
+      upTokenId: "1",
+      downTokenId: "2",
+      version: "v2",
+      tickSize: 0.01,
+      minOrderSize: 5,
+      negRisk: false,
+      feeRate: 0.05,
+      feeExponent: 1,
+      acceptingOrders: true,
+      bookConnected: true,
+      bookReady: true,
+      bookAgeMs: 25,
+      up: null,
+      down: null,
+      accountCheckedAgeMs: null,
+      balanceUsd: null,
+      allowanceOk: false,
+      closeOnly: null,
+      country: null,
+      clockSynced: true,
+      clockDriftMs: 2,
+      clockRttMs: 10,
+      keepAliveWarm: true,
+      warmedInMs: 35,
+      issues: [],
+    },
+    ladder: {
+      status: "ready",
+      currentStep: 1,
+      currentStakeUsd: 10,
+      lastOrderId: null,
+      lastSlotT: null,
+      lastStep: null,
+      lastOutcome: null,
+      reason: "初始就绪 · 第 1 档",
+    },
+    risk: {
+      dailySpentUsd: 0,
+      dailyRealizedPnlUsd: 0,
+      openExposureUsd: 0,
+      consecutiveLosses: 0,
+      execPriorTier: 0,
+      lastMissDir: 0,
+      dailyLossTripped: false,
+      streakBrakeTripped: false,
+      killSwitched: false,
+      killSwitchReason: null,
+    },
+    latency: {
+      sampleCount: 0,
+      localP50Ms: null,
+      localP95Ms: null,
+      localP99Ms: null,
+      clobRttP50Ms: null,
+      zeroRestCompliant: true,
+    },
+    orders: [],
+    events: [],
+    stats: {
+      totalOrders: 0,
+      filledOrders: 0,
+      settledOrders: 0,
+      wins: 0,
+      losses: 0,
+      winRatePct: null,
+      realizedPnlUsd: 0,
+      totalFeesUsd: 0,
+    },
+  });
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={cache}>
+      <LiveConsole now={server.since + 87060} />
+    </QueryClientProvider>,
+  );
+  for (const phrase of [
+    "BookLead20s 优势开局预设",
+    "booklead-balanced",
+    "booklead-pure",
+    "booklead-pure-20s",
+    "防抖 2/2s",
+    "最小卖价差",
+    "健康点差上限",
+  ]) {
+    expect(html).toContain(phrase);
+  }
+  expect(html).not.toContain("underdog-pure");
+  expect(html).not.toContain("dog_ctrl_user");
   cache.clear();
 });

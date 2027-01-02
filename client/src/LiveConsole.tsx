@@ -17,6 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  BookLeadPreset,
   EightTierStakes,
   EngineSnapshot,
   LadderStep,
@@ -73,10 +74,16 @@ function configsEqual(a: LiveEngineConfig, b: LiveEngineConfig): boolean {
     a.volRevPreset !== b.volRevPreset ||
     a.volRevMinBuyPrice !== b.volRevMinBuyPrice ||
     a.volRevMaxBuyPrice !== b.volRevMaxBuyPrice ||
+    a.bookLeadPreset !== b.bookLeadPreset ||
+    a.bookLeadMinDiff !== b.bookLeadMinDiff ||
+    a.bookLeadMinBuyPrice !== b.bookLeadMinBuyPrice ||
+    a.bookLeadMaxBuyPrice !== b.bookLeadMaxBuyPrice ||
+    a.bookLeadMaxOverround !== b.bookLeadMaxOverround ||
     a.trngMinBuyPrice !== b.trngMinBuyPrice ||
     a.trngMaxBuyPrice !== b.trngMaxBuyPrice ||
     a.trngBoostMode !== b.trngBoostMode ||
     a.trngBoostMaxBuyPrice !== b.trngBoostMaxBuyPrice ||
+    a.trngCoincideTilt !== b.trngCoincideTilt ||
     a.preset !== b.preset ||
     a.leadSec !== b.leadSec ||
     a.cycleAfterEight !== b.cycleAfterEight ||
@@ -119,10 +126,14 @@ const engineLabel: Record<SignalEngineId, string> = {
   v24: "V2.4 盘前主力",
   "lowstreak-20d": "LowStreak-20D",
   "volrev-trng": "VolRev-TRNG 反转+天气",
+  "booklead-20s": "BookLead20s 优势开局",
   "tianjin-trng": "TianjinTRNG 真随机",
 };
 
 const trngBoostModeLabel: Record<TrngBoostMode, string> = {
+  "booklead-k1": "优势开局回本(K=1)",
+  "booklead-3tier": "三阶神盾(天气→优势→4错60s)",
+  "booklead-coincide": "优势×天气同向共振",
   "balanced-boost": "均衡增效",
   "pure-shield": "原味护盾",
   "low-bleed": "低抽水冲正",
@@ -137,6 +148,9 @@ const trngLegLabel: Record<TrngBoostLeg, string> = {
   trng_toxic_flip: "极毒顺势翻转",
   trng_preopen_shield: "2错盘前护盾",
   trng_shield60: "+60s确认护盾",
+  trng_booklead_k1_recovery: "1错切61¢优势回本",
+  trng_booklead_3tier_recovery: "三阶优势开局回本",
+  trng_booklead_coincide: "优势×天气同向共振",
 };
 
 const provisionalModeLabel: Record<ProvisionalSettlementMode, string> = {
@@ -172,7 +186,8 @@ export default function LiveConsole({ now }: { now: number }) {
   const [touchedBands, setTouchedBands] = useState<{
     volRev: boolean;
     trng: boolean;
-  }>({ volRev: false, trng: false });
+    bookLead: boolean;
+  }>({ volRev: false, trng: false, bookLead: false });
   const [submittedConfig, setSubmittedConfig] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -190,6 +205,7 @@ export default function LiveConsole({ now }: { now: number }) {
   const liveDialogRef = useRef<HTMLDialogElement>(null);
   const tierInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const volRevMinRef = useRef<HTMLInputElement>(null);
+  const bookLeadMinRef = useRef<HTMLInputElement>(null);
   const trngMinRef = useRef<HTMLInputElement>(null);
   const configSectionRef = useRef<HTMLElement>(null);
 
@@ -273,7 +289,31 @@ export default function LiveConsole({ now }: { now: number }) {
     setTargetStepDraft(null);
     setSubmittedConfig(false);
     setTouchedTiers(Array.from({ length: 8 }, () => false));
-    setTouchedBands({ volRev: false, trng: false });
+    setTouchedBands({ volRev: false, trng: false, bookLead: false });
+  }
+
+  function bookLeadBandError(): string {
+    if (!cfg || (!submittedConfig && !touchedBands.bookLead)) return "";
+    const diff = cfg.bookLeadMinDiff ?? 0.16;
+    const lo = cfg.bookLeadMinBuyPrice ?? 0.58;
+    const hi = cfg.bookLeadMaxBuyPrice ?? 0.68;
+    const ov = cfg.bookLeadMaxOverround ?? 1.03;
+    if (!Number.isFinite(diff) || diff < 0.04 || diff > 0.4) {
+      return "最小卖价差须在 0.04–0.40 之间";
+    }
+    if (!Number.isFinite(lo) || lo < 0.5 || lo > 0.85) {
+      return "优势最低买价须在 0.50–0.85 之间";
+    }
+    if (!Number.isFinite(hi) || hi < 0.54 || hi > 0.9) {
+      return "优势最高买价须在 0.54–0.90 之间";
+    }
+    if (lo >= hi - 1e-6) {
+      return "优势最低买价须严格低于最高买价";
+    }
+    if (!Number.isFinite(ov) || ov < 1.0 || ov > 1.1) {
+      return "点差过充上限须在 1.00–1.10 之间";
+    }
+    return "";
   }
 
   function volRevBandError(): string {
@@ -362,6 +402,8 @@ export default function LiveConsole({ now }: { now: number }) {
       setErr(bandErr);
       if (bandErr.includes("VolRev")) {
         volRevMinRef.current?.focus();
+      } else if (bandErr.includes("BookLead") || bandErr.includes("同向共振")) {
+        bookLeadMinRef.current?.focus();
       } else {
         trngMinRef.current?.focus();
       }
@@ -586,7 +628,7 @@ export default function LiveConsole({ now }: { now: number }) {
         <p className="pm-meta">
           为确保热路径零阻塞（0 次触发期 REST 核验）、多源 WebSocket 实时行情与
           CLOB L2 盘口长连接稳定运行，实盘引擎完全运行在 VPS / 本机进程内，
-          仅保留 V2.4 盘前主力、LowStreak-20D、VolRev-TRNG 与 TianjinTRNG 四套引擎。
+          保留 V2.4 盘前主力、LowStreak-20D、VolRev-TRNG、BookLead20s 优势开局与 TianjinTRNG 五套引擎。
         </p>
       </section>
     );
@@ -856,7 +898,9 @@ export default function LiveConsole({ now }: { now: number }) {
                   <span
                     className={`v3-badge ${
                       next.trng.effectiveLeg === "trng_toxic_flip" ||
-                      next.trng.effectiveLeg === "trng_preopen_shield"
+                      next.trng.effectiveLeg === "trng_preopen_shield" ||
+                      next.trng.effectiveLeg === "trng_booklead_k1_recovery" ||
+                      next.trng.effectiveLeg === "trng_booklead_3tier_recovery"
                         ? "warn"
                         : "ok"
                     }`}
@@ -870,6 +914,20 @@ export default function LiveConsole({ now }: { now: number }) {
                         : "待验"}
                   </span>
                 ) : null)}
+              {next.signalEngine === "booklead-20s" && next.bookLead && (
+                <span
+                  className={`v3-badge ${
+                    next.route !== "skip"
+                      ? "ok"
+                      : next.bookLead.sustainSec > 0
+                        ? "warn"
+                        : ""
+                  }`}
+                >
+                  {next.bookLead.preset} · 防抖 {next.bookLead.sustainSec}/
+                  {next.bookLead.needSustainSec}s
+                </span>
+              )}
               {next.signalEngine === "volrev-trng" && next.volRev && (
                 <span
                   className={`v3-badge ${
@@ -902,10 +960,12 @@ export default function LiveConsole({ now }: { now: number }) {
             >
               <span>
                 {next.signalEngine === "tianjin-trng"
-                  ? "下轮真随机锁轮窗口进度（外部熵源后台预热 · 0 阻塞 REST）"
-                  : next.signalEngine === "volrev-trng"
-                    ? "下轮大波动衰竭评估与 60s-TWAP 窗口进度（0 阻塞 REST）"
-                    : "60s-TWAP 窗口锁定进度"}
+                  ? "下轮真随机锁轮 / 优势开局融合窗口进度（0 阻塞 REST）"
+                  : next.signalEngine === "booklead-20s"
+                    ? "下轮盘前 20s 优势开局整秒防抖扫描进度（0 阻塞 REST）"
+                    : next.signalEngine === "volrev-trng"
+                      ? "下轮大波动衰竭评估与 60s-TWAP 窗口进度（0 阻塞 REST）"
+                      : "60s-TWAP 窗口锁定进度"}
               </span>
               <span className="mono">
                 {next.twapLockedSec}/60s ({next.twapLockedPct.toFixed(1)}%)
@@ -938,7 +998,14 @@ export default function LiveConsole({ now }: { now: number }) {
                           : next.trng.effectiveLeg === "trng_toxic_flip" &&
                               next.trng.toxicOriginalAsk != null
                             ? ` (${(next.trng.toxicOriginalAsk * 100).toFixed(0)}¢)`
-                            : ""
+                            : next.trng.effectiveLeg === "trng_booklead_coincide" &&
+                                next.trng.coincideTilt != null
+                              ? ` θ=${Math.round(next.trng.coincideTilt * 100)}%`
+                              : ""
+                      }${
+                        next.bookLead
+                          ? ` · 防抖${next.bookLead.sustainSec}/${next.bookLead.needSustainSec}s`
+                          : ""
                       }${
                         next.trng.priceBand
                           ? ` · ${Math.round(next.trng.priceBand[0] * 100)}–${Math.round(next.trng.priceBand[1] * 100)}¢`
@@ -963,6 +1030,42 @@ export default function LiveConsole({ now }: { now: number }) {
                   {next.trng?.digestShort
                     ? `#${next.trng.digestShort.slice(0, 8)} · ${next.trng.activeSourceCount} 源`
                     : `${snap.trngStatus?.activeSourceCount ?? 0} 源在线`}
+                </strong>
+              </div>
+            </div>
+          ) : next.signalEngine === "booklead-20s" ? (
+            <div className="v3-kpi-row">
+              <div className="v3-kpi">
+                <small>下轮优势方向 / 路由</small>
+                <strong>
+                  <Side value={next.side || next.rawSide} /> ·{" "}
+                  {next.route.toUpperCase()}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>Up / Down 卖一与价差</small>
+                <strong>
+                  {next.bookLead
+                    ? `${fmtCents(next.bookLead.upAsk)} / ${fmtCents(next.bookLead.downAsk)} (Δ${fmtCents(next.bookLead.askDiff)})`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>过充 / 连续整秒防抖</small>
+                <strong>
+                  {next.bookLead
+                    ? `ov ${next.bookLead.overround != null ? next.bookLead.overround.toFixed(3) : "—"} · ${next.bookLead.sustainSec}/${next.bookLead.needSustainSec}s`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>现货 60s-TWAP 偏离</small>
+                <strong>
+                  {next.bookLead?.spotGapBp != null
+                    ? `${next.bookLead.spotGapBp >= 0 ? "+" : ""}${next.bookLead.spotGapBp.toFixed(1)}bp (${next.bookLead.spotConfirmed ? "同向✓" : "待确认"})`
+                    : next.bookLead?.spotConfirmed
+                      ? "纯盘口无需现货 ✓"
+                      : "等待行情"}
                 </strong>
               </div>
             </div>
@@ -1298,7 +1401,7 @@ export default function LiveConsole({ now }: { now: number }) {
             )}
 
             <fieldset className="v3-tier-fieldset">
-              <legend>信号引擎选择（全部引擎热路径 0 阻塞 REST）</legend>
+              <legend>信号引擎选择（5 套零阻塞引擎 · 热路径 0 REST）</legend>
               <div className="v3-radio-grid">
                 {(
                   [
@@ -1318,9 +1421,14 @@ export default function LiveConsole({ now }: { now: number }) {
                       "单根/15m 累计大波动 + 末 1m 回吐押反转（45–70¢），小波动回退均衡天津天气（45–55¢）",
                     ],
                     [
+                      "booklead-20s",
+                      "BookLead20s（盘前20s优势开局 · 正EV高频）",
+                      "盘前 10–20s 跟随 ≥58 vs 42¢ 优势方 + 整秒防抖 + 点差≤1.03（盲测 +2.93%~+4.64%，56–101单/天，八档0爆）",
+                    ],
+                    [
                       "tianjin-trng",
-                      "TianjinTRNG（天津天气真随机 · 5档增效）",
-                      "分钟时间 + 天津预报最高温 + drand + BTC块哈希 + OS 256位真随机，支持均衡增效/原味护盾/低抽水/提前45s/经典原版",
+                      "TianjinTRNG（天津天气真随机 · 8档融合/增效）",
+                      "分钟时间 + 天津预报最高温 + drand + BTC块哈希 + OS 256位真随机，支持 3 档优势开局正EV融合与 5 档经典/护盾增效",
                     ],
                   ] as const
                 ).map(([id, title, desc]) => {
@@ -1686,28 +1794,305 @@ export default function LiveConsole({ now }: { now: number }) {
                 );
               })()}
 
+              {(cfg.signalEngine ?? "v24") === "booklead-20s" && (() => {
+                const blErr = bookLeadBandError();
+                const blPreset: BookLeadPreset =
+                  cfg.bookLeadPreset ?? "booklead-balanced";
+                return (
+                  <div className="v3-engine-subpanel">
+                    <fieldset className="v3-tier-fieldset">
+                      <legend>
+                        BookLead20s 优势开局预设（仅开放盲测正 EV 优势方，严禁已证伪的高危劣势方）
+                      </legend>
+                      <div className="v3-radio-grid">
+                        {(
+                          [
+                            [
+                              "booklead-balanced",
+                              "booklead-balanced（★推荐默认 · 现货共振）",
+                              "t∈[-10s,-1s] · 2s整秒防抖 · ≥58v42 · 现货60s-TWAP同向≥3bp · 盲测 55.8/d · 胜率 65.5% · +4.64% · maxR=5",
+                            ],
+                            [
+                              "booklead-pure",
+                              "booklead-pure（零现货纯盘口 · 4/4周全绿）",
+                              "t∈[-15s,-1s] · 3s整秒防抖 · ≥58v42 · 0现货依赖断WS照跑 · 盲测 85.5/d · 胜率 63.3% · +2.93% · maxR=7",
+                            ],
+                            [
+                              "booklead-pure-20s",
+                              "booklead-pure-20s（完整前20s纯盘口）",
+                              "t∈[-20s,-1s] · 2s整秒防抖 · ≥58v42 · 0现货依赖高活跃 · 盲测 100.7/d · 胜率 62.3% · +1.87% · maxR=6",
+                            ],
+                          ] as const
+                        ).map(([pid, title, desc]) => {
+                          const pidInput = `v3-bl-preset-${pid}`;
+                          const selected = blPreset === pid;
+                          return (
+                            <label
+                              key={pid}
+                              htmlFor={pidInput}
+                              className={`v3-radio-card ${selected ? "selected" : ""}`}
+                            >
+                              <input
+                                id={pidInput}
+                                type="radio"
+                                name="bookLeadPreset"
+                                value={pid}
+                                disabled={isRunning}
+                                checked={selected}
+                                onChange={() =>
+                                  updateDraft({
+                                    bookLeadPreset: pid as BookLeadPreset,
+                                  })
+                                }
+                              />
+                              <span>
+                                <b>{title}</b>
+                                <small>{desc}</small>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </fieldset>
+
+                    <div className="v3-form-grid">
+                      <div className="v3-field">
+                        <label htmlFor="v3-bl-min-diff">
+                          最小卖价差 Δ (0.04–0.40，默认 0.16)
+                        </label>
+                        <input
+                          id="v3-bl-min-diff"
+                          name="bookLeadMinDiff"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.04}
+                          max={0.4}
+                          disabled={isRunning}
+                          className={blErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={blErr ? "true" : "false"}
+                          aria-describedby={
+                            blErr
+                              ? "v3-bl-band-hint v3-bl-band-err"
+                              : "v3-bl-band-hint"
+                          }
+                          value={cfg.bookLeadMinDiff ?? 0.16}
+                          onChange={(e) =>
+                            updateDraft({
+                              bookLeadMinDiff: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              bookLead: true,
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="v3-field">
+                        <label htmlFor="v3-bl-min-buy">
+                          优势最低买价 (0.50–0.85，默认 0.58)
+                        </label>
+                        <input
+                          ref={bookLeadMinRef}
+                          id="v3-bl-min-buy"
+                          name="bookLeadMinBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.5}
+                          max={0.85}
+                          disabled={isRunning}
+                          className={blErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={blErr ? "true" : "false"}
+                          aria-describedby={
+                            blErr
+                              ? "v3-bl-band-hint v3-bl-band-err"
+                              : "v3-bl-band-hint"
+                          }
+                          value={cfg.bookLeadMinBuyPrice ?? 0.58}
+                          onChange={(e) =>
+                            updateDraft({
+                              bookLeadMinBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              bookLead: true,
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="v3-field">
+                        <label htmlFor="v3-bl-max-buy">
+                          优势最高买价 (0.54–0.90，默认 0.68)
+                        </label>
+                        <input
+                          id="v3-bl-max-buy"
+                          name="bookLeadMaxBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.54}
+                          max={0.9}
+                          disabled={isRunning}
+                          className={blErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={blErr ? "true" : "false"}
+                          aria-describedby={
+                            blErr
+                              ? "v3-bl-band-hint v3-bl-band-err"
+                              : "v3-bl-band-hint"
+                          }
+                          value={cfg.bookLeadMaxBuyPrice ?? 0.68}
+                          onChange={(e) =>
+                            updateDraft({
+                              bookLeadMaxBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              bookLead: true,
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="v3-field">
+                        <label htmlFor="v3-bl-max-ov">
+                          健康点差上限 up+down (1.00–1.10，默认 1.03)
+                        </label>
+                        <input
+                          id="v3-bl-max-ov"
+                          name="bookLeadMaxOverround"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={1.0}
+                          max={1.1}
+                          disabled={isRunning}
+                          className={blErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={blErr ? "true" : "false"}
+                          aria-describedby={
+                            blErr
+                              ? "v3-bl-band-hint v3-bl-band-err"
+                              : "v3-bl-band-hint"
+                          }
+                          value={cfg.bookLeadMaxOverround ?? 1.03}
+                          onChange={(e) =>
+                            updateDraft({
+                              bookLeadMaxOverround: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              bookLead: true,
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <span id="v3-bl-band-hint" className="v3-field-hint">
+                      触发窗口按所选预设自动生效（10s / 15s / 20s），整秒去重防抖防止单秒高频刷新误计数；纯 FOK/FAK 直吃，实盘建议配等额小单或温和 1.6× 缓坡八档。
+                    </span>
+                    {blErr && (
+                      <div id="v3-bl-band-err" className="v3-tier-error">
+                        <span role="img" aria-label="错误">
+                          ⚠
+                        </span>{" "}
+                        {blErr}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {(cfg.signalEngine ?? "v24") === "tianjin-trng" && (() => {
                 const tErr = trngBandError();
+                const blErr = bookLeadBandError();
                 const boostMode: TrngBoostMode =
                   cfg.trngBoostMode ?? "balanced-boost";
                 const boostRule =
                   TRNG_BOOST_PRESETS[boostMode] ??
                   TRNG_BOOST_PRESETS["balanced-boost"];
+                const fusionKind = boostRule.bookLeadFusion;
                 const showBoostCap = boostRule.usesBoostMaxBuyPrice;
-                const showMinBuy = boostMode !== "pure-shield";
+                const showMinBuy =
+                  boostMode !== "pure-shield" && fusionKind !== "coincide";
+                const showClassicMax =
+                  !showBoostCap && fusionKind !== "coincide";
+                const showBookLeadParams = fusionKind !== null;
                 const showShieldCap = boostRule.shield60Prior < 99;
                 return (
                 <div className="v3-engine-subpanel">
                   <fieldset className="v3-tier-fieldset">
                     <legend>
-                      TianjinTRNG 增效模式（5 档可切换 · 纯 FOK/FAK 吃单，禁用已证伪的 Maker 挂单）
+                      ★ 优势开局融合模式（3 档盲测正 EV 胜出 · 严禁平盘互补与 Maker）
+                    </legend>
+                    <div className="v3-radio-grid">
+                      {(
+                        [
+                          [
+                            "booklead-k1",
+                            "booklead-k1（★融合推荐 · 0错天气→≥1错61¢优势回本）",
+                            "第1档走 early45 原味天气，错1单即切 61¢(65.5%胜率) 优势开局回本 · 88.9/d · 等额+1.08% · 温和1.6× 0爆档",
+                          ],
+                          [
+                            "booklead-3tier",
+                            "booklead-3tier（三阶零爆档神盾 · 4错+60s兜底）",
+                            "0错天气 → 1–3错 61¢ 优势回本 → 仅极端≥4错切 +60s 护盾 · 83.7/d · maxR=5 · 年爆骤降至 0.22 次/年",
+                          ],
+                          [
+                            "booklead-coincide",
+                            "booklead-coincide（优势开局 × 天气同向共振 · 抗滑点最硬）",
+                            "先等优势开局达标再由天气抽签门控（默认 75% C3 / 可切 50% C2），反向跳过不吃毒单 · +4.73% (+1¢仍+2.84%)",
+                          ],
+                        ] as const
+                      ).map(([mid, title, desc]) => {
+                        const midInput = `v3-trng-boost-${mid}`;
+                        const selected = boostMode === mid;
+                        return (
+                          <label
+                            key={mid}
+                            htmlFor={midInput}
+                            className={`v3-radio-card ${selected ? "selected" : ""}`}
+                          >
+                            <input
+                              id={midInput}
+                              type="radio"
+                              name="trngBoostMode"
+                              value={mid}
+                              disabled={isRunning}
+                              checked={selected}
+                              onChange={() =>
+                                updateDraft({
+                                  trngBoostMode: mid as TrngBoostMode,
+                                })
+                              }
+                            />
+                            <span>
+                              <b>{title}</b>
+                              <small>{desc}</small>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+
+                  <fieldset className="v3-tier-fieldset">
+                    <legend>
+                      经典与护盾增效模式（5 档 · 纯 FOK/FAK 吃单，禁用已证伪的 Maker 挂单）
                     </legend>
                     <div className="v3-radio-grid">
                       {(
                         [
                           [
                             "balanced-boost",
-                            "balanced-boost（★推荐默认 · 均衡增效）",
+                            "balanced-boost（均衡增效 · 兼容默认）",
                             "中倾 γ=2 + 42¢极毒顺势翻转 + 双阶护盾(2错盘前/3错+60s) · 盘口 135/d · 胜率 58.2% · 全年8档 0 击穿",
                           ],
                           [
@@ -1793,7 +2178,9 @@ export default function LiveConsole({ now }: { now: number }) {
                     {showMinBuy && (
                       <div className="v3-field" style={{ flex: "1 1 150px" }}>
                         <label htmlFor="v3-trng-min-buy">
-                          最低买价 (0.05–0.80，默认 0.45)
+                          {fusionKind
+                            ? "第1档天气最低买价 (默认 0.45)"
+                            : "最低买价 (0.05–0.80，默认 0.45)"}
                         </label>
                         <input
                           ref={trngMinRef}
@@ -1857,10 +2244,12 @@ export default function LiveConsole({ now }: { now: number }) {
                           }
                         />
                       </div>
-                    ) : (
+                    ) : showClassicMax ? (
                       <div className="v3-field" style={{ flex: "1 1 160px" }}>
                         <label htmlFor="v3-trng-max-buy">
-                          真随机最高买价 (0.50–0.85，默认 0.55)
+                          {fusionKind
+                            ? "第1档天气最高买价 (默认 0.55)"
+                            : "真随机最高买价 (0.50–0.85，默认 0.55)"}
                         </label>
                         <input
                           id="v3-trng-max-buy"
@@ -1888,6 +2277,121 @@ export default function LiveConsole({ now }: { now: number }) {
                             setTouchedBands((prev) => ({ ...prev, trng: true }))
                           }
                         />
+                      </div>
+                    ) : null}
+                    {showBookLeadParams && (
+                      <>
+                        <div className="v3-field" style={{ flex: "1 1 150px" }}>
+                          <label htmlFor="v3-trng-bl-min">
+                            优势腿最低买价 (默认 0.58)
+                          </label>
+                          <input
+                            ref={bookLeadMinRef}
+                            id="v3-trng-bl-min"
+                            name="bookLeadMinBuyPrice"
+                            type="number"
+                            inputMode="decimal"
+                            step={0.01}
+                            min={0.5}
+                            max={0.85}
+                            disabled={isRunning}
+                            className={blErr ? "v3-input-invalid" : undefined}
+                            aria-invalid={blErr ? "true" : "false"}
+                            aria-describedby={
+                              blErr
+                                ? "v3-trng-band-hint v3-trng-bl-err"
+                                : "v3-trng-band-hint"
+                            }
+                            value={cfg.bookLeadMinBuyPrice ?? 0.58}
+                            onChange={(e) =>
+                              updateDraft({
+                                bookLeadMinBuyPrice: Number(e.target.value),
+                              })
+                            }
+                            onBlur={() =>
+                              setTouchedBands((prev) => ({
+                                ...prev,
+                                bookLead: true,
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="v3-field" style={{ flex: "1 1 150px" }}>
+                          <label htmlFor="v3-trng-bl-max">
+                            优势腿最高买价 (默认 0.68)
+                          </label>
+                          <input
+                            id="v3-trng-bl-max"
+                            name="bookLeadMaxBuyPrice"
+                            type="number"
+                            inputMode="decimal"
+                            step={0.01}
+                            min={0.54}
+                            max={0.9}
+                            disabled={isRunning}
+                            className={blErr ? "v3-input-invalid" : undefined}
+                            aria-invalid={blErr ? "true" : "false"}
+                            aria-describedby={
+                              blErr
+                                ? "v3-trng-band-hint v3-trng-bl-err"
+                                : "v3-trng-band-hint"
+                            }
+                            value={cfg.bookLeadMaxBuyPrice ?? 0.68}
+                            onChange={(e) =>
+                              updateDraft({
+                                bookLeadMaxBuyPrice: Number(e.target.value),
+                              })
+                            }
+                            onBlur={() =>
+                              setTouchedBands((prev) => ({
+                                ...prev,
+                                bookLead: true,
+                              }))
+                            }
+                          />
+                        </div>
+                      </>
+                    )}
+                    {fusionKind === "coincide" && (
+                      <div className="v3-field" style={{ flex: "1 1 190px" }}>
+                        <label htmlFor="v3-trng-coincide-tilt">
+                          同向共振概率 θ (0.50–0.90，默认 0.75)
+                        </label>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <input
+                            id="v3-trng-coincide-tilt"
+                            name="trngCoincideTilt"
+                            type="number"
+                            inputMode="decimal"
+                            step={0.05}
+                            min={0.5}
+                            max={0.9}
+                            disabled={isRunning}
+                            style={{ flex: 1 }}
+                            value={cfg.trngCoincideTilt ?? 0.75}
+                            onChange={(e) =>
+                              updateDraft({
+                                trngCoincideTilt: Number(e.target.value),
+                              })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="v3-btn v3-btn-sm"
+                            disabled={isRunning}
+                            onClick={() => updateDraft({ trngCoincideTilt: 0.75 })}
+                          >
+                            75% C3
+                          </button>
+                          <button
+                            type="button"
+                            className="v3-btn v3-btn-sm"
+                            disabled={isRunning}
+                            onClick={() => updateDraft({ trngCoincideTilt: 0.5 })}
+                          >
+                            50% C2
+                          </button>
+                        </div>
                       </div>
                     )}
                     {showShieldCap && (
@@ -1924,11 +2428,17 @@ export default function LiveConsole({ now }: { now: number }) {
                   </div>
 
                   <span id="v3-trng-band-hint" className="v3-field-hint">
-                    {boostMode === "early45"
-                      ? "提前 45 秒窗口（t∈[-45s,-1s]）自动启用：盘口 95% 落入 45–55¢ 均衡带，纯 FOK/FAK 直吃（严禁已被毒流证伪的 PostOnly Maker）。"
-                      : boostMode === "classic"
-                        ? "经典原版 t=-leadSec 45¢–55¢ 均衡防逆向偏差带：过滤 <45¢ 逆势廉价毒单与 >55¢ 溢价单，断现货 WS 亦可独立运行。"
-                        : `增效护盾模式：抽中侧 <42¢ 自动反手顺势（独立正 ROI），连错达到 ${boostRule.shield60Prior} 错自动切入 t+60s 确认护盾（0 阻塞 REST，2026 全年 8 档 0 击穿）；全模式禁止 Maker。`}
+                    {fusionKind === "k1"
+                      ? "★ B1 优势开局回本融合：第 1 档(0 错)在 t∈[-45s,-1s] 走 45–55¢ 原味天气；错 1 单后第 2–8 档自动切换 58–68¢(均价~61¢) booklead-balanced 正 EV 优势开局回本（需现货同向≥3bp，断行情自动跳过不盲下）。"
+                      : fusionKind === "3tier"
+                        ? "★ B3 三阶神盾：0 错走提前 45s 天气 → 1–3 错切 58–68¢ 优势开局回本 → 仅极端 ≥4 错切 t+60s 确认护盾兜底（365 天年爆骤降至 0.22 次/年）。"
+                        : fusionKind === "coincide"
+                          ? "★ C3/C2 同向共振门控：先等 t∈[-10s,-1s] booklead-balanced 优势开局达标，再用本轮锁向天气抽签门控（75% 软倾 C3 或 50% 原味 C2）；反向直接跳过绝不吃劣势毒单。"
+                          : boostMode === "early45"
+                            ? "提前 45 秒窗口（t∈[-45s,-1s]）自动启用：盘口 95% 落入 45–55¢ 均衡带，纯 FOK/FAK 直吃（严禁已被毒流证伪的 PostOnly Maker）。"
+                            : boostMode === "classic"
+                              ? "经典原版 t=-leadSec 45¢–55¢ 均衡防逆向偏差带：过滤 <45¢ 逆势廉价毒单与 >55¢ 溢价单，断现货 WS 亦可独立运行。"
+                              : `增效护盾模式：抽中侧 <42¢ 自动反手顺势（独立正 ROI），连错达到 ${boostRule.shield60Prior} 错自动切入 t+60s 确认护盾（0 阻塞 REST，2026 全年 8 档 0 击穿）；全模式禁止 Maker。`}
                   </span>
                   {tErr && (
                     <div id="v3-trng-band-err" className="v3-tier-error">
@@ -1936,6 +2446,14 @@ export default function LiveConsole({ now }: { now: number }) {
                         ⚠
                       </span>{" "}
                       {tErr}
+                    </div>
+                  )}
+                  {blErr && showBookLeadParams && (
+                    <div id="v3-trng-bl-err" className="v3-tier-error">
+                      <span role="img" aria-label="错误">
+                        ⚠
+                      </span>{" "}
+                      {blErr}
                     </div>
                   )}
 
@@ -2804,9 +3322,11 @@ export default function LiveConsole({ now }: { now: number }) {
             ? ` (${cfg.lowStreakPreset} · 护盾≤${(cfg.shieldMaxBuyPrice * 100).toFixed(0)}¢)`
             : cfg.signalEngine === "volrev-trng"
               ? ` (${cfg.volRevPreset} · 反转 ${(cfg.volRevMinBuyPrice * 100).toFixed(0)}–${(cfg.volRevMaxBuyPrice * 100).toFixed(0)}¢${cfg.volRevPreset !== "volrev-pure" ? ` · 天气 ${(cfg.trngMinBuyPrice * 100).toFixed(0)}–${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢` : ""})`
-              : cfg.signalEngine === "tianjin-trng"
-                ? ` (均衡买价 ${(cfg.trngMinBuyPrice * 100).toFixed(0)}–${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
-                : ""}
+              : cfg.signalEngine === "booklead-20s"
+                ? ` (${cfg.bookLeadPreset} · 差≥${(cfg.bookLeadMinDiff * 100).toFixed(0)}¢ · ${(cfg.bookLeadMinBuyPrice * 100).toFixed(0)}–${(cfg.bookLeadMaxBuyPrice * 100).toFixed(0)}¢)`
+                : cfg.signalEngine === "tianjin-trng"
+                  ? ` (${trngBoostModeLabel[cfg.trngBoostMode ?? "balanced-boost"]} · 天气 ${(cfg.trngMinBuyPrice * 100).toFixed(0)}–${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
+                  : ""}
           {" · "}执行预设：<b>{cfg.preset}</b> · 连续结算：
           <b>
             {provisionalModeLabel[cfg.provisionalSettlementMode ?? "local_guarded"]}

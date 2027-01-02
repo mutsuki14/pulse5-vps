@@ -146,6 +146,7 @@ function parseOrder(r: RawOrderRow): LiveOrderRecord {
   const signalEngine: SignalEngineId =
     r.signal_engine === "lowstreak-20d" ||
     r.signal_engine === "volrev-trng" ||
+    r.signal_engine === "booklead-20s" ||
     r.signal_engine === "tianjin-trng"
       ? r.signal_engine
       : "v24";

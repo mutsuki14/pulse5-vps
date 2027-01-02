@@ -1,17 +1,17 @@
 # Pulse5 · Linux VPS
 
-在自己的 VPS 上运行 BTC 五分钟研究工作台和 Polymarket 自动执行服务（**Live Engine v3.6**）。浏览器负责配置、核对账户和 OKX 会话授权；确认启动后，VPS 在服务端独立预热市场与 L2 盘口、获取多源信号、毫秒级下单并异步对账结算。浏览器和 SSH 连接可以关闭。初次安装时默认处于安全的模拟/影子待命状态。
+在自己的 VPS 上运行 BTC 五分钟研究工作台和 Polymarket 自动执行服务（**Live Engine v3.7**）。浏览器负责配置、核对账户和 OKX 会话授权；确认启动后，VPS 在服务端独立预热市场与 L2 盘口、获取多源信号、毫秒级下单并异步对账结算。浏览器和 SSH 连接可以关闭。初次安装时默认处于安全的模拟/影子待命状态。
 
-研究看板保留行情图、历史回放、风控统计和 Gemini Decision 2（支持 Coinbase、Kraken、Bitstamp、Gate.io 及自动来源）。实盘引擎保留四套零阻塞信号引擎（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `TianjinTRNG`）、用户自定义八档本金阶梯、可切换的本地 60s-TWAP 连续轮次防漏单预判与**不停机「暂停调整」机制**。详见[功能与工作台说明](docs/workbench.md)。
+研究看板保留行情图、历史回放、风控统计和 Gemini Decision 2（支持 Coinbase、Kraken、Bitstamp、Gate.io 及自动来源）。实盘引擎提供五套零阻塞信号引擎（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `BookLead20s` / `TianjinTRNG`）、用户自定义八档本金阶梯、可切换的本地 60s-TWAP 连续轮次防漏单预判与**不停机「暂停调整」机制**。详见[功能与工作台说明](docs/workbench.md)。
 
-## 3.6.0 为 TianjinTRNG 集成 5 档增效模式（Live Engine v3.6）
+## 3.7.0 新增 BookLead20s 优势开局引擎与天津天气融合三档（Live Engine v3.7）
 
-**默认保持 `v24` 信号引擎、八档等额（`$10 × 8`）、安全模拟模式（Paper）与「本地 60s-TWAP 置信边界秒判（`4.0bp`）」。** 3.6.0 不增加顶层引擎数（继续维持 4 套零阻塞实盘引擎），在现有 **`TianjinTRNG`** 引擎内新增 5 档经 2026 全年 200-seed 蒙特卡洛与 19.16 天真实 5% 费率 1s 盘口盲测验证的可切换模式（`balanced-boost`[默认推荐]、`pure-shield`、`low-bleed`、`early45`、`classic`）：融合动态概率倾斜、`42¢` 极毒局自动顺势翻转、双阶/+60s 确认护盾（全年 8 档击穿 `0.00 次/年`）与提前 `t=-45s` 均衡带吃单（+50% 单量），全模式严格走 FOK/FAK 吃单（禁用已被毒流证伪的 PostOnly Maker），保持热路径 **0 阻塞 REST**，全面兼容暂停调整、八档本金与本地 60s-TWAP 预判，SQLite `v3.0`–`v3.5` 无损升级。
+**默认保持 `v24` 信号引擎、八档等额（`$10 × 8`）、安全模拟模式（Paper）与「本地 60s-TWAP 置信边界秒判（`4.0bp`）」。** 3.7.0 新增第 5 套零阻塞正 EV 实盘引擎 **`BookLead20s`（`booklead-20s`）**（仅开放经 19.16 天 Blind OOS 验证的正 EV 优势方 3 档：`booklead-balanced`[默认推荐]、`booklead-pure`、`booklead-pure-20s`，采用整秒去重防抖与健康点差过滤，严禁已证伪的高危劣势方），并在现有 **`TianjinTRNG`** 内新增 3 档经盲测胜出的优势开局融合模式：`booklead-k1`（★ 0 错提前 45s 天气 → ≥1 错切 61¢ 正 EV 优势开局回本）、`booklead-3tier`（0 错天气 → 1–3 错优势开局 → 仅极端 ≥4 错切 `+60s` 护盾兜底）与 `booklead-coincide`（优势开局 × 天气同向共振门控，支持 75% C3 / 50% C2，反向跳过绝不吃毒单），全模式纯 FOK/FAK 吃单（禁用已证伪的平盘互补与 Maker），热路径保持 **0 阻塞 REST**，全面兼容暂停调整、八档本金与本地 60s-TWAP 预判，SQLite `v3.0`–`v3.6` 无损升级。
 
 ### 暂停调整机制（不断开自动交易与 OKX 实盘会话）
 
 - **一键暂停进入调整**：运行中点击「暂停并调整」，仅停止触发新单并撤销在途活动挂单；**OKX 实盘会话、四源行情 WS、L2 盘口预热与冷路径官方结算对账保持 100% 在线**，无需停机、无需重新签名。
-- **全量参数热调**：暂停调整中可随时修改信号算法（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `TianjinTRNG`）、连续结算预判模式与阈值、盘前预设、八档本金、单日限额/敞口/止损/连错与高级执行参数，定时轮询不会冲刷编辑中的草稿。
+- **全量参数热调**：暂停调整中可随时修改信号算法（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `BookLead20s` / `TianjinTRNG`）、连续结算预判模式与阈值、盘前预设、八档本金、单日限额/敞口/止损/连错与高级执行参数，定时轮询不会冲刷编辑中的草稿。
 - **当前 1–8 档自由切换与防冲刷**：支持在设置区或通过 `POST /api/live/ladder/step` 将当前生效档位手动切至第 1–8 档（含第 8 档锁定时直接指定新档位解锁）；锚点持久化于 SQLite `live_v3_meta`（Paper/Live 隔离），旧未结算单仍独立完成官方 Chainlink 盈亏记账且不会冲刷用户新指定的档位。
 - **原子「保存并恢复运行」（`apply_and_resume`）**：先全量校验所有风控上限、档位与会话授权，任何不合法均保持暂停且原配置零污染；通过后一次性提交新配置与新档位、立即刷新风控/连错/档位内存缓存（消除 5s 滞后）、写入差异审计日志并无缝恢复运行。
 
@@ -27,14 +27,15 @@
 - **官方加速回写与自动纠偏**：冷路径官方 Chainlink 轮询起查偏移由 `+15s` 缩短至 `+5s`；若官方结果与本地预判不一致，自动标记 `provisional_mismatch`、写审计事件并按官方真实连错重新对齐后续档位（第 8 档官方确认未命中立即锁定暂停，第 8 档预判暂锁但官方实际命中则自动解锁回第 1 档）。
 - **连打敞口提醒**：连下相邻两轮时上一轮链上资金尚未赎回，真实未结算敞口 `openExposureUsd` 仍严格按硬上限校核，请确保「最大未结算敞口上限」与钱包可用余额至少覆盖相邻两档本金之和。
 
-### 实盘保留四套零阻塞信号引擎
+### 实盘保留五套零阻塞信号引擎
 
 | 信号引擎 | 标识 | 核心机制与适用场景 |
 | --- | --- | --- |
 | **V2.4 盘前主力（默认）** | `v24` | 1s 运行 60s-TWAP 物理方差模型 + Guarded EV-Gate，结合 `fast-hybrid` / `early20s` / `fast-fak` 盘前预设在开局前直接下单 |
 | **LowStreak-20D 低连错** | `lowstreak-20d` | `HybridGuard K=2`（可选 `hybrid-quality` / `hybrid-floor20` / `hybrid-balanced`）：常规与 1 错（~92%）走盘前；2 连错起冷静期后自动切入内存聚合 `+60s` 首分钟确认护盾（0 阻塞 REST，护盾最高买价默认 `90¢` 可配） |
 | **VolRev-TRNG 大波动反转+天气** | `volrev-trng` | 内置 `volrev-pro`（默认三区）/ `volrev-pure`（严选纯正 EV）/ `volrev-allweather`（全天候）：按自适应 `bp` 与 1h 滚动 `σ` 识别单根及 15m/同向累计大波动，并要求末 1m 回吐衰竭确认防接飞刀（反转买价带默认 `45–70¢`）；小波动无缝回退轮次锁向天津天气（默认 `45–55¢` 均衡带） |
-| **TianjinTRNG 真随机** | `tianjin-trng` | 后台异步预热天津预报最高温（Open-Meteo 主 / wttr.in 备，含冷启动重试与跨北京时间零点重刷）、`drand` 与 Bitcoin 最新块哈希，结合分钟级北京时间与 256 位 OS CSPRNG 经 HKDF-SHA512 锁轮输出；内置 5 档模式（`balanced-boost` 默认均衡增效、`pure-shield` 原味护盾、`low-bleed` 低抽水冲正、`early45` 提前 45s 纯天气、`classic` 经典 45–55¢ 均衡带），全模式纯 FOK/FAK 吃单且禁用 Maker |
+| **BookLead20s 优势开局** | `booklead-20s` | 盘前 10–20s 整秒去重防抖跟随高价优势方（默认 `diff≥16¢`、`58–68¢`、`up+down≤1.03`），仅开放 Blind OOS 正 EV 3 档：`booklead-balanced`（默认 `-10s..-1s` 2s 防抖 + 现货 `≥3bp` 同向）、`booklead-pure`（零现货 `-15s..-1s` 3s 防抖，断 WS 可跑）、`booklead-pure-20s`（`-20s..-1s` 2s 防抖），纯 FOK/FAK 直吃，严禁高危劣势方 |
+| **TianjinTRNG 真随机** | `tianjin-trng` | 后台异步预热天津预报最高温（Open-Meteo 主 / wttr.in 备，含冷启动重试与跨北京时间零点重刷）、`drand` 与 Bitcoin 最新块哈希，结合分钟级北京时间与 256 位 OS CSPRNG 经 HKDF-SHA512 锁轮输出；内置 **3 档优势开局融合**（`booklead-k1` 0错天气→≥1错61¢优势回本、`booklead-3tier` 4错切+60s兜底、`booklead-coincide` 优势×天气同向共振）与 **5 档经典/护盾增效**（`balanced-boost`、`pure-shield`、`low-bleed`、`early45`、`classic`），全模式纯 FOK/FAK 吃单且禁用 Maker |
 
 ### 盘前执行预设与八档本金阶梯
 
@@ -96,7 +97,7 @@ git clone --depth 1 https://github.com/mutsuki14/pulse5-vps.git && cd pulse5-vps
 
 ### 配置引擎、PushPlus 与 OKX 实盘授权
 
-1. **模拟试运行（默认）**：打开 `/live` 后默认处于安全的模拟/影子模式（Paper）。选择信号引擎（`V2.4 盘前主力` / `LowStreak-20D` / `VolRev-TRNG` / `TianjinTRNG`）、盘前预设、八档本金与硬风控上限，点击保存并启动模拟即可观察真实 L2 盘口下的盘前预测、档位推进与延迟遥测。
+1. **模拟试运行（默认）**：打开 `/live` 后默认处于安全的模拟/影子模式（Paper）。选择信号引擎（`V2.4 盘前主力` / `LowStreak-20D` / `VolRev-TRNG` / `BookLead20s` / `TianjinTRNG`）、盘前预设、八档本金与硬风控上限，点击保存并启动模拟即可观察真实 L2 盘口下的盘前预测、档位推进与延迟遥测。
 2. **PushPlus 通知（可选）**：在「Linux VPS」面板粘贴令牌，按需勾选服务、异常和交易通知并测试。消息不含钱包地址、令牌和金额。
 3. **启动实盘（Live）**：先确认自身符合当地法规与 Polymarket 地区合规要求。点击「授权并启动实盘」，使用 OKX Wallet 识别已部署的 Polymarket Deposit Wallet 地址、填写本次授权用的 Relayer API Key（仅留在浏览器内存，不发给 VPS）并完成 OKX 签名，再显式勾选确认启动。VPS 仅持有临时生成的 CLOB 会话密钥，不接触 OKX 私钥或助记词。
 

@@ -206,6 +206,9 @@ export function buildTrngAstronomicalFactors(
 }
 
 export type TrngBoostMode =
+  | "booklead-k1"
+  | "booklead-3tier"
+  | "booklead-coincide"
   | "balanced-boost"
   | "pure-shield"
   | "low-bleed"
@@ -218,7 +221,10 @@ export type TrngBoostLeg =
   | "trng_tilted"
   | "trng_toxic_flip"
   | "trng_preopen_shield"
-  | "trng_shield60";
+  | "trng_shield60"
+  | "trng_booklead_k1_recovery"
+  | "trng_booklead_3tier_recovery"
+  | "trng_booklead_coincide";
 
 export type TrngBoostRule = {
   readonly id: TrngBoostMode;
@@ -229,6 +235,7 @@ export type TrngBoostRule = {
   readonly minAskFloorOverride: number | null;
   readonly usesBoostMaxBuyPrice: boolean;
   readonly leadSecOverride: number | null;
+  readonly bookLeadFusion: "k1" | "3tier" | "coincide" | null;
   readonly rev60MinProb: number;
   readonly rev60MinAz: number;
   readonly rev60MaxOppWick: number;
@@ -237,12 +244,60 @@ export type TrngBoostRule = {
 };
 
 /**
- * Dev-frozen & 200-seed CRN Blind OOS verified TianjinTRNG boost presets (v3.6.0).
- * Strictly FOK/FAK Taker only — PostOnly Maker was falsified by adverse selection (-5 to -13.9pp)
- * and is intentionally forbidden across all TRNG modes.
+ * Dev-frozen & 200-seed CRN Blind OOS verified TianjinTRNG boost & BookLead20s fusion presets (v3.7.0).
+ * Strictly FOK/FAK Taker only — PostOnly Maker & Paradigm-A complementary flat-book fallback were
+ * falsified in Blind OOS and are intentionally forbidden across all TRNG modes.
  */
 export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> =
   Object.freeze({
+    "booklead-k1": Object.freeze({
+      id: "booklead-k1",
+      gamma: 0,
+      toxicFlipAsk: 0,
+      preOpenShieldPrior: 99,
+      shield60Prior: 99,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: false,
+      leadSecOverride: 45,
+      bookLeadFusion: "k1",
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    "booklead-3tier": Object.freeze({
+      id: "booklead-3tier",
+      gamma: 0,
+      toxicFlipAsk: 0,
+      preOpenShieldPrior: 99,
+      shield60Prior: 4,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: false,
+      leadSecOverride: 45,
+      bookLeadFusion: "3tier",
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    "booklead-coincide": Object.freeze({
+      id: "booklead-coincide",
+      gamma: 0,
+      toxicFlipAsk: 0,
+      preOpenShieldPrior: 99,
+      shield60Prior: 99,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: false,
+      leadSecOverride: 10,
+      bookLeadFusion: "coincide",
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
     "balanced-boost": Object.freeze({
       id: "balanced-boost",
       gamma: 2.0,
@@ -252,6 +307,7 @@ export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> 
       minAskFloorOverride: null,
       usesBoostMaxBuyPrice: true,
       leadSecOverride: null,
+      bookLeadFusion: null,
       rev60MinProb: 0.85,
       rev60MinAz: 1.0,
       rev60MaxOppWick: 0.35,
@@ -267,6 +323,7 @@ export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> 
       minAskFloorOverride: 0.42,
       usesBoostMaxBuyPrice: true,
       leadSecOverride: null,
+      bookLeadFusion: null,
       rev60MinProb: 0.85,
       rev60MinAz: 1.0,
       rev60MaxOppWick: 0.35,
@@ -282,6 +339,7 @@ export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> 
       minAskFloorOverride: null,
       usesBoostMaxBuyPrice: true,
       leadSecOverride: null,
+      bookLeadFusion: null,
       rev60MinProb: 0.85,
       rev60MinAz: 1.0,
       rev60MaxOppWick: 0.35,
@@ -297,6 +355,7 @@ export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> 
       minAskFloorOverride: null,
       usesBoostMaxBuyPrice: false,
       leadSecOverride: 45,
+      bookLeadFusion: null,
       rev60MinProb: 0.85,
       rev60MinAz: 1.0,
       rev60MaxOppWick: 0.35,
@@ -312,6 +371,7 @@ export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> 
       minAskFloorOverride: null,
       usesBoostMaxBuyPrice: false,
       leadSecOverride: null,
+      bookLeadFusion: null,
       rev60MinProb: 0.85,
       rev60MinAz: 1.0,
       rev60MaxOppWick: 0.35,
@@ -358,6 +418,29 @@ export function sampleTiltedDirection(
 ): Direction {
   const th = Math.min(1, Math.max(0, Number.isFinite(thetaUp) ? thetaUp : 0.5));
   return uniform >= 1 - th ? 1 : -1;
+}
+
+/**
+ * Paradigm-C BookLead20s x TianjinTRNG Coincidence Gate (`booklead-coincide`):
+ *   - Draws toward `favSide` with probability `thetaFav = clamp(coincideTilt, 0.50, 0.90)`.
+ *   - Bit-exact invariant at `thetaFav = 0.50`:
+ *       favSide ===  1 -> uniform >= 0.5  (exact raw MSB === UP)
+ *       favSide === -1 -> uniform <  0.5  (exact raw MSB === DOWN)
+ *   - When rejected (disagreement), STRICTLY SKIPS — never takes toxic underdog side!
+ */
+export function evaluateTrngCoincideGate(
+  uniform: number,
+  favSide: Direction,
+  coincideTilt = 0.75,
+): { ok: boolean; thetaFav: number; rawSide: Direction } {
+  const thetaFav = Math.min(
+    0.9,
+    Math.max(0.5, Number.isFinite(coincideTilt) ? coincideTilt : 0.75),
+  );
+  const rawSide: Direction = uniform >= 0.5 ? 1 : -1;
+  const ok =
+    favSide === 1 ? uniform >= 1 - thetaFav : uniform < thetaFav;
+  return { ok, thetaFav, rawSide };
 }
 
 export function evaluateTrngBoostPreOpen(args: {

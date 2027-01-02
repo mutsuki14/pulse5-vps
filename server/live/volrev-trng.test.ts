@@ -159,7 +159,7 @@ function buildVolRevScenario(args: {
 
 describe("Pulse5 v3.5.0 VolRev-TRNG & TianjinTRNG Balanced Band", () => {
   it("matches research parity vectors (up to 1,497 real 2026 OOS checks) bit-for-bit and validates price bands", () => {
-    expect(LIVE_ENGINE_VERSION).toBe("3.6.0");
+    expect(LIVE_ENGINE_VERSION).toBe("3.7.0");
     expect(DEFAULT_LIVE_CONFIG.signalEngine).toBe("v24");
     expect(DEFAULT_LIVE_CONFIG.volRevPreset).toBe("volrev-pro");
     expect(DEFAULT_LIVE_CONFIG.volRevMinBuyPrice).toBe(0.45);

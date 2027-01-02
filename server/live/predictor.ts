@@ -4,6 +4,12 @@ import {
   routePreOpenOrder,
 } from "../../shared/engine";
 import {
+  BookLeadSlotTracker,
+  resolveBookLeadRule,
+  type BookLeadEvalResult,
+  type BookLeadPreset,
+} from "../../shared/booklead-20s";
+import {
   computeLowStreakConfirm60,
   computeLowStreakOpening,
   evaluateLowStreakSlot,
@@ -15,6 +21,7 @@ import {
 import {
   TRNG_BOOST_PRESETS,
   evaluateTrngBoostPreOpen,
+  evaluateTrngCoincideGate,
   evaluateTrngShield60Gate,
   type TrngBoostPreOpenDecision,
 } from "../../shared/tianjin-trng";
@@ -36,6 +43,7 @@ import {
   effectivePreOpenLeadSec,
   engineUsesShield60,
   type LiveEngineConfig,
+  type NextSlotBookLeadSummary,
   type NextSlotPrediction,
   type NextSlotTrngSummary,
   type NextSlotVolRevSummary,
@@ -65,6 +73,8 @@ export type EvaluatedPreOpen = {
   trngRoute?: TrngRouteDecision | null;
   volRevDecision?: VolRevDecision | null;
   volRevRoute?: TrngRouteDecision | null;
+  bookLeadEval?: BookLeadEvalResult | null;
+  bookLeadRoute?: TrngRouteDecision | null;
 };
 
 export type EvaluatedShield60 = {
@@ -95,9 +105,31 @@ function toLowStreakState(meta: StreakMeta): LowStreakState {
   };
 }
 
+function summarizeBookLead(
+  ev: BookLeadEvalResult,
+  stageNote: string,
+): NextSlotBookLeadSummary {
+  return {
+    preset: ev.preset,
+    upAsk: ev.upAsk !== null ? Number(ev.upAsk.toFixed(4)) : null,
+    downAsk: ev.downAsk !== null ? Number(ev.downAsk.toFixed(4)) : null,
+    askDiff: ev.askDiff !== null ? Number(ev.askDiff.toFixed(4)) : null,
+    overround: ev.overround !== null ? Number(ev.overround.toFixed(4)) : null,
+    favSide: ev.favSide,
+    favAsk: ev.favAsk !== null ? Number(ev.favAsk.toFixed(4)) : null,
+    sustainSec: ev.sustainSec,
+    needSustainSec: ev.needSustainSec,
+    spotGapBp:
+      ev.spotDiffBp !== null ? Number(ev.spotDiffBp.toFixed(2)) : null,
+    spotConfirmed: ev.spotConfirmed,
+    stageNote,
+  };
+}
+
 function summarizeTrng(
   rec: TrngSignalRecord,
   boost?: TrngBoostPreOpenDecision | null,
+  extra?: Partial<NextSlotTrngSummary>,
 ): NextSlotTrngSummary {
   return {
     bjtMinute: rec.bjtMinute,
@@ -126,6 +158,7 @@ function summarizeTrng(
           priceBand: [boost.minPrice, boost.maxPrice] as [number, number],
         }
       : {}),
+    ...extra,
   };
 }
 
@@ -164,15 +197,31 @@ function evaluateBandBookRoute(args: {
   activeStakeUsd: number;
   minPrice: number;
   maxPrice: number;
-  prefix: "trng" | "volrev_rev" | "volrev_trng";
+  limitPriceOverride?: number | null;
+  prefix: "trng" | "volrev_rev" | "volrev_trng" | "booklead";
 }): TrngRouteDecision {
-  const { side, market, config, activeStakeUsd, minPrice, maxPrice, prefix } =
-    args;
+  const {
+    side,
+    market,
+    config,
+    activeStakeUsd,
+    minPrice,
+    maxPrice,
+    limitPriceOverride,
+    prefix,
+  } = args;
+  const effectiveCap =
+    typeof limitPriceOverride === "number" &&
+    Number.isFinite(limitPriceOverride) &&
+    limitPriceOverride > 0 &&
+    limitPriceOverride < 1
+      ? limitPriceOverride
+      : maxPrice;
   if (!market) {
     return {
       route: "skip",
       side,
-      limitPrice: maxPrice,
+      limitPrice: effectiveCap,
       bestAsk: null,
       vwapAsk: null,
       depthUsd: 0,
@@ -185,7 +234,7 @@ function evaluateBandBookRoute(args: {
     return {
       route: "skip",
       side,
-      limitPrice: maxPrice,
+      limitPrice: effectiveCap,
       bestAsk: null,
       vwapAsk: null,
       depthUsd: 0,
@@ -196,7 +245,7 @@ function evaluateBandBookRoute(args: {
     return {
       route: "skip",
       side,
-      limitPrice: maxPrice,
+      limitPrice: effectiveCap,
       bestAsk,
       vwapAsk: null,
       depthUsd: 0,
@@ -207,21 +256,25 @@ function evaluateBandBookRoute(args: {
     return {
       route: "skip",
       side,
-      limitPrice: maxPrice,
+      limitPrice: effectiveCap,
       bestAsk,
       vwapAsk: null,
       depthUsd: 0,
       reason: `${prefix}_ask_above_cap (${(bestAsk * 100).toFixed(1)}¢ > ${(maxPrice * 100).toFixed(0)}¢)`,
     };
   }
-  const sweep = estimateSweepFromAsks(sideBook.asks, activeStakeUsd, maxPrice);
+  const sweep = estimateSweepFromAsks(
+    sideBook.asks,
+    activeStakeUsd,
+    effectiveCap,
+  );
   const useFak = config.preset === "fast-fak";
   const ok = useFak ? sweep.filledShares > 0 : sweep.fillable;
   if (!ok || sweep.vwapAsk === null) {
     return {
       route: "skip",
       side,
-      limitPrice: maxPrice,
+      limitPrice: effectiveCap,
       bestAsk,
       vwapAsk: sweep.vwapAsk,
       depthUsd: Number(sweep.depthUsdWithinCap.toFixed(2)),
@@ -231,7 +284,7 @@ function evaluateBandBookRoute(args: {
   return {
     route: useFak ? "fak" : "fok",
     side,
-    limitPrice: maxPrice,
+    limitPrice: effectiveCap,
     bestAsk,
     vwapAsk: Number(sweep.vwapAsk.toFixed(4)),
     depthUsd: Number(sweep.depthUsdWithinCap.toFixed(2)),
@@ -259,18 +312,84 @@ function evaluateTrngBookRoute(
 }
 
 /**
- * Advance Next-Slot Predictor (Live Engine v3.5):
- * Strictly limited to the 4 first-class live engines (all in-memory <0.2ms, ZERO network calls):
+ * Advance Next-Slot Predictor (Live Engine v3.7):
+ * Strictly limited to the 5 first-class live engines (all in-memory <0.2ms, ZERO network calls):
  *   1. `v24`: V2.4_ExecGuard calibrated 1s running 60s-TWAP + Guarded EV-Gate (default).
  *   2. `lowstreak-20d`: Pulse5-LowStreak-20D HybridGuard K=2 (prior<2 pre-open, prior>=2 t+60s shield).
  *   3. `volrev-trng`: Pulse5-VolRev-TRNG (cumulative volatility exhaustion reversal + balanced TianjinTRNG fallback).
- *   4. `tianjin-trng`: Pulse5-TianjinTRNG slot-locked true-random with balanced 45-55c anti-adverse-selection band.
+ *   4. `booklead-20s`: Pulse5-BookLead20s positive-EV favorite-follow with integer-second deduplicated debounce.
+ *   5. `tianjin-trng`: Pulse5-TianjinTRNG slot-locked true-random with 8 boost & BookLead20s fusion modes.
  */
 export class AdvancePredictor {
+  private readonly bookLeadTracker = new BookLeadSlotTracker();
+
   constructor(
     private readonly signalHub: SignalHub,
     private readonly trngPrewarmer?: TrngEntropyPrewarmer,
   ) {}
+
+  resetBookLeadTracker(slotT?: number): void {
+    if (slotT !== undefined) this.bookLeadTracker.resetSlot(slotT);
+    else this.bookLeadTracker.clear();
+  }
+
+  private evaluateBookLeadWithTracker(args: {
+    slotT: number;
+    dSec: number;
+    preset: BookLeadPreset;
+    config: LiveEngineConfig;
+    market: MarketSnapshot | null;
+  }): {
+    evalRes: BookLeadEvalResult;
+    twapKnown: number | null;
+    spotUsd: number | null;
+    sourceUsed: NextSlotPrediction["sourceUsed"];
+  } {
+    const rule = resolveBookLeadRule(args.preset, {
+      minDiff: args.config.bookLeadMinDiff,
+      minAsk: args.config.bookLeadMinBuyPrice,
+      maxAsk: args.config.bookLeadMaxBuyPrice,
+      maxOverround: args.config.bookLeadMaxOverround,
+    });
+    const hubSnap = this.signalHub.snapshot();
+    let spotNow: number | null = null;
+    let twapKnown: number | null = null;
+    let sourceUsed: NextSlotPrediction["sourceUsed"] =
+      this.signalHub.latestSpot()?.source ?? null;
+
+    if (hubSnap.usable) {
+      const secRes = this.signalHub.buildSecBars(args.slotT, args.dSec);
+      if (secRes.ok && secRes.secBars.length > 0) {
+        twapKnown =
+          secRes.secBars.reduce(
+            (acc, b) => acc + 0.25 * (b.o + b.h + b.l + b.c),
+            0,
+          ) / secRes.secBars.length;
+        spotNow = secRes.spotNow;
+        sourceUsed = secRes.sourceUsed;
+      }
+    }
+
+    const upAsk = args.market?.up.asks[0]?.price ?? null;
+    const downAsk = args.market?.down.asks[0]?.price ?? null;
+    const evalRes = this.bookLeadTracker.evaluate(
+      args.slotT,
+      {
+        dt: args.dSec,
+        upAsk,
+        downAsk,
+        spotNow,
+        twapKnown,
+      },
+      rule,
+    );
+    return {
+      evalRes,
+      twapKnown,
+      spotUsd: spotNow ?? this.signalHub.latestSpot()?.price ?? null,
+      sourceUsed,
+    };
+  }
 
   evaluateNextSlot(
     nowMs: number,
@@ -300,6 +419,7 @@ export class AdvancePredictor {
       lowStreakLeg: null,
       trng: null,
       volRev: null,
+      bookLead: null,
       twapLockedSec: 0,
       twapLockedPct: 0,
       twapKnown: null,
@@ -324,6 +444,126 @@ export class AdvancePredictor {
       readyToFire: false,
       ...overrides,
     });
+
+    // === Engine 5: Pulse5-BookLead20s (Pre-Open Favorite-Follow, Integer-Second Debounce, 0 REST, 0 Maker!) ===
+    if (engineId === "booklead-20s") {
+      const blPreset = config.bookLeadPreset ?? "booklead-balanced";
+      const blRule = resolveBookLeadRule(blPreset, {
+        minDiff: config.bookLeadMinDiff,
+        minAsk: config.bookLeadMinBuyPrice,
+        maxAsk: config.bookLeadMaxBuyPrice,
+        maxOverround: config.bookLeadMaxOverround,
+      });
+      const winSec = Math.abs(blRule.dtStart);
+      if (secondsToOpen > 60 || secondsToOpen <= 0) {
+        return {
+          prediction: basePrediction({
+            stage: "waiting",
+            routeReason:
+              secondsToOpen > 60
+                ? `BookLead20s (${blPreset} · t-${winSec}s) 距下轮盘前观察还有 ${secondsToOpen - 60} 秒`
+                : "已进入开局",
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const lockedSec = Math.max(0, 60 - secondsToOpen);
+      const lockedPct = Number(((lockedSec / 60) * 100).toFixed(1));
+      const inActionableWindow =
+        secondsToOpen >= 1 && secondsToOpen <= winSec;
+
+      const { evalRes, twapKnown, spotUsd, sourceUsed } =
+        this.evaluateBookLeadWithTracker({
+          slotT: nextSlotT,
+          dSec,
+          preset: blPreset,
+          config,
+          market: prewarmedMarket,
+        });
+
+      const stageNote =
+        evalRes.action === "fire"
+          ? `优势达标 ${evalRes.sustainSec}/${evalRes.needSustainSec}s · 准备直吃`
+          : evalRes.action === "hold_debounce"
+            ? `防抖确认 ${evalRes.sustainSec}/${evalRes.needSustainSec}s`
+            : evalRes.action === "wait"
+              ? `距 ${blPreset} 触发窗 (t-${winSec}s) 还有 ${Math.max(0, secondsToOpen - winSec)}s`
+              : evalRes.reason;
+      const blSummary = summarizeBookLead(evalRes, stageNote);
+
+      if (evalRes.action !== "fire" || evalRes.side === 0) {
+        return {
+          prediction: basePrediction({
+            stage: inActionableWindow ? "actionable" : "preview",
+            bookLead: blSummary,
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd,
+            sourceUsed,
+            side: 0,
+            rawSide: evalRes.favSide,
+            probSpot: evalRes.favAsk,
+            veto: evalRes.action === "skip" ? evalRes.reason : null,
+            route: "skip",
+            routeReason:
+              evalRes.action === "hold_debounce"
+                ? `booklead_debounce_${evalRes.sustainSec}_of_${evalRes.needSustainSec}`
+                : evalRes.reason,
+            bestAsk: evalRes.favAsk,
+            prewarmed: prewarmReady,
+            readyToFire: false,
+          }),
+          signal: null,
+          routeDecision: null,
+          bookLeadEval: evalRes,
+          bookLeadRoute: null,
+        };
+      }
+
+      const blRoute = evaluateBandBookRoute({
+        side: evalRes.side,
+        market: prewarmedMarket,
+        config,
+        activeStakeUsd,
+        minPrice: blRule.minAsk,
+        maxPrice: blRule.maxAsk,
+        limitPriceOverride: evalRes.limitPrice,
+        prefix: "booklead",
+      });
+      const readyToFire =
+        inActionableWindow && prewarmReady && blRoute.route !== "skip";
+
+      return {
+        prediction: basePrediction({
+          stage: inActionableWindow ? "actionable" : "preview",
+          bookLead: blSummary,
+          twapLockedSec: lockedSec,
+          twapLockedPct: lockedPct,
+          twapKnown,
+          spotUsd,
+          sourceUsed,
+          side: evalRes.side,
+          rawSide: evalRes.favSide,
+          probSpot: evalRes.favAsk,
+          probPosterior: evalRes.favAsk,
+          route: blRoute.route,
+          routeReason: `${evalRes.reason} · ${blRoute.reason}`,
+          bestAsk: blRoute.bestAsk,
+          vwapAsk: blRoute.vwapAsk,
+          depthUsd: blRoute.depthUsd,
+          limitPrice: blRoute.limitPrice,
+          prewarmed: prewarmReady,
+          readyToFire,
+        }),
+        signal: null,
+        routeDecision: null,
+        bookLeadEval: evalRes,
+        bookLeadRoute: blRoute,
+      };
+    }
 
     // === Engine 4: Pulse5-VolRev-TRNG (Cumulative Volatility Exhaustion Reversal + Balanced TianjinTRNG Fallback, 0 REST!) ===
     if (engineId === "volrev-trng") {
@@ -587,7 +827,7 @@ export class AdvancePredictor {
 
       if (secondsToOpen > 60 || secondsToOpen <= 0) {
         const st = this.trngPrewarmer.snapshot(!!spot);
-        const leadSec = effectivePreOpenLeadSec(config);
+        const leadSec = effectivePreOpenLeadSec(config, streakMeta.prior);
         return {
           prediction: basePrediction({
             stage: "waiting",
@@ -608,9 +848,292 @@ export class AdvancePredictor {
       );
       const lockedSec = Math.max(0, 60 - secondsToOpen);
       const lockedPct = Number(((lockedSec / 60) * 100).toFixed(1));
-      const effectiveLead = effectivePreOpenLeadSec(config);
+      const effectiveLead = effectivePreOpenLeadSec(config, streakMeta.prior);
       const inActionableWindow =
-        secondsToOpen >= 1 && secondsToOpen <= effectiveLead;
+        effectiveLead > 0 &&
+        secondsToOpen >= 1 &&
+        secondsToOpen <= effectiveLead;
+
+      // === Paradigm B / C: BookLead20s x TianjinTRNG verified fusion modes (`booklead-k1`, `booklead-3tier`, `booklead-coincide`) ===
+      if (boostRule.bookLeadFusion) {
+        const fusionKind = boostRule.bookLeadFusion;
+
+        // Paradigm B (`booklead-k1` & `booklead-3tier`) at prior === 0 -> Step 1 early45 equilibrium TRNG!
+        if (
+          (fusionKind === "k1" || fusionKind === "3tier") &&
+          streakMeta.prior === 0
+        ) {
+          const boostDec: TrngBoostPreOpenDecision = {
+            action: "order",
+            mode: boostMode,
+            leg: "trng_early45",
+            side: trngRec.side,
+            rawSide: trngRec.side,
+            thetaUp: 0.5,
+            open25ProbUp: null,
+            flippedFromToxic: false,
+            toxicOriginalAsk: null,
+            signalFallbackToPure: false,
+            minPrice: config.trngMinBuyPrice,
+            maxPrice: config.trngMaxBuyPrice,
+            reason: `trng_${fusionKind}_step1_early45`,
+          };
+          const trngSummary = summarizeTrng(trngRec, boostDec);
+          const trngRoute = evaluateTrngBookRoute(
+            trngRec.side,
+            prewarmedMarket,
+            config,
+            activeStakeUsd,
+            config.trngMinBuyPrice,
+            config.trngMaxBuyPrice,
+          );
+          const readyToFire =
+            inActionableWindow && prewarmReady && trngRoute.route !== "skip";
+          return {
+            prediction: basePrediction({
+              stage: inActionableWindow ? "actionable" : "preview",
+              trng: trngSummary,
+              twapLockedSec: lockedSec,
+              twapLockedPct: lockedPct,
+              side: trngRec.side,
+              rawSide: trngRec.side,
+              probSpot: 0.5,
+              probPosterior: 0.5,
+              route: trngRoute.route,
+              routeReason: `${boostDec.reason} · ${trngRoute.reason}`,
+              bestAsk: trngRoute.bestAsk,
+              vwapAsk: trngRoute.vwapAsk,
+              depthUsd: trngRoute.depthUsd,
+              limitPrice: trngRoute.limitPrice,
+              prewarmed: prewarmReady,
+              readyToFire,
+            }),
+            signal: null,
+            routeDecision: null,
+            trngRecord: trngRec,
+            trngBoost: boostDec,
+            trngRoute,
+          };
+        }
+
+        // Paradigm B recovery (`prior >= 1` for k1, `prior in 1..3` for 3tier) OR Paradigm C (`booklead-coincide`):
+        // Driven by `booklead-balanced` ([-10s, -1s], 2s integer-second debounce, spot >= 3bp).
+        const blRule = resolveBookLeadRule("booklead-balanced", {
+          minDiff: config.bookLeadMinDiff,
+          minAsk: config.bookLeadMinBuyPrice,
+          maxAsk: config.bookLeadMaxBuyPrice,
+          maxOverround: config.bookLeadMaxOverround,
+        });
+        const { evalRes, twapKnown, spotUsd, sourceUsed } =
+          this.evaluateBookLeadWithTracker({
+            slotT: nextSlotT,
+            dSec,
+            preset: "booklead-balanced",
+            config,
+            market: prewarmedMarket,
+          });
+        const legId =
+          fusionKind === "coincide"
+            ? "trng_booklead_coincide"
+            : fusionKind === "3tier"
+              ? "trng_booklead_3tier_recovery"
+              : "trng_booklead_k1_recovery";
+
+        const stageNote =
+          evalRes.action === "fire"
+            ? fusionKind === "coincide"
+              ? "优势开局达标 · 校验天气同向门控"
+              : `${streakMeta.prior}错切61¢优势开局回本就绪`
+            : evalRes.action === "hold_debounce"
+              ? `优势防抖 ${evalRes.sustainSec}/${evalRes.needSustainSec}s`
+              : evalRes.action === "wait"
+                ? `等待优势开局窗 (t-10s)`
+                : evalRes.reason;
+        const blSummary = summarizeBookLead(evalRes, stageNote);
+
+        if (evalRes.action !== "fire" || evalRes.side === 0) {
+          const skipDec: TrngBoostPreOpenDecision = {
+            action: "skip",
+            mode: boostMode,
+            leg: legId,
+            side: trngRec.side,
+            rawSide: trngRec.side,
+            thetaUp: 0.5,
+            open25ProbUp: null,
+            flippedFromToxic: false,
+            toxicOriginalAsk: null,
+            signalFallbackToPure: false,
+            minPrice: blRule.minAsk,
+            maxPrice: blRule.maxAsk,
+            reason:
+              evalRes.action === "hold_debounce"
+                ? `booklead_debounce_${evalRes.sustainSec}_of_${evalRes.needSustainSec}`
+                : evalRes.reason,
+          };
+          return {
+            prediction: basePrediction({
+              stage: inActionableWindow ? "actionable" : "preview",
+              trng: summarizeTrng(trngRec, skipDec, {
+                coincideTilt:
+                  fusionKind === "coincide" ? config.trngCoincideTilt : null,
+              }),
+              bookLead: blSummary,
+              twapLockedSec: lockedSec,
+              twapLockedPct: lockedPct,
+              twapKnown,
+              spotUsd,
+              sourceUsed,
+              side: 0,
+              rawSide: evalRes.favSide,
+              probSpot: evalRes.favAsk,
+              veto: evalRes.action === "skip" ? evalRes.reason : null,
+              route: "skip",
+              routeReason: skipDec.reason,
+              bestAsk: evalRes.favAsk,
+              prewarmed: prewarmReady,
+              readyToFire: false,
+            }),
+            signal: null,
+            routeDecision: null,
+            trngRecord: trngRec,
+            trngBoost: skipDec,
+            trngRoute: null,
+            bookLeadEval: evalRes,
+          };
+        }
+
+        // Paradigm C: apply TianjinTRNG coincidence gate (disagreement -> strict skip, NEVER buy toxic underdog!).
+        if (fusionKind === "coincide") {
+          const gate = evaluateTrngCoincideGate(
+            trngRec.uniform,
+            evalRes.side,
+            config.trngCoincideTilt,
+          );
+          if (!gate.ok) {
+            const rejDec: TrngBoostPreOpenDecision = {
+              action: "skip",
+              mode: boostMode,
+              leg: legId,
+              side: evalRes.side,
+              rawSide: gate.rawSide,
+              thetaUp: evalRes.side === 1 ? gate.thetaFav : 1 - gate.thetaFav,
+              open25ProbUp: null,
+              flippedFromToxic: false,
+              toxicOriginalAsk: null,
+              signalFallbackToPure: false,
+              minPrice: blRule.minAsk,
+              maxPrice: blRule.maxAsk,
+              reason: `trng_coincide_rejected (天气反向跳过·不吃劣势毒单 θ=${Math.round(gate.thetaFav * 100)}%)`,
+            };
+            return {
+              prediction: basePrediction({
+                stage: inActionableWindow ? "actionable" : "preview",
+                trng: summarizeTrng(trngRec, rejDec, {
+                  coincideTilt: gate.thetaFav,
+                }),
+                bookLead: summarizeBookLead(
+                  evalRes,
+                  `天气同向门控未通过（θ=${Math.round(gate.thetaFav * 100)}%），反向跳过绝不买毒单`,
+                ),
+                twapLockedSec: lockedSec,
+                twapLockedPct: lockedPct,
+                twapKnown,
+                spotUsd,
+                sourceUsed,
+                side: 0,
+                rawSide: evalRes.favSide,
+                probSpot: evalRes.favAsk,
+                veto: "trng_coincide_rejected",
+                route: "skip",
+                routeReason: rejDec.reason,
+                bestAsk: evalRes.favAsk,
+                prewarmed: prewarmReady,
+                readyToFire: false,
+              }),
+              signal: null,
+              routeDecision: null,
+              trngRecord: trngRec,
+              trngBoost: rejDec,
+              trngRoute: null,
+              bookLeadEval: evalRes,
+            };
+          }
+        }
+
+        const fusionTilt =
+          fusionKind === "coincide" ? config.trngCoincideTilt : null;
+        const orderDec: TrngBoostPreOpenDecision = {
+          action: "order",
+          mode: boostMode,
+          leg: legId,
+          side: evalRes.side,
+          rawSide: trngRec.side,
+          thetaUp:
+            fusionKind === "coincide"
+              ? evalRes.side === 1
+                ? config.trngCoincideTilt
+                : 1 - config.trngCoincideTilt
+              : evalRes.side === 1
+                ? 1
+                : 0,
+          open25ProbUp: null,
+          flippedFromToxic: false,
+          toxicOriginalAsk: null,
+          signalFallbackToPure: false,
+          minPrice: blRule.minAsk,
+          maxPrice: blRule.maxAsk,
+          reason:
+            fusionKind === "coincide"
+              ? `trng_booklead_coincide_ok (θ=${Math.round(config.trngCoincideTilt * 100)}%)`
+              : `trng_${fusionKind}_booklead_recovery_prior${streakMeta.prior}`,
+        };
+
+        const fusionRoute = evaluateBandBookRoute({
+          side: evalRes.side,
+          market: prewarmedMarket,
+          config,
+          activeStakeUsd,
+          minPrice: blRule.minAsk,
+          maxPrice: blRule.maxAsk,
+          limitPriceOverride: evalRes.limitPrice,
+          prefix: "booklead",
+        });
+        const readyToFire =
+          inActionableWindow && prewarmReady && fusionRoute.route !== "skip";
+        return {
+          prediction: basePrediction({
+            stage: inActionableWindow ? "actionable" : "preview",
+            trng: summarizeTrng(trngRec, orderDec, {
+              coincideTilt: fusionTilt,
+            }),
+            bookLead: blSummary,
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd,
+            sourceUsed,
+            side: evalRes.side,
+            rawSide: trngRec.side,
+            probSpot: evalRes.favAsk,
+            probPosterior: evalRes.favAsk,
+            route: fusionRoute.route,
+            routeReason: `${orderDec.reason} · ${fusionRoute.reason}`,
+            bestAsk: fusionRoute.bestAsk,
+            vwapAsk: fusionRoute.vwapAsk,
+            depthUsd: fusionRoute.depthUsd,
+            limitPrice: fusionRoute.limitPrice,
+            prewarmed: prewarmReady,
+            readyToFire,
+          }),
+          signal: null,
+          routeDecision: null,
+          trngRecord: trngRec,
+          trngBoost: orderDec,
+          trngRoute: fusionRoute,
+          bookLeadEval: evalRes,
+          bookLeadRoute: fusionRoute,
+        };
+      }
 
       // Compute strictly causal Open25 prior in memory (0 REST) only when boost mode uses tilt or 2-loss pre-open shield.
       let open25ProbUp: number | null = null;

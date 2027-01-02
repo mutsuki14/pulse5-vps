@@ -275,9 +275,17 @@ export class LiveEngineController {
       const nowSec = Math.floor(this.nowMs() / 1000);
       const curSlotT = Math.floor(nowSec / 300) * 300;
       const nextSlotT = curSlotT + 300;
+      const wakeLeadSec = Math.max(
+        effectivePreOpenLeadSec(this.config, 0),
+        effectivePreOpenLeadSec(
+          this.config,
+          this.reconciler.getStreakMeta().prior,
+        ),
+      );
       if (
         slotT === nextSlotT &&
-        nextSlotT - nowSec <= effectivePreOpenLeadSec(this.config)
+        wakeLeadSec > 0 &&
+        nextSlotT - nowSec <= wakeLeadSec
       ) {
         void this.tick();
       } else if (
@@ -620,7 +628,12 @@ export class LiveEngineController {
       patch?.trngMaxBuyPrice !== undefined ||
       patch?.trngBoostMaxBuyPrice !== undefined ||
       patch?.volRevMinBuyPrice !== undefined ||
-      patch?.volRevMaxBuyPrice !== undefined
+      patch?.volRevMaxBuyPrice !== undefined ||
+      patch?.bookLeadMinDiff !== undefined ||
+      patch?.bookLeadMinBuyPrice !== undefined ||
+      patch?.bookLeadMaxBuyPrice !== undefined ||
+      patch?.bookLeadMaxOverround !== undefined ||
+      patch?.trngCoincideTilt !== undefined
     ) {
       const bandErr = validatePriceBands({
         trngMinBuyPrice: patch.trngMinBuyPrice ?? this.config.trngMinBuyPrice,
@@ -631,6 +644,15 @@ export class LiveEngineController {
           patch.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
         volRevMaxBuyPrice:
           patch.volRevMaxBuyPrice ?? this.config.volRevMaxBuyPrice,
+        bookLeadMinDiff: patch.bookLeadMinDiff ?? this.config.bookLeadMinDiff,
+        bookLeadMinBuyPrice:
+          patch.bookLeadMinBuyPrice ?? this.config.bookLeadMinBuyPrice,
+        bookLeadMaxBuyPrice:
+          patch.bookLeadMaxBuyPrice ?? this.config.bookLeadMaxBuyPrice,
+        bookLeadMaxOverround:
+          patch.bookLeadMaxOverround ?? this.config.bookLeadMaxOverround,
+        trngCoincideTilt:
+          patch.trngCoincideTilt ?? this.config.trngCoincideTilt,
       });
       if (bandErr) return { ok: false, status: 400, error: bandErr };
     }
@@ -830,7 +852,12 @@ export class LiveEngineController {
           cmd.config?.trngMaxBuyPrice !== undefined ||
           cmd.config?.trngBoostMaxBuyPrice !== undefined ||
           cmd.config?.volRevMinBuyPrice !== undefined ||
-          cmd.config?.volRevMaxBuyPrice !== undefined
+          cmd.config?.volRevMaxBuyPrice !== undefined ||
+          cmd.config?.bookLeadMinDiff !== undefined ||
+          cmd.config?.bookLeadMinBuyPrice !== undefined ||
+          cmd.config?.bookLeadMaxBuyPrice !== undefined ||
+          cmd.config?.bookLeadMaxOverround !== undefined ||
+          cmd.config?.trngCoincideTilt !== undefined
         ) {
           const bandErr = validatePriceBands({
             trngMinBuyPrice:
@@ -844,6 +871,19 @@ export class LiveEngineController {
               cmd.config.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
             volRevMaxBuyPrice:
               cmd.config.volRevMaxBuyPrice ?? this.config.volRevMaxBuyPrice,
+            bookLeadMinDiff:
+              cmd.config.bookLeadMinDiff ?? this.config.bookLeadMinDiff,
+            bookLeadMinBuyPrice:
+              cmd.config.bookLeadMinBuyPrice ??
+              this.config.bookLeadMinBuyPrice,
+            bookLeadMaxBuyPrice:
+              cmd.config.bookLeadMaxBuyPrice ??
+              this.config.bookLeadMaxBuyPrice,
+            bookLeadMaxOverround:
+              cmd.config.bookLeadMaxOverround ??
+              this.config.bookLeadMaxOverround,
+            trngCoincideTilt:
+              cmd.config.trngCoincideTilt ?? this.config.trngCoincideTilt,
           });
           if (bandErr) return Response.json({ error: bandErr }, { status: 400 });
         }

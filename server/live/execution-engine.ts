@@ -128,8 +128,12 @@ export class ExecutionEngine {
     const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
     const secToOpen = nextSlotT - nowSec;
 
-    const effectiveLead = effectivePreOpenLeadSec(params.config);
-    if (secToOpen < 1 || secToOpen > effectiveLead) return null;
+    const effectiveLead = effectivePreOpenLeadSec(
+      params.config,
+      params.streakMeta.prior,
+    );
+    if (effectiveLead <= 0 || secToOpen < 1 || secToOpen > effectiveLead)
+      return null;
     if (this.firedSlots.has(nextSlotT) || this.mutedSlots.has(nextSlotT))
       return null;
 
@@ -154,6 +158,111 @@ export class ExecutionEngine {
     );
     const tRouteDone = performance.now();
     const routeMs = Number((tRouteDone - tSignalPerf).toFixed(3));
+
+    // === Engine 5: Pulse5-BookLead20s pre-open hot path (Favorite-Follow, 0 REST, 0 Maker, <1ms) ===
+    if (params.config.signalEngine === "booklead-20s") {
+      const blEval = evaluated.bookLeadEval;
+      const blRd = evaluated.bookLeadRoute;
+      if (!blEval || blEval.action !== "fire" || blEval.side === 0 || !blRd) {
+        return null;
+      }
+
+      if (ladder.status !== "ready") {
+        this.emitSkipOnce(
+          nextSlotT,
+          ladder.status === "settling" ? "ladder_settling" : "ladder_locked",
+          ladder.reason,
+        );
+        return null;
+      }
+      if (ladder.currentStakeUsd > params.config.preOpenMaxNotionalUsd) {
+        this.emitSkipOnce(
+          nextSlotT,
+          "preopen_stake_exceeds_shallow_cap",
+          `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，本轮跳过（可在设置中按需调高上限）`,
+        );
+        return null;
+      }
+      if (blRd.route === "skip" || !slotCtx || !bookSnap) return null;
+
+      const side = blRd.side;
+      const orderType: "FOK" | "FAK" = blRd.route === "fak" ? "FAK" : "FOK";
+      const channel: OrderChannel =
+        orderType === "FAK" ? "preopen_fak" : "preopen_fok";
+      const limitPrice = blRd.limitPrice;
+
+      const tGuardStart = performance.now();
+      const guard = evaluateHotGuard({
+        nowMs: signalAtMs,
+        slotT: nextSlotT,
+        isPreOpen: true,
+        limitPrice,
+        paused: params.paused,
+        config: params.config,
+        ladder,
+        streakPrior: params.streakMeta.prior,
+        risk: params.risk,
+        prewarm: prewarmSnap,
+        signalHub: hubSnap,
+        firedSlots: this.firedSlots,
+        sessionValidUntil: params.clob?.validUntil ?? null,
+      });
+      const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
+      if (!guard.ok) {
+        if (
+          guard.code === "ladder_settling" ||
+          guard.code === "ladder_locked" ||
+          guard.code === "preopen_stake_exceeds_shallow_cap" ||
+          guard.code === "daily_spend_cap" ||
+          guard.code === "max_exposure_cap"
+        ) {
+          this.emitSkipOnce(nextSlotT, guard.code, guard.reason);
+        }
+        return null;
+      }
+
+      const tokenId =
+        side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
+      const stakeUsd = guard.stakeUsd;
+      const shares = Number((stakeUsd / limitPrice).toFixed(4));
+      if (shares < slotCtx.meta.minOrderSize) return null;
+
+      const oppAsk =
+        side === 1 ? blEval.downAsk : blEval.upAsk;
+      const spotTag =
+        blEval.spotDiffBp !== null
+          ? ` spot=${blEval.spotDiffBp >= 0 ? "+" : ""}${blEval.spotDiffBp.toFixed(1)}bp`
+          : "";
+      const decisionReason = `第${guard.step}档 $${stakeUsd} · BookLead20s(${blEval.preset}) 优势开局 (t-${secToOpen}s) fav=${((blEval.favAsk ?? 0) * 100).toFixed(1)}¢ opp=${((oppAsk ?? 0) * 100).toFixed(1)}¢ diff=${((blEval.askDiff ?? 0) * 100).toFixed(1)}¢ ov=${(blEval.overround ?? 0).toFixed(3)} ${blEval.sustainSec}/${blEval.needSustainSec}s${spotTag}`;
+
+      return this.dispatchLocked({
+        owner: params.owner,
+        mode: params.config.executionMode,
+        signalEngine: "booklead-20s",
+        slotT: nextSlotT,
+        side,
+        step: guard.step,
+        preset: params.config.preset,
+        channel,
+        orderType,
+        postOnly: false,
+        limitPrice,
+        stakeUsd,
+        maxSpendUsd: guard.estimatedCostUsd,
+        shares,
+        meta: slotCtx.meta,
+        tokenId,
+        decisionReason,
+        anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
+        spotCancelBp: params.config.spotCancelBp,
+        cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
+        clob: params.clob,
+        signalAtMs,
+        tSignalPerf,
+        guardMs,
+        routeMs,
+      });
+    }
 
     // === Engine 4: Pulse5-VolRev-TRNG pre-open hot path (0 REST, <1ms) ===
     if (params.config.signalEngine === "volrev-trng") {
@@ -300,6 +409,7 @@ export class ExecutionEngine {
         paused: params.paused,
         config: params.config,
         ladder,
+        streakPrior: params.streakMeta.prior,
         risk: params.risk,
         prewarm: prewarmSnap,
         signalHub: hubSnap,
@@ -326,18 +436,25 @@ export class ExecutionEngine {
       const shares = Number((stakeUsd / limitPrice).toFixed(4));
       if (shares < slotCtx.meta.minOrderSize) return null;
 
+      const blEval = evaluated.bookLeadEval;
       const legLabel =
-        boostDec.leg === "trng_toxic_flip"
-          ? `极毒翻转(${((boostDec.toxicOriginalAsk ?? 0) * 100).toFixed(1)}¢)`
-          : boostDec.leg === "trng_preopen_shield"
-            ? `2错盘前护盾`
-            : boostDec.leg === "trng_tilted"
-              ? `概率倾斜 θ=${(boostDec.thetaUp * 100).toFixed(1)}%`
-              : boostDec.leg === "trng_early45"
-                ? `提前45s均衡`
-                : boostDec.signalFallbackToPure
-                  ? `行情降级纯天气`
-                  : `纯天气`;
+        boostDec.leg === "trng_booklead_k1_recovery"
+          ? `1错切61¢优势回本(fav=${((blEval?.favAsk ?? 0) * 100).toFixed(1)}¢)`
+          : boostDec.leg === "trng_booklead_3tier_recovery"
+            ? `三阶优势回本(prior=${params.streakMeta.prior} · fav=${((blEval?.favAsk ?? 0) * 100).toFixed(1)}¢)`
+            : boostDec.leg === "trng_booklead_coincide"
+              ? `优势×天气共振(θ=${Math.round(params.config.trngCoincideTilt * 100)}% · fav=${((blEval?.favAsk ?? 0) * 100).toFixed(1)}¢)`
+              : boostDec.leg === "trng_toxic_flip"
+                ? `极毒翻转(${((boostDec.toxicOriginalAsk ?? 0) * 100).toFixed(1)}¢)`
+                : boostDec.leg === "trng_preopen_shield"
+                  ? `2错盘前护盾`
+                  : boostDec.leg === "trng_tilted"
+                    ? `概率倾斜 θ=${(boostDec.thetaUp * 100).toFixed(1)}%`
+                    : boostDec.leg === "trng_early45"
+                      ? `提前45s均衡`
+                      : boostDec.signalFallbackToPure
+                        ? `行情降级纯天气`
+                        : `纯天气`;
 
       return this.dispatchLocked({
         owner: params.owner,
