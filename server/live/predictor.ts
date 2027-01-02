@@ -10,6 +10,12 @@ import {
   type LowStreakDecision,
   type LowStreakState,
 } from "../../shared/lowstreak-20d";
+import {
+  computeVolRevFeatures,
+  evaluateVolRevTrng,
+  VOLREV_PRESETS,
+  type VolRevDecision,
+} from "../../shared/volrev-trng";
 import type {
   Direction,
   MarketSnapshot,
@@ -22,6 +28,7 @@ import type {
   LiveEngineConfig,
   NextSlotPrediction,
   NextSlotTrngSummary,
+  NextSlotVolRevSummary,
   TrngSignalRecord,
 } from "../../shared/live-v3";
 import { estimateSweepFromAsks } from "./book-cache";
@@ -45,6 +52,8 @@ export type EvaluatedPreOpen = {
   lowStreakDecision?: LowStreakDecision | null;
   trngRecord?: TrngSignalRecord | null;
   trngRoute?: TrngRouteDecision | null;
+  volRevDecision?: VolRevDecision | null;
+  volRevRoute?: TrngRouteDecision | null;
 };
 
 export type EvaluatedShield60 = {
@@ -90,18 +99,50 @@ function summarizeTrng(rec: TrngSignalRecord): NextSlotTrngSummary {
   };
 }
 
-function evaluateTrngBookRoute(
-  side: Direction,
-  market: MarketSnapshot | null,
-  config: LiveEngineConfig,
-  activeStakeUsd: number,
-): TrngRouteDecision {
-  const cap = config.trngMaxBuyPrice;
+function summarizeVolRev(
+  preset: LiveEngineConfig["volRevPreset"],
+  dec: VolRevDecision,
+): NextSlotVolRevSummary | null {
+  const f = dec.features;
+  if (!f) return null;
+  return {
+    preset,
+    regime: dec.regime,
+    triggerKind: dec.triggerKind,
+    prevDBp: Number(f.prevDBp.toFixed(2)),
+    prevDUsd: Number(f.prevDUsd.toFixed(2)),
+    prevZ: Number(f.prevZ.toFixed(2)),
+    net3Bp: Number(f.net3Bp.toFixed(2)),
+    net3Z: Number(f.net3Z.toFixed(2)),
+    runLen: f.runLen,
+    cumSameBp: Number(f.cumSameBp.toFixed(2)),
+    sig12Bp: Number(f.sig12Bp.toFixed(2)),
+    prevHeadTwapBp: Number(f.prevHeadTwapBp.toFixed(2)),
+    alignedHeadBp:
+      dec.alignedHeadBp !== null
+        ? Number(dec.alignedHeadBp.toFixed(2))
+        : null,
+    priceBand: dec.priceBand ? [dec.priceBand[0], dec.priceBand[1]] : null,
+    reason: dec.reason,
+  };
+}
+
+function evaluateBandBookRoute(args: {
+  side: Direction;
+  market: MarketSnapshot | null;
+  config: LiveEngineConfig;
+  activeStakeUsd: number;
+  minPrice: number;
+  maxPrice: number;
+  prefix: "trng" | "volrev_rev" | "volrev_trng";
+}): TrngRouteDecision {
+  const { side, market, config, activeStakeUsd, minPrice, maxPrice, prefix } =
+    args;
   if (!market) {
     return {
       route: "skip",
       side,
-      limitPrice: cap,
+      limitPrice: maxPrice,
       bestAsk: null,
       vwapAsk: null,
       depthUsd: 0,
@@ -114,55 +155,84 @@ function evaluateTrngBookRoute(
     return {
       route: "skip",
       side,
-      limitPrice: cap,
+      limitPrice: maxPrice,
       bestAsk: null,
       vwapAsk: null,
       depthUsd: 0,
-      reason: "trng_empty_asks",
+      reason: `${prefix}_empty_asks`,
     };
   }
-  if (bestAsk > cap + 1e-9) {
+  if (bestAsk < minPrice - 1e-9) {
     return {
       route: "skip",
       side,
-      limitPrice: cap,
+      limitPrice: maxPrice,
       bestAsk,
       vwapAsk: null,
       depthUsd: 0,
-      reason: `trng_ask_above_cap (${(bestAsk * 100).toFixed(1)}¢ > ${(cap * 100).toFixed(0)}¢)`,
+      reason: `${prefix}_ask_below_min (${(bestAsk * 100).toFixed(1)}¢ < ${(minPrice * 100).toFixed(0)}¢ 防逆向偏差)`,
     };
   }
-  const sweep = estimateSweepFromAsks(sideBook.asks, activeStakeUsd, cap);
+  if (bestAsk > maxPrice + 1e-9) {
+    return {
+      route: "skip",
+      side,
+      limitPrice: maxPrice,
+      bestAsk,
+      vwapAsk: null,
+      depthUsd: 0,
+      reason: `${prefix}_ask_above_cap (${(bestAsk * 100).toFixed(1)}¢ > ${(maxPrice * 100).toFixed(0)}¢)`,
+    };
+  }
+  const sweep = estimateSweepFromAsks(sideBook.asks, activeStakeUsd, maxPrice);
   const useFak = config.preset === "fast-fak";
   const ok = useFak ? sweep.filledShares > 0 : sweep.fillable;
   if (!ok || sweep.vwapAsk === null) {
     return {
       route: "skip",
       side,
-      limitPrice: cap,
+      limitPrice: maxPrice,
       bestAsk,
       vwapAsk: sweep.vwapAsk,
       depthUsd: Number(sweep.depthUsdWithinCap.toFixed(2)),
-      reason: `trng_insufficient_depth ($${sweep.depthUsdWithinCap.toFixed(1)} < $${activeStakeUsd})`,
+      reason: `${prefix}_insufficient_depth ($${sweep.depthUsdWithinCap.toFixed(1)} < $${activeStakeUsd})`,
     };
   }
   return {
     route: useFak ? "fak" : "fok",
     side,
-    limitPrice: cap,
+    limitPrice: maxPrice,
     bestAsk,
     vwapAsk: Number(sweep.vwapAsk.toFixed(4)),
     depthUsd: Number(sweep.depthUsdWithinCap.toFixed(2)),
-    reason: useFak ? "trng_fast_fak_ready" : "trng_fok_ready",
+    reason: useFak ? `${prefix}_fast_fak_ready` : `${prefix}_fok_ready`,
   };
 }
 
+function evaluateTrngBookRoute(
+  side: Direction,
+  market: MarketSnapshot | null,
+  config: LiveEngineConfig,
+  activeStakeUsd: number,
+): TrngRouteDecision {
+  return evaluateBandBookRoute({
+    side,
+    market,
+    config,
+    activeStakeUsd,
+    minPrice: config.trngMinBuyPrice,
+    maxPrice: config.trngMaxBuyPrice,
+    prefix: "trng",
+  });
+}
+
 /**
- * Advance Next-Slot Predictor (Live Engine v3.2):
- * Strictly limited to the 3 first-class live engines (all in-memory <0.2ms, ZERO network calls):
+ * Advance Next-Slot Predictor (Live Engine v3.5):
+ * Strictly limited to the 4 first-class live engines (all in-memory <0.2ms, ZERO network calls):
  *   1. `v24`: V2.4_ExecGuard calibrated 1s running 60s-TWAP + Guarded EV-Gate (default).
  *   2. `lowstreak-20d`: Pulse5-LowStreak-20D HybridGuard K=2 (prior<2 pre-open, prior>=2 t+60s shield).
- *   3. `tianjin-trng`: Pulse5-TianjinTRNG slot-locked true-random (minute clock + Tianjin max temp + prewarmed drand/BTC + 256-bit OS CSPRNG).
+ *   3. `volrev-trng`: Pulse5-VolRev-TRNG (cumulative volatility exhaustion reversal + balanced TianjinTRNG fallback).
+ *   4. `tianjin-trng`: Pulse5-TianjinTRNG slot-locked true-random with balanced 45-55c anti-adverse-selection band.
  */
 export class AdvancePredictor {
   constructor(
@@ -197,6 +267,7 @@ export class AdvancePredictor {
       stage: "waiting",
       lowStreakLeg: null,
       trng: null,
+      volRev: null,
       twapLockedSec: 0,
       twapLockedPct: 0,
       twapKnown: null,
@@ -221,6 +292,218 @@ export class AdvancePredictor {
       readyToFire: false,
       ...overrides,
     });
+
+    // === Engine 4: Pulse5-VolRev-TRNG (Cumulative Volatility Exhaustion Reversal + Balanced TianjinTRNG Fallback, 0 REST!) ===
+    if (engineId === "volrev-trng") {
+      const presetId = config.volRevPreset;
+      const presetRule = VOLREV_PRESETS[presetId] ?? VOLREV_PRESETS["volrev-pro"];
+      if (secondsToOpen >= 60 || secondsToOpen <= 0) {
+        return {
+          prediction: basePrediction({
+            stage: secondsToOpen === 60 ? "accumulating" : "waiting",
+            routeReason:
+              secondsToOpen > 60
+                ? `VolRev-TRNG (${presetId}) · 距下轮 60s 衰竭与回吐评估还有 ${secondsToOpen - 60} 秒`
+                : "已进入开局",
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const secRes = this.signalHub.buildSecBars(nextSlotT, dSec);
+      if (!secRes.ok) {
+        return {
+          prediction: basePrediction({
+            stage: "accumulating",
+            twapLockedSec: Math.max(0, 60 - secondsToOpen),
+            twapLockedPct: Number(
+              ((Math.max(0, 60 - secondsToOpen) / 60) * 100).toFixed(1),
+            ),
+            routeReason: `signal_unavailable:${secRes.reason}`,
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const lockedSec = secRes.secBars.length;
+      const lockedPct = Number(((lockedSec / 60) * 100).toFixed(1));
+      const twapKnown =
+        secRes.secBars.reduce(
+          (acc, b) => acc + 0.25 * (b.o + b.h + b.l + b.c),
+          0,
+        ) / lockedSec;
+
+      if (lockedSec < 10) {
+        return {
+          prediction: basePrediction({
+            stage: "accumulating",
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd: secRes.spotNow,
+            sourceUsed: secRes.sourceUsed,
+            routeReason: `twap_accumulating_${lockedSec}s`,
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const priorBars = this.signalHub.getPriorMinuteBarsForVolRev(nextSlotT);
+      const synthLast = synthesizeOpeningLastBar(nextSlotT, secRes.secBars);
+      if (!priorBars || !synthLast) {
+        return {
+          prediction: basePrediction({
+            stage: "preview",
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd: secRes.spotNow,
+            sourceUsed: secRes.sourceUsed,
+            routeReason: "volrev_history_65m_bars_missing",
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const feat = computeVolRevFeatures(
+        nextSlotT,
+        [...priorBars, synthLast],
+        {
+          spotNow: secRes.spotNow,
+          twapLast1: twapKnown,
+        },
+      );
+      if (!feat) {
+        return {
+          prediction: basePrediction({
+            stage: "preview",
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd: secRes.spotNow,
+            sourceUsed: secRes.sourceUsed,
+            routeReason: "volrev_features_invalid",
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
+      const revBand: readonly [number, number] = [
+        config.volRevMinBuyPrice,
+        config.volRevMaxBuyPrice,
+      ];
+      const trngBand: readonly [number, number] = [
+        config.trngMinBuyPrice,
+        config.trngMaxBuyPrice,
+      ];
+
+      let lockedTrng: TrngSignalRecord | null = null;
+      const volRevDec = evaluateVolRevTrng(
+        feat,
+        presetRule,
+        () => {
+          if (!this.trngPrewarmer) return null;
+          lockedTrng = this.trngPrewarmer.getOrLockSlotSignal(
+            nextSlotT,
+            nowMs,
+            spot,
+          );
+          return lockedTrng;
+        },
+        { revPriceBand: revBand, trngPriceBand: trngBand },
+      );
+      const volRevSummary = summarizeVolRev(presetId, volRevDec);
+      const trngSummary = lockedTrng ? summarizeTrng(lockedTrng) : null;
+      const inActionableWindow =
+        secondsToOpen >= 1 && secondsToOpen <= config.leadSec;
+
+      if (volRevDec.regime === "skip" || volRevDec.side === 0) {
+        return {
+          prediction: basePrediction({
+            stage: inActionableWindow ? "actionable" : "preview",
+            volRev: volRevSummary,
+            trng: trngSummary,
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            spotUsd: secRes.spotNow,
+            sourceUsed: secRes.sourceUsed,
+            side: 0,
+            rawSide: volRevDec.domDir,
+            zPre: Number(feat.prevZ.toFixed(4)),
+            veto:
+              volRevDec.regime === "trng" && !lockedTrng
+                ? "trng_prewarmer_unavailable"
+                : volRevDec.triggerKind,
+            route: "skip",
+            routeReason:
+              volRevDec.regime === "trng" && !lockedTrng
+                ? "trng_prewarmer_unavailable"
+                : volRevDec.reason,
+            prewarmed: prewarmReady,
+            readyToFire: false,
+          }),
+          signal: null,
+          routeDecision: null,
+          volRevDecision: volRevDec,
+          trngRecord: lockedTrng,
+          volRevRoute: null,
+        };
+      }
+
+      const side = volRevDec.side as Direction;
+      const activeBand = volRevDec.regime === "reversal" ? revBand : trngBand;
+      const volRevRoute = evaluateBandBookRoute({
+        side,
+        market: prewarmedMarket,
+        config,
+        activeStakeUsd,
+        minPrice: activeBand[0],
+        maxPrice: activeBand[1],
+        prefix: volRevDec.regime === "reversal" ? "volrev_rev" : "volrev_trng",
+      });
+      const readyToFire =
+        inActionableWindow && prewarmReady && volRevRoute.route !== "skip";
+
+      return {
+        prediction: basePrediction({
+          stage: inActionableWindow ? "actionable" : "preview",
+          volRev: volRevSummary,
+          trng: trngSummary,
+          twapLockedSec: lockedSec,
+          twapLockedPct: lockedPct,
+          twapKnown,
+          spotUsd: secRes.spotNow,
+          sourceUsed: secRes.sourceUsed,
+          side,
+          rawSide: side,
+          zPre: Number(feat.prevZ.toFixed(4)),
+          probSpot: volRevDec.regime === "trng" ? 0.5 : null,
+          probPosterior: volRevDec.regime === "trng" ? 0.5 : null,
+          route: volRevRoute.route,
+          routeReason:
+            volRevRoute.route === "skip"
+              ? `${volRevDec.reason} · ${volRevRoute.reason}`
+              : `${volRevDec.reason} · ${volRevRoute.reason}`,
+          bestAsk: volRevRoute.bestAsk,
+          vwapAsk: volRevRoute.vwapAsk,
+          depthUsd: volRevRoute.depthUsd,
+          limitPrice: volRevRoute.limitPrice,
+          prewarmed: prewarmReady,
+          readyToFire,
+        }),
+        signal: null,
+        routeDecision: null,
+        trngRecord: lockedTrng,
+        volRevDecision: volRevDec,
+        volRevRoute,
+      };
+    }
 
     // === Engine 3: Pulse5-TianjinTRNG (Pre-warmed external factors + OS CSPRNG, 0 hot-path REST!) ===
     if (engineId === "tianjin-trng") {

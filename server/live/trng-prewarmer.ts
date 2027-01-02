@@ -33,13 +33,18 @@ const DEFAULT_TIMEOUT_MS = 2500;
 const WEATHER_REFRESH_MS = 30 * 60 * 1000;
 const DRAND_REFRESH_MS = 15 * 1000;
 const BTC_TIP_REFRESH_MS = 30 * 1000;
+const DEFAULT_COLD_RETRY_DELAY_MS = 15 * 1000;
+const MAX_COLD_RETRIES = 3;
+const BJT_DAY_ROLLOVER_DEBOUNCE_MS = 60 * 1000;
 
 type Timer = ReturnType<typeof setInterval>;
+type TimeoutTimer = ReturnType<typeof setTimeout>;
 
 export type TrngPrewarmerOptions = {
   nowMs?: () => number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  coldRetryDelayMs?: number;
   randomBytesFn?: (n: number) => Buffer | Uint8Array;
   hrtimeFn?: () => bigint;
   onSlotLocked?: (slotT: number, record: TrngSignalRecord) => void;
@@ -392,6 +397,7 @@ export class TrngEntropyPrewarmer {
   private readonly nowMs: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly coldRetryDelayMs: number;
   private readonly randomBytesFn: (n: number) => Buffer | Uint8Array;
   private readonly hrtimeFn: () => bigint;
   private readonly onSlotLocked?: (
@@ -404,6 +410,10 @@ export class TrngEntropyPrewarmer {
   private weatherTimer?: Timer;
   private drandTimer?: Timer;
   private btcTipTimer?: Timer;
+  private coldRetryTimer?: TimeoutTimer;
+  private coldRetryAttempts = 0;
+  private weatherRefreshing = false;
+  private lastDayRolloverTriggerMs = 0;
 
   private weather: TrngTianjinWeather = {
     ok: false,
@@ -443,6 +453,8 @@ export class TrngEntropyPrewarmer {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.fetchFn = options.fetchImpl ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.coldRetryDelayMs =
+      options.coldRetryDelayMs ?? DEFAULT_COLD_RETRY_DELAY_MS;
     this.randomBytesFn =
       options.randomBytesFn ?? ((n) => crypto.randomBytes(n));
     this.hrtimeFn = options.hrtimeFn ?? (() => process.hrtime.bigint());
@@ -452,7 +464,8 @@ export class TrngEntropyPrewarmer {
   start(): void {
     if (this.running) return;
     this.running = true;
-    void this.refreshAllOffPath();
+    this.coldRetryAttempts = 0;
+    void this.refreshAllOffPath().then(() => this.scheduleColdRetryIfNeeded());
 
     this.weatherTimer = setInterval(
       () => void this.refreshWeather(),
@@ -460,10 +473,10 @@ export class TrngEntropyPrewarmer {
     );
     this.weatherTimer.unref?.();
 
-    this.drandTimer = setInterval(
-      () => void this.refreshDrand(),
-      DRAND_REFRESH_MS,
-    );
+    this.drandTimer = setInterval(() => {
+      void this.refreshDrand();
+      this.maybeRefreshWeatherOnBjtDayChange(this.nowMs());
+    }, DRAND_REFRESH_MS);
     this.drandTimer.unref?.();
 
     this.btcTipTimer = setInterval(
@@ -478,9 +491,58 @@ export class TrngEntropyPrewarmer {
     clearInterval(this.weatherTimer);
     clearInterval(this.drandTimer);
     clearInterval(this.btcTipTimer);
+    clearTimeout(this.coldRetryTimer);
     this.weatherTimer = undefined;
     this.drandTimer = undefined;
     this.btcTipTimer = undefined;
+    this.coldRetryTimer = undefined;
+  }
+
+  private scheduleColdRetryIfNeeded(): void {
+    if (!this.running) return;
+    if (this.weather.ok && this.drand.ok && this.btcTip.ok) {
+      this.coldRetryAttempts = 0;
+      return;
+    }
+    if (this.coldRetryAttempts >= MAX_COLD_RETRIES || this.coldRetryTimer) {
+      return;
+    }
+    this.coldRetryAttempts += 1;
+    this.coldRetryTimer = setTimeout(() => {
+      this.coldRetryTimer = undefined;
+      if (!this.running) return;
+      const tasks: Promise<unknown>[] = [];
+      if (!this.weather.ok) tasks.push(this.refreshWeather());
+      if (!this.drand.ok) tasks.push(this.refreshDrand());
+      if (!this.btcTip.ok) tasks.push(this.refreshBitcoinTip());
+      if (tasks.length > 0) {
+        void Promise.allSettled(tasks).then(() =>
+          this.scheduleColdRetryIfNeeded(),
+        );
+      }
+    }, this.coldRetryDelayMs);
+    this.coldRetryTimer.unref?.();
+  }
+
+  /**
+   * Non-blocking Beijing-midnight rollover check (0 hot-path latency):
+   * triggers an off-path Tianjin weather forecast refresh immediately after 00:00 UTC+8
+   * instead of waiting up to 30 minutes for the regular weather polling interval.
+   */
+  maybeRefreshWeatherOnBjtDayChange(nowMs = this.nowMs()): boolean {
+    if (!this.running || this.weatherRefreshing) return false;
+    if (!this.weather.ok || !this.weather.forecastDateBjt) return false;
+    const todayBjt = buildTrngMinuteClock(nowMs).bjtDate;
+    if (this.weather.forecastDateBjt === todayBjt) return false;
+    if (
+      this.lastDayRolloverTriggerMs > 0 &&
+      nowMs - this.lastDayRolloverTriggerMs < BJT_DAY_ROLLOVER_DEBOUNCE_MS
+    ) {
+      return false;
+    }
+    this.lastDayRolloverTriggerMs = nowMs;
+    void this.refreshWeather();
+    return true;
   }
 
   seedWarmFactors(seed: {
@@ -536,17 +598,24 @@ export class TrngEntropyPrewarmer {
   }
 
   async refreshWeather(): Promise<TrngTianjinWeather> {
-    if (typeof this.fetchFn !== "function") return this.weather;
-    const fresh = await fetchTianjinWeather(this.fetchFn, this.timeoutMs);
-    if (fresh.ok) {
-      this.weather = fresh;
-      this.weatherUpdatedAtMs = this.nowMs();
-    } else if (this.weather.ok) {
-      this.weather = { ...this.weather, staleFallback: true };
-    } else {
-      this.weather = fresh;
+    if (typeof this.fetchFn !== "function" || this.weatherRefreshing) {
+      return this.weather;
     }
-    return this.weather;
+    this.weatherRefreshing = true;
+    try {
+      const fresh = await fetchTianjinWeather(this.fetchFn, this.timeoutMs);
+      if (fresh.ok) {
+        this.weather = fresh;
+        this.weatherUpdatedAtMs = this.nowMs();
+      } else if (this.weather.ok) {
+        this.weather = { ...this.weather, staleFallback: true };
+      } else {
+        this.weather = fresh;
+      }
+      return this.weather;
+    } finally {
+      this.weatherRefreshing = false;
+    }
   }
 
   async refreshDrand(): Promise<TrngDrandBeacon> {
@@ -730,6 +799,7 @@ export class TrngEntropyPrewarmer {
   }
 
   snapshot(spotAvailable = false): TrngStatusSnapshot {
+    this.maybeRefreshWeatherOnBjtDayChange(this.nowMs());
     const activeSources = [
       "os-csprng-256bit",
       "minute-clock-bjt",

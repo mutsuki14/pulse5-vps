@@ -152,6 +152,109 @@ export class ExecutionEngine {
     const tRouteDone = performance.now();
     const routeMs = Number((tRouteDone - tSignalPerf).toFixed(3));
 
+    // === Engine 4: Pulse5-VolRev-TRNG pre-open hot path (0 REST, <1ms) ===
+    if (params.config.signalEngine === "volrev-trng") {
+      const volDec = evaluated.volRevDecision;
+      const volRd = evaluated.volRevRoute;
+      if (!volDec || volDec.regime === "skip" || volDec.side === 0 || !volRd) {
+        return null;
+      }
+
+      if (ladder.status !== "ready") {
+        this.emitSkipOnce(
+          nextSlotT,
+          ladder.status === "settling" ? "ladder_settling" : "ladder_locked",
+          ladder.reason,
+        );
+        return null;
+      }
+      if (ladder.currentStakeUsd > params.config.preOpenMaxNotionalUsd) {
+        this.emitSkipOnce(
+          nextSlotT,
+          "preopen_stake_exceeds_shallow_cap",
+          `第 ${ladder.currentStep} 档本金 $${ladder.currentStakeUsd} 超出盘前浅深度上限 $${params.config.preOpenMaxNotionalUsd}，本轮跳过（可在设置中按需调高上限）`,
+        );
+        return null;
+      }
+      if (volRd.route === "skip" || !slotCtx || !bookSnap) return null;
+
+      const side = volDec.side as Direction;
+      const orderType: "FOK" | "FAK" = volRd.route === "fak" ? "FAK" : "FOK";
+      const channel: OrderChannel =
+        orderType === "FAK" ? "preopen_fak" : "preopen_fok";
+      const limitPrice = volRd.limitPrice;
+
+      const tGuardStart = performance.now();
+      const guard = evaluateHotGuard({
+        nowMs: signalAtMs,
+        slotT: nextSlotT,
+        isPreOpen: true,
+        limitPrice,
+        paused: params.paused,
+        config: params.config,
+        ladder,
+        risk: params.risk,
+        prewarm: prewarmSnap,
+        signalHub: hubSnap,
+        firedSlots: this.firedSlots,
+        sessionValidUntil: params.clob?.validUntil ?? null,
+      });
+      const guardMs = Number((performance.now() - tGuardStart).toFixed(3));
+      if (!guard.ok) {
+        if (
+          guard.code === "ladder_settling" ||
+          guard.code === "ladder_locked" ||
+          guard.code === "preopen_stake_exceeds_shallow_cap" ||
+          guard.code === "daily_spend_cap" ||
+          guard.code === "max_exposure_cap"
+        ) {
+          this.emitSkipOnce(nextSlotT, guard.code, guard.reason);
+        }
+        return null;
+      }
+
+      const tokenId =
+        side === 1 ? slotCtx.meta.upTokenId : slotCtx.meta.downTokenId;
+      const stakeUsd = guard.stakeUsd;
+      const shares = Number((stakeUsd / limitPrice).toFixed(4));
+      if (shares < slotCtx.meta.minOrderSize) return null;
+
+      const f = volDec.features;
+      const trngRec = evaluated.trngRecord;
+      const decisionReason =
+        volDec.regime === "reversal" && f
+          ? `第${guard.step}档 $${stakeUsd} · VolRev(${params.config.volRevPreset}) 反转 (t-${secToOpen}s) d1=${f.prevDBp.toFixed(1)}bp cum3=${f.net3Bp.toFixed(1)}bp same=${f.cumSameBp.toFixed(1)}bp head=${(volDec.alignedHeadBp ?? f.prevHeadTwapBp).toFixed(2)}bp`
+          : `第${guard.step}档 $${stakeUsd} · VolRev(${params.config.volRevPreset})→天津天气 (t-${secToOpen}s) ${trngRec?.bjtMinute ?? ""} 天津最高${trngRec?.tianjinForecastMaxTempC ?? "—"}°C #${trngRec?.audit.digestHex.slice(0, 8) ?? "na"}`;
+
+      return this.dispatchLocked({
+        owner: params.owner,
+        mode: params.config.executionMode,
+        signalEngine: "volrev-trng",
+        slotT: nextSlotT,
+        side,
+        step: guard.step,
+        preset: params.config.preset,
+        channel,
+        orderType,
+        postOnly: false,
+        limitPrice,
+        stakeUsd,
+        maxSpendUsd: guard.estimatedCostUsd,
+        shares,
+        meta: slotCtx.meta,
+        tokenId,
+        decisionReason,
+        anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
+        spotCancelBp: params.config.spotCancelBp,
+        cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
+        clob: params.clob,
+        signalAtMs,
+        tSignalPerf,
+        guardMs,
+        routeMs,
+      });
+    }
+
     // === Engine 3: Pulse5-TianjinTRNG pre-open hot path (0 REST, <1ms) ===
     if (params.config.signalEngine === "tianjin-trng") {
       const trngRec = evaluated.trngRecord;

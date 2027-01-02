@@ -8,6 +8,7 @@ import {
   describeConfigChanges,
   normalizeLiveConfig,
   validateLadderStep,
+  validatePriceBands,
   validateStakesUsd,
   type EngineCommand,
   type EnginePhase,
@@ -609,7 +610,25 @@ export class LiveEngineController {
       const stakeErr = validateStakesUsd(patch.stakesUsd, rawDaily, rawExposure);
       if (stakeErr) return { ok: false, status: 400, error: stakeErr };
     }
+    if (
+      patch?.trngMinBuyPrice !== undefined ||
+      patch?.trngMaxBuyPrice !== undefined ||
+      patch?.volRevMinBuyPrice !== undefined ||
+      patch?.volRevMaxBuyPrice !== undefined
+    ) {
+      const bandErr = validatePriceBands({
+        trngMinBuyPrice: patch.trngMinBuyPrice ?? this.config.trngMinBuyPrice,
+        trngMaxBuyPrice: patch.trngMaxBuyPrice ?? this.config.trngMaxBuyPrice,
+        volRevMinBuyPrice:
+          patch.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
+        volRevMaxBuyPrice:
+          patch.volRevMaxBuyPrice ?? this.config.volRevMaxBuyPrice,
+      });
+      if (bandErr) return { ok: false, status: 400, error: bandErr };
+    }
     const next = normalizeLiveConfig(patch, this.config);
+    const finalBandErr = validatePriceBands(next);
+    if (finalBandErr) return { ok: false, status: 400, error: finalBandErr };
     const finalStakeErr = validateStakesUsd(
       next.stakesUsd,
       next.dailySpendCapUsd,
@@ -798,10 +817,32 @@ export class LiveEngineController {
           );
           if (stakeErr) return Response.json({ error: stakeErr }, { status: 400 });
         }
+        if (
+          cmd.config?.trngMinBuyPrice !== undefined ||
+          cmd.config?.trngMaxBuyPrice !== undefined ||
+          cmd.config?.volRevMinBuyPrice !== undefined ||
+          cmd.config?.volRevMaxBuyPrice !== undefined
+        ) {
+          const bandErr = validatePriceBands({
+            trngMinBuyPrice:
+              cmd.config.trngMinBuyPrice ?? this.config.trngMinBuyPrice,
+            trngMaxBuyPrice:
+              cmd.config.trngMaxBuyPrice ?? this.config.trngMaxBuyPrice,
+            volRevMinBuyPrice:
+              cmd.config.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
+            volRevMaxBuyPrice:
+              cmd.config.volRevMaxBuyPrice ?? this.config.volRevMaxBuyPrice,
+          });
+          if (bandErr) return Response.json({ error: bandErr }, { status: 400 });
+        }
         const nextCfg = normalizeLiveConfig(
           { ...cmd.config, executionMode: cmd.executionMode },
           this.config,
         );
+        const finalBandErr = validatePriceBands(nextCfg);
+        if (finalBandErr) {
+          return Response.json({ error: finalBandErr }, { status: 400 });
+        }
         const finalStakeErr = validateStakesUsd(
           nextCfg.stakesUsd,
           nextCfg.dailySpendCapUsd,

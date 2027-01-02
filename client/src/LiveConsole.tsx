@@ -26,12 +26,14 @@ import type {
   ProvisionalSettlementMode,
   SignalEngineId,
   TrngSignalRecord,
+  VolRevPreset,
 } from "@shared/live-v3";
 import {
   defaultLadderState,
   describeConfigChanges,
   isEscalatingStakes,
   presetDefaults,
+  validatePriceBands,
   validateStakesUsd,
 } from "@shared/live-v3";
 import type { StreakSource } from "@shared/pulse";
@@ -65,6 +67,10 @@ function configsEqual(a: LiveEngineConfig, b: LiveEngineConfig): boolean {
     a.signalEngine !== b.signalEngine ||
     a.lowStreakPreset !== b.lowStreakPreset ||
     a.shieldMaxBuyPrice !== b.shieldMaxBuyPrice ||
+    a.volRevPreset !== b.volRevPreset ||
+    a.volRevMinBuyPrice !== b.volRevMinBuyPrice ||
+    a.volRevMaxBuyPrice !== b.volRevMaxBuyPrice ||
+    a.trngMinBuyPrice !== b.trngMinBuyPrice ||
     a.trngMaxBuyPrice !== b.trngMaxBuyPrice ||
     a.preset !== b.preset ||
     a.leadSec !== b.leadSec ||
@@ -107,6 +113,7 @@ function configsEqual(a: LiveEngineConfig, b: LiveEngineConfig): boolean {
 const engineLabel: Record<SignalEngineId, string> = {
   v24: "V2.4 盘前主力",
   "lowstreak-20d": "LowStreak-20D",
+  "volrev-trng": "VolRev-TRNG 反转+天气",
   "tianjin-trng": "TianjinTRNG 真随机",
 };
 
@@ -140,6 +147,10 @@ export default function LiveConsole({ now }: { now: number }) {
   const [touchedTiers, setTouchedTiers] = useState<boolean[]>(() =>
     Array.from({ length: 8 }, () => false),
   );
+  const [touchedBands, setTouchedBands] = useState<{
+    volRev: boolean;
+    trng: boolean;
+  }>({ volRev: false, trng: false });
   const [submittedConfig, setSubmittedConfig] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -156,6 +167,8 @@ export default function LiveConsole({ now }: { now: number }) {
   const killDialogRef = useRef<HTMLDialogElement>(null);
   const liveDialogRef = useRef<HTMLDialogElement>(null);
   const tierInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const volRevMinRef = useRef<HTMLInputElement>(null);
+  const trngMinRef = useRef<HTMLInputElement>(null);
   const configSectionRef = useRef<HTMLElement>(null);
 
   // Keep draft synced with server config ONLY when user has no unsaved local edits
@@ -238,6 +251,39 @@ export default function LiveConsole({ now }: { now: number }) {
     setTargetStepDraft(null);
     setSubmittedConfig(false);
     setTouchedTiers(Array.from({ length: 8 }, () => false));
+    setTouchedBands({ volRev: false, trng: false });
+  }
+
+  function volRevBandError(): string {
+    if (!cfg || (!submittedConfig && !touchedBands.volRev)) return "";
+    const lo = cfg.volRevMinBuyPrice;
+    const hi = cfg.volRevMaxBuyPrice;
+    if (!Number.isFinite(lo) || lo < 0.05 || lo > 0.8) {
+      return "反转最低买价须在 0.05–0.80 之间";
+    }
+    if (!Number.isFinite(hi) || hi < 0.5 || hi > 0.9) {
+      return "反转最高买价须在 0.50–0.90 之间";
+    }
+    if (lo >= hi - 1e-6) {
+      return "反转最低买价须严格低于最高买价";
+    }
+    return "";
+  }
+
+  function trngBandError(): string {
+    if (!cfg || (!submittedConfig && !touchedBands.trng)) return "";
+    const lo = cfg.trngMinBuyPrice;
+    const hi = cfg.trngMaxBuyPrice;
+    if (!Number.isFinite(lo) || lo < 0.05 || lo > 0.8) {
+      return "天气最低买价须在 0.05–0.80 之间";
+    }
+    if (!Number.isFinite(hi) || hi < 0.5 || hi > 0.85) {
+      return "天气最高买价须在 0.50–0.85 之间";
+    }
+    if (lo >= hi - 1e-6) {
+      return "天气最低买价须严格低于最高买价";
+    }
+    return "";
   }
 
   function tierError(idx: number): string {
@@ -273,6 +319,16 @@ export default function LiveConsole({ now }: { now: number }) {
   function validateDraftOrFocus(): boolean {
     if (!cfg) return false;
     setSubmittedConfig(true);
+    const bandErr = validatePriceBands(cfg);
+    if (bandErr) {
+      setErr(bandErr);
+      if (bandErr.includes("VolRev")) {
+        volRevMinRef.current?.focus();
+      } else {
+        trngMinRef.current?.focus();
+      }
+      return false;
+    }
     const errMsg = validateStakesUsd(
       cfg.stakesUsd,
       cfg.dailySpendCapUsd,
@@ -492,7 +548,7 @@ export default function LiveConsole({ now }: { now: number }) {
         <p className="pm-meta">
           为确保热路径零阻塞（0 次触发期 REST 核验）、多源 WebSocket 实时行情与
           CLOB L2 盘口长连接稳定运行，实盘引擎完全运行在 VPS / 本机进程内，
-          仅保留 V2.4 盘前主力、LowStreak-20D 与 TianjinTRNG 三套引擎。
+          仅保留 V2.4 盘前主力、LowStreak-20D、VolRev-TRNG 与 TianjinTRNG 四套引擎。
         </p>
       </section>
     );
@@ -756,6 +812,22 @@ export default function LiveConsole({ now }: { now: number }) {
                   本轮已锁真随机 · {next.trng.verified ? "SHA-512 ✓" : "待验"}
                 </span>
               )}
+              {next.signalEngine === "volrev-trng" && next.volRev && (
+                <span
+                  className={`v3-badge ${
+                    next.volRev.regime === "reversal" ||
+                    next.volRev.regime === "trng"
+                      ? "ok"
+                      : "warn"
+                  }`}
+                >
+                  {next.volRev.regime === "reversal"
+                    ? "大波动衰竭反转"
+                    : next.volRev.regime === "trng"
+                      ? "小波动→天津天气"
+                      : "灰区观望"}
+                </span>
+              )}
               <span className="v3-hero-countdown">T-{next.secondsToOpen}s</span>
             </div>
           </div>
@@ -773,7 +845,9 @@ export default function LiveConsole({ now }: { now: number }) {
               <span>
                 {next.signalEngine === "tianjin-trng"
                   ? "下轮真随机锁轮窗口进度（外部熵源后台预热 · 0 阻塞 REST）"
-                  : "60s-TWAP 窗口锁定进度"}
+                  : next.signalEngine === "volrev-trng"
+                    ? "下轮大波动衰竭评估与 60s-TWAP 窗口进度（0 阻塞 REST）"
+                    : "60s-TWAP 窗口锁定进度"}
               </span>
               <span className="mono">
                 {next.twapLockedSec}/60s ({next.twapLockedPct.toFixed(1)}%)
@@ -815,6 +889,45 @@ export default function LiveConsole({ now }: { now: number }) {
                   {next.trng
                     ? `#${next.trng.digestShort.slice(0, 8)} · ${next.trng.activeSourceCount} 源`
                     : `${snap.trngStatus?.activeSourceCount ?? 0} 源在线`}
+                </strong>
+              </div>
+            </div>
+          ) : next.signalEngine === "volrev-trng" ? (
+            <div className="v3-kpi-row">
+              <div className="v3-kpi">
+                <small>下轮方向 / 路由</small>
+                <strong>
+                  <Side value={next.side} /> · {next.route.toUpperCase()}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>单根 / 15m 累计</small>
+                <strong>
+                  {next.volRev
+                    ? `${next.volRev.prevDBp >= 0 ? "+" : ""}${next.volRev.prevDBp.toFixed(1)} / ${next.volRev.net3Bp >= 0 ? "+" : ""}${next.volRev.net3Bp.toFixed(1)}bp`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>末 1m 回吐 / 1h σ</small>
+                <strong>
+                  {next.volRev
+                    ? `${next.volRev.alignedHeadBp != null ? `${next.volRev.alignedHeadBp >= 0 ? "+" : ""}${next.volRev.alignedHeadBp.toFixed(1)}bp` : "—"} / ${next.volRev.sig12Bp.toFixed(1)}bp`
+                    : "—"}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>
+                  {next.volRev?.regime === "trng"
+                    ? "天津最高温 / 指纹"
+                    : "同向连段 / 买价带"}
+                </small>
+                <strong>
+                  {next.volRev?.regime === "trng" && next.trng
+                    ? `${next.trng.tianjinForecastMaxTempC ?? "—"}°C · #${next.trng.digestShort.slice(0, 6)}`
+                    : next.volRev
+                      ? `${next.volRev.runLen}连(${next.volRev.cumSameBp >= 0 ? "+" : ""}${next.volRev.cumSameBp.toFixed(0)}bp) · ${next.volRev.priceBand ? `${Math.round(next.volRev.priceBand[0] * 100)}–${Math.round(next.volRev.priceBand[1] * 100)}¢` : "观望"}`
+                      : "—"}
                 </strong>
               </div>
             </div>
@@ -867,12 +980,14 @@ export default function LiveConsole({ now }: { now: number }) {
             轮次 UTC：{new Date(next.slotT * 1000).toISOString().slice(11, 19)}Z
             → {new Date(next.slotEndT * 1000).toISOString().slice(11, 19)}Z ·{" "}
             {next.veto ? `否决：${next.veto}` : `路由状态：${next.routeReason}`}
-            {next.signalEngine === "tianjin-trng" && next.trng && (
-              <>
-                {" · "}drand #{next.trng.drandRound ?? "—"} · BTC #
-                {next.trng.btcBlockHeight ?? "—"}
-              </>
-            )}
+            {(next.signalEngine === "tianjin-trng" ||
+              (next.signalEngine === "volrev-trng" && next.trng)) &&
+              next.trng && (
+                <>
+                  {" · "}drand #{next.trng.drandRound ?? "—"} · BTC #
+                  {next.trng.btcBlockHeight ?? "—"}
+                </>
+              )}
           </p>
         </section>
 
@@ -1124,9 +1239,14 @@ export default function LiveConsole({ now }: { now: number }) {
                       "HybridGuard K=2：常规走开局，2 连错自动切 +60s 1 分钟确认护盾",
                     ],
                     [
+                      "volrev-trng",
+                      "VolRev-TRNG（大波动反转 + 天津天气）",
+                      "单根/15m 累计大波动 + 末 1m 回吐押反转（45–70¢），小波动回退均衡天津天气（45–55¢）",
+                    ],
+                    [
                       "tianjin-trng",
                       "TianjinTRNG（天津天气真随机）",
-                      "精确到分钟时间 + 今日天津预报最高温 + drand + BTC块哈希 + OS 256位真随机",
+                      "精确到分钟时间 + 今日天津预报最高温 + drand + BTC块哈希 + OS 256位真随机（默认 45–55¢ 均衡带）",
                     ],
                   ] as const
                 ).map(([id, title, desc]) => {
@@ -1234,7 +1354,267 @@ export default function LiveConsole({ now }: { now: number }) {
                 </div>
               )}
 
-              {(cfg.signalEngine ?? "v24") === "tianjin-trng" && (
+              {(cfg.signalEngine ?? "v24") === "volrev-trng" && (() => {
+                const vErr = volRevBandError();
+                const tErr = trngBandError();
+                const showTrngBand = (cfg.volRevPreset ?? "volrev-pro") !== "volrev-pure";
+                return (
+                  <div className="v3-engine-subpanel">
+                    <div className="v3-radio-grid">
+                      {(
+                        [
+                          [
+                            "volrev-pro",
+                            "volrev-pro（推荐默认 · 三区）",
+                            "单根≥15bp/1.5σ 或 15m/同向累计≥25bp 且末1m回吐≤-1.5bp→反转；冲刺灰区观望；小波动→45–55¢ 天气",
+                          ],
+                          [
+                            "volrev-pure",
+                            "volrev-pure（严选纯正 EV）",
+                            "单根≥18bp/1.6σ 或累计≥28bp 且末1m回吐≤-1.8bp→纯反转（关闭天气分支，真实盘口盲测 +4.43%）",
+                          ],
+                          [
+                            "volrev-allweather",
+                            "volrev-allweather（全天候双轨）",
+                            "满足大波动衰竭走反转，其余全部走 45–55¢ 均衡天津天气",
+                          ],
+                        ] as const
+                      ).map(([pid, title, desc]) => {
+                        const pidInput = `v3-volrev-preset-${pid}`;
+                        const selected =
+                          (cfg.volRevPreset ?? "volrev-pro") === pid;
+                        return (
+                          <label
+                            key={pid}
+                            htmlFor={pidInput}
+                            className={`v3-radio-card ${selected ? "selected" : ""}`}
+                          >
+                            <input
+                              id={pidInput}
+                              type="radio"
+                              name="volRevPreset"
+                              value={pid}
+                              disabled={isRunning}
+                              checked={selected}
+                              onChange={() =>
+                                updateDraft({
+                                  volRevPreset: pid as VolRevPreset,
+                                })
+                              }
+                            />
+                            <span>
+                              <b>{title}</b>
+                              <small>{desc}</small>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <div className="v3-form-grid">
+                      <div className="v3-field">
+                        <label htmlFor="v3-volrev-min-buy">
+                          反转最低买价 (0.05–0.80，默认 0.45)
+                        </label>
+                        <input
+                          ref={volRevMinRef}
+                          id="v3-volrev-min-buy"
+                          name="volRevMinBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.05}
+                          max={0.8}
+                          disabled={isRunning}
+                          className={vErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={vErr ? "true" : "false"}
+                          aria-describedby={
+                            vErr
+                              ? "v3-volrev-band-hint v3-volrev-band-err"
+                              : "v3-volrev-band-hint"
+                          }
+                          value={cfg.volRevMinBuyPrice ?? 0.45}
+                          onChange={(e) =>
+                            updateDraft({
+                              volRevMinBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              volRev: true,
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="v3-field">
+                        <label htmlFor="v3-volrev-max-buy">
+                          反转最高买价 (0.50–0.90，默认 0.70)
+                        </label>
+                        <input
+                          id="v3-volrev-max-buy"
+                          name="volRevMaxBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.5}
+                          max={0.9}
+                          disabled={isRunning}
+                          className={vErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={vErr ? "true" : "false"}
+                          aria-describedby={
+                            vErr
+                              ? "v3-volrev-band-hint v3-volrev-band-err"
+                              : "v3-volrev-band-hint"
+                          }
+                          value={cfg.volRevMaxBuyPrice ?? 0.7}
+                          onChange={(e) =>
+                            updateDraft({
+                              volRevMaxBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({
+                              ...prev,
+                              volRev: true,
+                            }))
+                          }
+                        />
+                      </div>
+                      {showTrngBand && (
+                        <>
+                          <div className="v3-field">
+                            <label htmlFor="v3-volrev-trng-min">
+                              天气回退最低买价 (默认 0.45)
+                            </label>
+                            <input
+                              ref={trngMinRef}
+                              id="v3-volrev-trng-min"
+                              name="trngMinBuyPrice"
+                              type="number"
+                              inputMode="decimal"
+                              step={0.01}
+                              min={0.05}
+                              max={0.8}
+                              disabled={isRunning}
+                              className={tErr ? "v3-input-invalid" : undefined}
+                              aria-invalid={tErr ? "true" : "false"}
+                              aria-describedby={
+                                tErr
+                                  ? "v3-volrev-trng-hint v3-volrev-trng-err"
+                                  : "v3-volrev-trng-hint"
+                              }
+                              value={cfg.trngMinBuyPrice ?? 0.45}
+                              onChange={(e) =>
+                                updateDraft({
+                                  trngMinBuyPrice: Number(e.target.value),
+                                })
+                              }
+                              onBlur={() =>
+                                setTouchedBands((prev) => ({
+                                  ...prev,
+                                  trng: true,
+                                }))
+                              }
+                            />
+                          </div>
+                          <div className="v3-field">
+                            <label htmlFor="v3-volrev-trng-max">
+                              天气回退最高买价 (默认 0.55)
+                            </label>
+                            <input
+                              id="v3-volrev-trng-max"
+                              name="trngMaxBuyPrice"
+                              type="number"
+                              inputMode="decimal"
+                              step={0.01}
+                              min={0.5}
+                              max={0.85}
+                              disabled={isRunning}
+                              className={tErr ? "v3-input-invalid" : undefined}
+                              aria-invalid={tErr ? "true" : "false"}
+                              aria-describedby={
+                                tErr
+                                  ? "v3-volrev-trng-hint v3-volrev-trng-err"
+                                  : "v3-volrev-trng-hint"
+                              }
+                              value={cfg.trngMaxBuyPrice ?? 0.55}
+                              onChange={(e) =>
+                                updateDraft({
+                                  trngMaxBuyPrice: Number(e.target.value),
+                                })
+                              }
+                              onBlur={() =>
+                                setTouchedBands((prev) => ({
+                                  ...prev,
+                                  trng: true,
+                                }))
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    <span id="v3-volrev-band-hint" className="v3-field-hint">
+                      反转买价带默认 45–70¢（剔除 &lt;45¢ 逆势接飞刀毒单与 &gt;70¢ 高溢价单）；建议配合 t=-2s（fast-hybrid / fast-fak）执行以锁定末 1m 回吐。
+                    </span>
+                    {vErr && (
+                      <div id="v3-volrev-band-err" className="v3-tier-error">
+                        <span role="img" aria-label="错误">
+                          ⚠
+                        </span>{" "}
+                        {vErr}
+                      </div>
+                    )}
+                    {showTrngBand && (
+                      <>
+                        <span
+                          id="v3-volrev-trng-hint"
+                          className="v3-field-hint"
+                        >
+                          小波动回退天津天气默认采用 45–55¢ 均衡防逆向偏差带（过滤 &lt;45¢ 逆势低价毒单，实测减亏近 38%）。
+                        </span>
+                        {tErr && (
+                          <div
+                            id="v3-volrev-trng-err"
+                            className="v3-tier-error"
+                          >
+                            <span role="img" aria-label="错误">
+                              ⚠
+                            </span>{" "}
+                            {tErr}
+                          </div>
+                        )}
+                        <div className="v3-badges">
+                          <span className="v3-badge ok">
+                            天津今日预报最高温：
+                            {snap.trngStatus?.tianjinForecastMaxTempC != null
+                              ? `${snap.trngStatus.tianjinForecastMaxTempC}°C`
+                              : "抓取中"}
+                            （{snap.trngStatus?.weatherSource ?? "pending"}）
+                          </span>
+                          <span className="v3-badge">
+                            活跃熵源 {snap.trngStatus?.activeSourceCount ?? 0}/7
+                          </span>
+                          <button
+                            type="button"
+                            className="v3-btn v3-btn-sm"
+                            disabled={trngPreviewBusy}
+                            onClick={() => void handleTrngPreview()}
+                          >
+                            {trngPreviewBusy ? "试算中…" : "试算天气分支"}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {(cfg.signalEngine ?? "v24") === "tianjin-trng" && (() => {
+                const tErr = trngBandError();
+                return (
                 <div className="v3-engine-subpanel">
                   <div className="v3-badges">
                     <span className="v3-badge ok">
@@ -1263,7 +1643,39 @@ export default function LiveConsole({ now }: { now: number }) {
                       gap: 12,
                     }}
                   >
-                    <div className="v3-field" style={{ flex: "1 1 180px" }}>
+                    <div className="v3-field" style={{ flex: "1 1 160px" }}>
+                      <label htmlFor="v3-trng-min-buy">
+                        真随机最低买价 (0.05–0.80，默认 0.45)
+                      </label>
+                      <input
+                        ref={trngMinRef}
+                        id="v3-trng-min-buy"
+                        name="trngMinBuyPrice"
+                        type="number"
+                        inputMode="decimal"
+                        step={0.01}
+                        min={0.05}
+                        max={0.8}
+                        disabled={isRunning}
+                        className={tErr ? "v3-input-invalid" : undefined}
+                        aria-invalid={tErr ? "true" : "false"}
+                        aria-describedby={
+                          tErr
+                            ? "v3-trng-band-hint v3-trng-band-err"
+                            : "v3-trng-band-hint"
+                        }
+                        value={cfg.trngMinBuyPrice ?? 0.45}
+                        onChange={(e) =>
+                          updateDraft({
+                            trngMinBuyPrice: Number(e.target.value),
+                          })
+                        }
+                        onBlur={() =>
+                          setTouchedBands((prev) => ({ ...prev, trng: true }))
+                        }
+                      />
+                    </div>
+                    <div className="v3-field" style={{ flex: "1 1 160px" }}>
                       <label htmlFor="v3-trng-max-buy">
                         真随机最高买价 (0.50–0.85，默认 0.55)
                       </label>
@@ -1276,11 +1688,21 @@ export default function LiveConsole({ now }: { now: number }) {
                         min={0.5}
                         max={0.85}
                         disabled={isRunning}
+                        className={tErr ? "v3-input-invalid" : undefined}
+                        aria-invalid={tErr ? "true" : "false"}
+                        aria-describedby={
+                          tErr
+                            ? "v3-trng-band-hint v3-trng-band-err"
+                            : "v3-trng-band-hint"
+                        }
                         value={cfg.trngMaxBuyPrice ?? 0.55}
                         onChange={(e) =>
                           updateDraft({
                             trngMaxBuyPrice: Number(e.target.value),
                           })
+                        }
+                        onBlur={() =>
+                          setTouchedBands((prev) => ({ ...prev, trng: true }))
                         }
                       />
                     </div>
@@ -1293,6 +1715,18 @@ export default function LiveConsole({ now }: { now: number }) {
                       {trngPreviewBusy ? "试算中…" : "试算真随机预览（不下单）"}
                     </button>
                   </div>
+
+                  <span id="v3-trng-band-hint" className="v3-field-hint">
+                    默认 45¢–55¢ 均衡防逆向偏差带：过滤 t=-2s 下 &lt;45¢ 逆势廉价毒单与 &gt;55¢ 溢价单，实盘盲测胜率从 44.1% 恢复至 48.5%（提前 20s 达 49.6%）。
+                  </span>
+                  {tErr && (
+                    <div id="v3-trng-band-err" className="v3-tier-error">
+                      <span role="img" aria-label="错误">
+                        ⚠
+                      </span>{" "}
+                      {tErr}
+                    </div>
+                  )}
 
                   {trngPreview && (
                     <div role="status" aria-live="polite" className="v3-trng-preview">
@@ -1314,7 +1748,8 @@ export default function LiveConsole({ now }: { now: number }) {
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
             </fieldset>
 
             <div className="v3-preset-bar">
@@ -2156,9 +2591,11 @@ export default function LiveConsole({ now }: { now: number }) {
           <b>{engineLabel[cfg.signalEngine ?? "v24"]}</b>
           {cfg.signalEngine === "lowstreak-20d"
             ? ` (${cfg.lowStreakPreset} · 护盾≤${(cfg.shieldMaxBuyPrice * 100).toFixed(0)}¢)`
-            : cfg.signalEngine === "tianjin-trng"
-              ? ` (买价≤${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
-              : ""}
+            : cfg.signalEngine === "volrev-trng"
+              ? ` (${cfg.volRevPreset} · 反转 ${(cfg.volRevMinBuyPrice * 100).toFixed(0)}–${(cfg.volRevMaxBuyPrice * 100).toFixed(0)}¢${cfg.volRevPreset !== "volrev-pure" ? ` · 天气 ${(cfg.trngMinBuyPrice * 100).toFixed(0)}–${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢` : ""})`
+              : cfg.signalEngine === "tianjin-trng"
+                ? ` (均衡买价 ${(cfg.trngMinBuyPrice * 100).toFixed(0)}–${(cfg.trngMaxBuyPrice * 100).toFixed(0)}¢)`
+                : ""}
           {" · "}执行预设：<b>{cfg.preset}</b> · 连续结算：
           <b>
             {provisionalModeLabel[cfg.provisionalSettlementMode ?? "local_guarded"]}

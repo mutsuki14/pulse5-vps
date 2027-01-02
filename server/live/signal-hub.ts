@@ -496,6 +496,30 @@ export class SignalHub {
   }
 
   /**
+   * Return contiguous closed 1m bars ending at `targetT - 120` strictly from memory (0 REST)
+   * for Pulse5-VolRev-TRNG (paired with the causal live synthesized bar at `targetT - 60`).
+   * Collects up to 99 closed 1m bars (20 full 5m bars including the live last minute),
+   * requiring at least 64 closed 1m bars (13 full 5m bars: 1 prior + 12 baseline sigma).
+   */
+  getPriorMinuteBarsForVolRev(targetT: number): Bar[] | null {
+    this.rollupCompletedMinuteFromSeconds();
+    this.rollupCompletedMinuteFromSeconds(targetT - 120);
+    const rev: Bar[] = [];
+    for (let i = 0; i < 99; i++) {
+      const t = targetT - 120 - i * 60;
+      const b = this.minuteBars.get(t);
+      if (!b) {
+        if (i < 64) return null;
+        break;
+      }
+      rev.push(b);
+    }
+    if (rev.length < 64) return null;
+    rev.reverse();
+    return rev;
+  }
+
+  /**
    * Build contiguous causal 1-second bars for [targetT - 60, targetT + dSec)
    * with automatic multi-source failover, gap stitching (<=3s), and cross-exchange
    * relative-return divergence circuit breaker.

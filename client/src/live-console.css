@@ -547,6 +547,11 @@
   font-size: max(1rem, 1em);
 }
 
+.v3-field input:is(:user-invalid, .v3-input-invalid) {
+  border-color: #ff6e83;
+  background: rgba(255, 110, 131, 0.12);
+}
+
 @media (pointer: coarse) {
   .v3-field input,
   .v3-field select,

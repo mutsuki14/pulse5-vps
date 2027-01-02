@@ -1,13 +1,19 @@
 import type { Direction, Signal, StreakSource } from "./pulse";
 import type { LowStreakPreset } from "./lowstreak-20d";
 import type { TrngStatusSnapshot } from "./tianjin-trng";
+import type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
 export type { LowStreakPreset } from "./lowstreak-20d";
 export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
+export type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
-export const LIVE_ENGINE_VERSION = "3.4.1" as const;
+export const LIVE_ENGINE_VERSION = "3.5.0" as const;
 
-export type SignalEngineId = "v24" | "lowstreak-20d" | "tianjin-trng";
+export type SignalEngineId =
+  | "v24"
+  | "lowstreak-20d"
+  | "volrev-trng"
+  | "tianjin-trng";
 
 export type ProvisionalSettlementMode =
   | "local_guarded"
@@ -89,13 +95,21 @@ export type FeedSourceId = "coinbase" | "kraken" | "bitstamp" | "binance_1s";
 export type LiveEngineConfig = {
   /** Paper/Shadow mode is the mandatory safe default; Live requires explicit unlock + session grant. */
   executionMode: ExecutionMode;
-  /** First-class signal engine: proven V2.4 (default), LowStreak-20D HybridGuard, or TianjinTRNG. */
+  /** First-class signal engine: proven V2.4 (default), LowStreak-20D, VolRev-TRNG, or TianjinTRNG. */
   signalEngine: SignalEngineId;
   /** Preset for LowStreak-20D HybridGuard K=2 (`hybrid-quality` default, `hybrid-floor20`, `hybrid-balanced`). */
   lowStreakPreset: LowStreakPreset;
   /** Dedicated max buy price for LowStreak-20D 2+ consecutive-loss t+60s confirmation shield (0.60..0.96, default 0.90). */
   shieldMaxBuyPrice: number;
-  /** Dedicated max buy price for TianjinTRNG true-random orders (0.50..0.85, default 0.55). */
+  /** Preset for VolRev-TRNG (`volrev-pro` default, `volrev-pure`, `volrev-allweather`). */
+  volRevPreset: VolRevPreset;
+  /** Dedicated min buy price for VolRev-TRNG exhaustion reversal orders (0.05..0.80, default 0.45). */
+  volRevMinBuyPrice: number;
+  /** Dedicated max buy price for VolRev-TRNG exhaustion reversal orders (0.50..0.90, default 0.70). */
+  volRevMaxBuyPrice: number;
+  /** Dedicated min buy price for TianjinTRNG & VolRev TRNG fallback balanced band (0.05..0.80, default 0.45). */
+  trngMinBuyPrice: number;
+  /** Dedicated max buy price for TianjinTRNG & VolRev TRNG fallback balanced band (0.50..0.85, default 0.55). */
   trngMaxBuyPrice: number;
   preset: LivePreset;
   /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
@@ -161,6 +175,10 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   signalEngine: "v24",
   lowStreakPreset: "hybrid-quality",
   shieldMaxBuyPrice: 0.9,
+  volRevPreset: "volrev-pro",
+  volRevMinBuyPrice: 0.45,
+  volRevMaxBuyPrice: 0.7,
+  trngMinBuyPrice: 0.45,
   trngMaxBuyPrice: 0.55,
   preset: "fast-hybrid",
   leadSec: 2,
@@ -212,6 +230,7 @@ export function validateLadderStep(step: unknown): string {
 const ENGINE_DIFF_NAMES: Record<SignalEngineId, string> = {
   v24: "V2.4",
   "lowstreak-20d": "LowStreak-20D",
+  "volrev-trng": "VolRev-TRNG",
   "tianjin-trng": "TianjinTRNG",
 };
 
@@ -245,11 +264,23 @@ export function describeConfigChanges(
       `LowStreak 参数(${next.lowStreakPreset} · 护盾≤${(next.shieldMaxBuyPrice * 100).toFixed(0)}¢)`,
     );
   } else if (
-    next.signalEngine === "tianjin-trng" &&
-    prev.trngMaxBuyPrice !== next.trngMaxBuyPrice
+    next.signalEngine === "volrev-trng" &&
+    (prev.volRevPreset !== next.volRevPreset ||
+      prev.volRevMinBuyPrice !== next.volRevMinBuyPrice ||
+      prev.volRevMaxBuyPrice !== next.volRevMaxBuyPrice ||
+      prev.trngMinBuyPrice !== next.trngMinBuyPrice ||
+      prev.trngMaxBuyPrice !== next.trngMaxBuyPrice)
   ) {
     changes.push(
-      `TRNG 最高买价 ${(prev.trngMaxBuyPrice * 100).toFixed(0)}¢→${(next.trngMaxBuyPrice * 100).toFixed(0)}¢`,
+      `VolRev 参数(${next.volRevPreset} · 反转 ${(next.volRevMinBuyPrice * 100).toFixed(0)}–${(next.volRevMaxBuyPrice * 100).toFixed(0)}¢ · 天气 ${(next.trngMinBuyPrice * 100).toFixed(0)}–${(next.trngMaxBuyPrice * 100).toFixed(0)}¢)`,
+    );
+  } else if (
+    next.signalEngine === "tianjin-trng" &&
+    (prev.trngMinBuyPrice !== next.trngMinBuyPrice ||
+      prev.trngMaxBuyPrice !== next.trngMaxBuyPrice)
+  ) {
+    changes.push(
+      `TRNG 买价带 ${(prev.trngMinBuyPrice * 100).toFixed(0)}–${(prev.trngMaxBuyPrice * 100).toFixed(0)}¢→${(next.trngMinBuyPrice * 100).toFixed(0)}–${(next.trngMaxBuyPrice * 100).toFixed(0)}¢`,
     );
   }
 
@@ -345,6 +376,58 @@ export function isEscalatingStakes(stakes: readonly number[]): boolean {
   return false;
 }
 
+export function validatePriceBands(
+  cfg: Pick<
+    LiveEngineConfig,
+    | "trngMinBuyPrice"
+    | "trngMaxBuyPrice"
+    | "volRevMinBuyPrice"
+    | "volRevMaxBuyPrice"
+  >,
+): string {
+  const {
+    trngMinBuyPrice,
+    trngMaxBuyPrice,
+    volRevMinBuyPrice,
+    volRevMaxBuyPrice,
+  } = cfg;
+  if (
+    !Number.isFinite(trngMinBuyPrice) ||
+    trngMinBuyPrice < 0.05 ||
+    trngMinBuyPrice > 0.8
+  ) {
+    return "天津天气最低买价须在 0.05–0.80 之间";
+  }
+  if (
+    !Number.isFinite(trngMaxBuyPrice) ||
+    trngMaxBuyPrice < 0.5 ||
+    trngMaxBuyPrice > 0.85
+  ) {
+    return "天津天气最高买价须在 0.50–0.85 之间";
+  }
+  if (trngMinBuyPrice >= trngMaxBuyPrice - 1e-6) {
+    return `天津天气最低买价 (${(trngMinBuyPrice * 100).toFixed(0)}¢) 须严格低于最高买价 (${(trngMaxBuyPrice * 100).toFixed(0)}¢)`;
+  }
+  if (
+    !Number.isFinite(volRevMinBuyPrice) ||
+    volRevMinBuyPrice < 0.05 ||
+    volRevMinBuyPrice > 0.8
+  ) {
+    return "VolRev 反转最低买价须在 0.05–0.80 之间";
+  }
+  if (
+    !Number.isFinite(volRevMaxBuyPrice) ||
+    volRevMaxBuyPrice < 0.5 ||
+    volRevMaxBuyPrice > 0.9
+  ) {
+    return "VolRev 反转最高买价须在 0.50–0.90 之间";
+  }
+  if (volRevMinBuyPrice >= volRevMaxBuyPrice - 1e-6) {
+    return `VolRev 反转最低买价 (${(volRevMinBuyPrice * 100).toFixed(0)}¢) 须严格低于最高买价 (${(volRevMaxBuyPrice * 100).toFixed(0)}¢)`;
+  }
+  return "";
+}
+
 export function validateStakesUsd(
   stakes: unknown,
   dailySpendCapUsd: number,
@@ -432,6 +515,7 @@ export function normalizeLiveConfig(
     merged.executionMode === "live" ? "live" : "paper";
   const signalEngine: SignalEngineId =
     merged.signalEngine === "lowstreak-20d" ||
+    merged.signalEngine === "volrev-trng" ||
     merged.signalEngine === "tianjin-trng"
       ? merged.signalEngine
       : "v24";
@@ -443,8 +527,28 @@ export function normalizeLiveConfig(
   const shieldMaxBuyPrice = Number(
     clamp(merged.shieldMaxBuyPrice, 0.6, 0.96, 0.9).toFixed(2),
   );
+  const volRevPreset: VolRevPreset =
+    merged.volRevPreset === "volrev-pure" ||
+    merged.volRevPreset === "volrev-allweather"
+      ? merged.volRevPreset
+      : "volrev-pro";
+  const volRevMaxBuyPrice = Number(
+    clamp(merged.volRevMaxBuyPrice, 0.5, 0.9, 0.7).toFixed(2),
+  );
+  const volRevMinBuyPrice = Number(
+    Math.min(
+      Number((volRevMaxBuyPrice - 0.01).toFixed(2)),
+      clamp(merged.volRevMinBuyPrice, 0.05, 0.8, 0.45),
+    ).toFixed(2),
+  );
   const trngMaxBuyPrice = Number(
     clamp(merged.trngMaxBuyPrice, 0.5, 0.85, 0.55).toFixed(2),
+  );
+  const trngMinBuyPrice = Number(
+    Math.min(
+      Number((trngMaxBuyPrice - 0.01).toFixed(2)),
+      clamp(merged.trngMinBuyPrice, 0.05, 0.8, 0.45),
+    ).toFixed(2),
   );
   const streakSource: StreakSource =
     merged.streakSource === "spot" ||
@@ -503,6 +607,10 @@ export function normalizeLiveConfig(
     signalEngine,
     lowStreakPreset,
     shieldMaxBuyPrice,
+    volRevPreset,
+    volRevMinBuyPrice,
+    volRevMaxBuyPrice,
+    trngMinBuyPrice,
     trngMaxBuyPrice,
     preset,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
@@ -636,6 +744,24 @@ export type NextSlotTrngSummary = {
   fromSlotLock: boolean;
 };
 
+export type NextSlotVolRevSummary = {
+  preset: VolRevPreset;
+  regime: VolRevRegime;
+  triggerKind: string;
+  prevDBp: number;
+  prevDUsd: number;
+  prevZ: number;
+  net3Bp: number;
+  net3Z: number;
+  runLen: number;
+  cumSameBp: number;
+  sig12Bp: number;
+  prevHeadTwapBp: number;
+  alignedHeadBp: number | null;
+  priceBand: [number, number] | null;
+  reason: string;
+};
+
 export type NextSlotPrediction = {
   signalEngine: SignalEngineId;
   slotT: number;
@@ -651,6 +777,7 @@ export type NextSlotPrediction = {
     | "shield_actionable";
   lowStreakLeg?: "open0" | "rev60" | null;
   trng?: NextSlotTrngSummary | null;
+  volRev?: NextSlotVolRevSummary | null;
   twapLockedSec: number;
   twapLockedPct: number;
   twapKnown: number | null;

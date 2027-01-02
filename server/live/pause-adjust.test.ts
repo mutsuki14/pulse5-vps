@@ -148,9 +148,9 @@ function seedWarmPreOpen(
   );
 }
 
-describe("Pulse5 v3.4.1 Pause & Adjust (热调算法/预判/档位/全参数不断会话)", () => {
+describe("Pulse5 v3.5.0 Pause & Adjust (热调算法/预判/档位/全参数不断会话)", () => {
   it("keeps live OKX CLOB session intact during pause, atomically applies algorithm/provisional/tier/risk changes and resumes", async () => {
-    expect(LIVE_ENGINE_VERSION).toBe("3.4.1");
+    expect(LIVE_ENGINE_VERSION).toBe("3.5.0");
     expect(validateLadderStep(1)).toBe("");
     expect(validateLadderStep(8)).toBe("");
     expect(validateLadderStep(0)).not.toBe("");

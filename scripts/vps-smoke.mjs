@@ -179,9 +179,9 @@ globalThis.fetch = async (url, init) => {
   // Duplicate instance must exit(1)
   await boot("1", true);
 
-  // Live Engine v3.4 status, stats, and server-side geoblock check on prepare
+  // Live Engine v3.5 status, stats, and server-side geoblock check on prepare
   const snap = await get("engine");
-  assert.equal(snap.version, "3.4.1");
+  assert.equal(snap.version, "3.5.0");
   assert.equal(snap.phase, "idle");
   assert.equal(snap.executionMode, "paper");
   assert.equal(snap.config.signalEngine, "v24");
