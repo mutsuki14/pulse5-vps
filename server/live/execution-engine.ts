@@ -5,6 +5,8 @@ import {
 import type { Direction, StreakMeta } from "../../shared/pulse";
 import {
   defaultLadderState,
+  effectivePreOpenLeadSec,
+  engineUsesShield60,
   type LadderState,
   type LadderStep,
   type LatencyBreakdownMs,
@@ -126,7 +128,8 @@ export class ExecutionEngine {
     const nextSlotT = Math.floor(nowSec / 300) * 300 + 300;
     const secToOpen = nextSlotT - nowSec;
 
-    if (secToOpen < 1 || secToOpen > params.config.leadSec) return null;
+    const effectiveLead = effectivePreOpenLeadSec(params.config);
+    if (secToOpen < 1 || secToOpen > effectiveLead) return null;
     if (this.firedSlots.has(nextSlotT) || this.mutedSlots.has(nextSlotT))
       return null;
 
@@ -255,11 +258,14 @@ export class ExecutionEngine {
       });
     }
 
-    // === Engine 3: Pulse5-TianjinTRNG pre-open hot path (0 REST, <1ms) ===
+    // === Engine 3: Pulse5-TianjinTRNG pre-open hot path (5 boost modes, 0 REST, 0 Maker, <1ms) ===
     if (params.config.signalEngine === "tianjin-trng") {
       const trngRec = evaluated.trngRecord;
       const trngRd = evaluated.trngRoute;
-      if (!trngRec || !trngRd) return null;
+      const boostDec = evaluated.trngBoost;
+      if (!trngRec || !trngRd || !boostDec || boostDec.action !== "order") {
+        return null;
+      }
 
       if (ladder.status !== "ready") {
         this.emitSkipOnce(
@@ -279,7 +285,7 @@ export class ExecutionEngine {
       }
       if (trngRd.route === "skip" || !slotCtx || !bookSnap) return null;
 
-      const side = trngRec.side;
+      const side = trngRd.side;
       const orderType: "FOK" | "FAK" = trngRd.route === "fak" ? "FAK" : "FOK";
       const channel: OrderChannel =
         orderType === "FAK" ? "preopen_fak" : "preopen_fok";
@@ -320,6 +326,19 @@ export class ExecutionEngine {
       const shares = Number((stakeUsd / limitPrice).toFixed(4));
       if (shares < slotCtx.meta.minOrderSize) return null;
 
+      const legLabel =
+        boostDec.leg === "trng_toxic_flip"
+          ? `极毒翻转(${((boostDec.toxicOriginalAsk ?? 0) * 100).toFixed(1)}¢)`
+          : boostDec.leg === "trng_preopen_shield"
+            ? `2错盘前护盾`
+            : boostDec.leg === "trng_tilted"
+              ? `概率倾斜 θ=${(boostDec.thetaUp * 100).toFixed(1)}%`
+              : boostDec.leg === "trng_early45"
+                ? `提前45s均衡`
+                : boostDec.signalFallbackToPure
+                  ? `行情降级纯天气`
+                  : `纯天气`;
+
       return this.dispatchLocked({
         owner: params.owner,
         mode: params.config.executionMode,
@@ -337,7 +356,7 @@ export class ExecutionEngine {
         shares,
         meta: slotCtx.meta,
         tokenId,
-        decisionReason: `第${guard.step}档 $${stakeUsd} · TianjinTRNG (t-${secToOpen}s) ${trngRec.bjtMinute} 天津最高${trngRec.tianjinForecastMaxTempC ?? "—"}°C #${trngRec.audit.digestHex.slice(0, 8)}`,
+        decisionReason: `第${guard.step}档 $${stakeUsd} · TianjinTRNG(${boostDec.mode}·${legLabel}) (t-${secToOpen}s) ${trngRec.bjtMinute} 天津最高${trngRec.tianjinForecastMaxTempC ?? "—"}°C #${trngRec.audit.digestHex.slice(0, 8)}`,
         anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
         spotCancelBp: params.config.spotCancelBp,
         cancelAtSec: nextSlotT + params.config.makerCancelAfterOpenSec,
@@ -466,8 +485,8 @@ export class ExecutionEngine {
   }
 
   /**
-   * Hot Path #2: LowStreak-20D HybridGuard K=2 1-Minute Confirmation Shield (`t + 60..68s`).
-   * Runs ONLY when `signalEngine === "lowstreak-20d"` and `prior >= 2`, strictly in memory (0 REST!).
+   * Hot Path #2: 1-Minute Confirmation Shield (`t + 60..68s`).
+   * Runs for `lowstreak-20d` (prior >= 2) and `tianjin-trng` shield boost modes (`pure-shield`/`balanced-boost` prior >= 3, `low-bleed` prior >= 2), strictly in memory (0 REST!).
    */
   async tryExecuteLowStreakShield(params: {
     owner: string;
@@ -478,8 +497,7 @@ export class ExecutionEngine {
     streakMeta: StreakMeta;
     clob: FastClobExecutor | null;
   }): Promise<LiveOrderRecord | null> {
-    if (this.firing || params.config.signalEngine !== "lowstreak-20d")
-      return null;
+    if (this.firing || !engineUsesShield60(params.config)) return null;
     const tSignalPerf = performance.now();
     const signalAtMs = this.nowMs();
     const nowSec = Math.floor(signalAtMs / 1000);
@@ -548,10 +566,15 @@ export class ExecutionEngine {
     const shares = Number((stakeUsd / shield.limitPrice).toFixed(4));
     if (shares < slotCtx.meta.minOrderSize) return null;
 
+    const shieldEngineTag =
+      params.config.signalEngine === "tianjin-trng"
+        ? `TianjinTRNG(${params.config.trngBoostMode})`
+        : `LowStreak(${params.config.lowStreakPreset})`;
+
     return this.dispatchLocked({
       owner: params.owner,
       mode: params.config.executionMode,
-      signalEngine: "lowstreak-20d",
+      signalEngine: params.config.signalEngine,
       slotT: curSlotT,
       side,
       step: guard.step,
@@ -565,7 +588,7 @@ export class ExecutionEngine {
       shares,
       meta: slotCtx.meta,
       tokenId,
-      decisionReason: `第${guard.step}档 $${stakeUsd} · LowStreak(${params.config.lowStreakPreset}) +60s护盾 (prior=${params.streakMeta.prior}) z=${shield.decision.confirm60.zRev.toFixed(2)} p=${(shield.decision.confirm60.prob * 100).toFixed(1)}% ev=${shield.netEvCents !== null ? shield.netEvCents.toFixed(2) + "¢" : "ok"}`,
+      decisionReason: `第${guard.step}档 $${stakeUsd} · ${shieldEngineTag} +60s护盾 (prior=${params.streakMeta.prior}) z=${shield.decision.confirm60.zRev.toFixed(2)} p=${(shield.decision.confirm60.prob * 100).toFixed(1)}% ev=${shield.netEvCents !== null ? shield.netEvCents.toFixed(2) + "¢" : "ok"}`,
       anchorSpot: this.signalHub.latestSpot()?.price ?? 0,
       spotCancelBp: params.config.spotCancelBp,
       cancelAtSec: curSlotT + 80,

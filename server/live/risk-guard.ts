@@ -77,9 +77,11 @@ export function evaluateHotGuard(params: {
     };
   }
 
-  // 3. Signal Hub health quorum (v24 / lowstreak-20d / volrev-trng require live spot feeds;
-  //    standalone tianjin-trng uses OS CSPRNG + prewarmed weather/drand/BTC tip so exchange WS is fail-soft).
-  if (config.signalEngine !== "tianjin-trng" && !signalHub.usable) {
+  // 3. Signal Hub health quorum (v24 / lowstreak-20d / volrev-trng and ALL +60s confirmation shields require live spot feeds;
+  //    standalone tianjin-trng pre-open classic/early45/fallback-pure uses OS CSPRNG + prewarmed weather/drand/BTC tip so exchange WS is fail-soft).
+  const requiresLiveSpot =
+    config.signalEngine !== "tianjin-trng" || !isPreOpen;
+  if (requiresLiveSpot && !signalHub.usable) {
     return {
       ok: false,
       code: "signal_unhealthy",

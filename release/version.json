@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "version": "3.5.0",
-  "sha256": "1509d5870163cf39cb0ce4e4803c98835d9c620910952dafc7e8d4a16cc40ba9",
-  "notes": "3.5.0 新增第 4 套零阻塞实盘引擎 VolRev-TRNG（大波动累计衰竭反转 + 小波动天津天气真随机）并加固独立天津天气引擎（Live Engine v3.5）：1）VolRev-TRNG 内置三档预设（默认 volrev-pro 三区、volrev-pure 严选纯正 EV、volrev-allweather 全天候），按自适应 bp/1h σ 识别单根与 15m/同向累计大波动并要求末 1m 回吐确认防接飞刀（反转默认 45–70¢），小波动回退锁向天津天气；2）独立 TianjinTRNG 与天气回退分支新增默认 45–55¢ 防逆向偏差买价带（可配），并加固冷启动失败重试与跨北京时间零点自动重刷；3）全面兼容暂停调整、八档本金与本地 60s-TWAP 预判，热路径保持 0 阻塞 REST，SQLite 无损升级。"
+  "version": "3.6.0",
+  "sha256": "81ed1185cf227765068ecff136cf979d1cc3d902e21cd0e1fd28789ec7b2beb4",
+  "notes": "3.6.0 为 TianjinTRNG 引擎新增 5 档经 2026 全年与真实 5% 费率盘口盲测验证的增效模式（Live Engine v3.6）：1）内置 balanced-boost（默认：中倾 γ=2 + 42¢ 极毒局顺势翻转 + 2错盘前/3错+60s双阶护盾，全年8档0击穿）、pure-shield（80%原味天气+双阶护盾）、low-bleed（强倾 γ=3 + 2错+60s强护盾，全年maxR≤6）、early45（提前45s均衡吃单，+50%单量）与 classic（原版45–55¢均衡带）；2）全模式严格纯 FOK/FAK 吃单，禁用已被毒流证伪的 Maker 挂单；3）完整支持暂停调整无损热切、八档本金与本地 60s-TWAP 预判，热路径保持 0 阻塞 REST，SQLite 无损升级。"
 }

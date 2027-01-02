@@ -4,12 +4,20 @@ import {
   routePreOpenOrder,
 } from "../../shared/engine";
 import {
+  computeLowStreakConfirm60,
+  computeLowStreakOpening,
   evaluateLowStreakSlot,
   LOWSTREAK_PRESETS,
   synthesizeOpeningLastBar,
   type LowStreakDecision,
   type LowStreakState,
 } from "../../shared/lowstreak-20d";
+import {
+  TRNG_BOOST_PRESETS,
+  evaluateTrngBoostPreOpen,
+  evaluateTrngShield60Gate,
+  type TrngBoostPreOpenDecision,
+} from "../../shared/tianjin-trng";
 import {
   computeVolRevFeatures,
   evaluateVolRevTrng,
@@ -24,12 +32,14 @@ import type {
   PreOpenSignal,
   StreakMeta,
 } from "../../shared/pulse";
-import type {
-  LiveEngineConfig,
-  NextSlotPrediction,
-  NextSlotTrngSummary,
-  NextSlotVolRevSummary,
-  TrngSignalRecord,
+import {
+  effectivePreOpenLeadSec,
+  engineUsesShield60,
+  type LiveEngineConfig,
+  type NextSlotPrediction,
+  type NextSlotTrngSummary,
+  type NextSlotVolRevSummary,
+  type TrngSignalRecord,
 } from "../../shared/live-v3";
 import { estimateSweepFromAsks } from "./book-cache";
 import type { SignalHub } from "./signal-hub";
@@ -51,6 +61,7 @@ export type EvaluatedPreOpen = {
   routeDecision: PreOpenRouteDecision | null;
   lowStreakDecision?: LowStreakDecision | null;
   trngRecord?: TrngSignalRecord | null;
+  trngBoost?: TrngBoostPreOpenDecision | null;
   trngRoute?: TrngRouteDecision | null;
   volRevDecision?: VolRevDecision | null;
   volRevRoute?: TrngRouteDecision | null;
@@ -84,7 +95,10 @@ function toLowStreakState(meta: StreakMeta): LowStreakState {
   };
 }
 
-function summarizeTrng(rec: TrngSignalRecord): NextSlotTrngSummary {
+function summarizeTrng(
+  rec: TrngSignalRecord,
+  boost?: TrngBoostPreOpenDecision | null,
+): NextSlotTrngSummary {
   return {
     bjtMinute: rec.bjtMinute,
     tianjinForecastMaxTempC: rec.tianjinForecastMaxTempC,
@@ -96,6 +110,22 @@ function summarizeTrng(rec: TrngSignalRecord): NextSlotTrngSummary {
     digestHex: rec.audit.digestHex,
     verified: rec.verified !== false,
     fromSlotLock: rec.fromSlotLock,
+    ...(boost
+      ? {
+          boostMode: boost.mode,
+          effectiveLeg: boost.leg,
+          rawTrngSide: boost.rawSide,
+          tiltedThreshold: Number(boost.thetaUp.toFixed(4)),
+          open25ProbUp:
+            boost.open25ProbUp !== null
+              ? Number(boost.open25ProbUp.toFixed(4))
+              : null,
+          flippedFromToxic: boost.flippedFromToxic,
+          toxicOriginalAsk: boost.toxicOriginalAsk,
+          signalFallbackToPure: boost.signalFallbackToPure,
+          priceBand: [boost.minPrice, boost.maxPrice] as [number, number],
+        }
+      : {}),
   };
 }
 
@@ -214,14 +244,16 @@ function evaluateTrngBookRoute(
   market: MarketSnapshot | null,
   config: LiveEngineConfig,
   activeStakeUsd: number,
+  minPrice = config.trngMinBuyPrice,
+  maxPrice = config.trngMaxBuyPrice,
 ): TrngRouteDecision {
   return evaluateBandBookRoute({
     side,
     market,
     config,
     activeStakeUsd,
-    minPrice: config.trngMinBuyPrice,
-    maxPrice: config.trngMaxBuyPrice,
+    minPrice,
+    maxPrice,
     prefix: "trng",
   });
 }
@@ -505,7 +537,7 @@ export class AdvancePredictor {
       };
     }
 
-    // === Engine 3: Pulse5-TianjinTRNG (Pre-warmed external factors + OS CSPRNG, 0 hot-path REST!) ===
+    // === Engine 3: Pulse5-TianjinTRNG (5 Boost Modes: balanced-boost / pure-shield / low-bleed / early45 / classic, 0 hot-path REST, 0 Maker!) ===
     if (engineId === "tianjin-trng") {
       if (!this.trngPrewarmer) {
         return {
@@ -516,14 +548,52 @@ export class AdvancePredictor {
           routeDecision: null,
         };
       }
+      const boostMode = config.trngBoostMode ?? "balanced-boost";
+      const boostRule =
+        TRNG_BOOST_PRESETS[boostMode] ?? TRNG_BOOST_PRESETS["balanced-boost"];
+      const elapsedCur = nowSec - curSlotT;
+
+      // Check +60s confirmation shield takeover immediately so UI shows shield state clearly!
+      if (streakMeta.prior >= boostRule.shield60Prior) {
+        const inShieldWindow = elapsedCur >= 60 && elapsedCur <= 68;
+        const st = this.trngPrewarmer.snapshot(!!spot);
+        return {
+          prediction: basePrediction({
+            stage: inShieldWindow ? "shield_actionable" : "shield_wait",
+            lowStreakLeg: "rev60",
+            trng: {
+              bjtMinute: "",
+              tianjinForecastMaxTempC: st.tianjinForecastMaxTempC,
+              weatherSource: st.weatherSource,
+              drandRound: st.drandRound,
+              btcBlockHeight: st.btcBlockHeight,
+              activeSourceCount: st.activeSourceCount,
+              digestShort: "",
+              digestHex: "",
+              verified: true,
+              fromSlotLock: false,
+              boostMode,
+              effectiveLeg: "trng_shield60",
+              priceBand: [boostRule.rev60MinAsk, config.shieldMaxBuyPrice],
+            },
+            routeReason: inShieldWindow
+              ? `TianjinTRNG(${boostMode}) ${streakMeta.prior} 连错 +60s 确认护盾评估中（本轮 +${elapsedCur}s）`
+              : `TianjinTRNG(${boostMode}) 已切入 ${streakMeta.prior} 连错 +60s 确认护盾，跳过盘前并等待开盘后首分钟确认`,
+          }),
+          signal: null,
+          routeDecision: null,
+        };
+      }
+
       if (secondsToOpen > 60 || secondsToOpen <= 0) {
         const st = this.trngPrewarmer.snapshot(!!spot);
+        const leadSec = effectivePreOpenLeadSec(config);
         return {
           prediction: basePrediction({
             stage: "waiting",
             routeReason:
               secondsToOpen > 60
-                ? `距下轮真随机锁轮还有 ${secondsToOpen - 60} 秒（天津最高温 ${st.tianjinForecastMaxTempC ?? "—"}°C · ${st.activeSourceCount} 源在线）`
+                ? `TianjinTRNG(${boostMode} · t-${leadSec}s) 距下轮锁轮还有 ${secondsToOpen - 60} 秒（天津最高温 ${st.tianjinForecastMaxTempC ?? "—"}°C · ${st.activeSourceCount} 源在线）`
                 : "已进入开局",
           }),
           signal: null,
@@ -536,19 +606,104 @@ export class AdvancePredictor {
         nowMs,
         spot,
       );
-      const trngSummary = summarizeTrng(trngRec);
       const lockedSec = Math.max(0, 60 - secondsToOpen);
       const lockedPct = Number(((lockedSec / 60) * 100).toFixed(1));
+      const effectiveLead = effectivePreOpenLeadSec(config);
       const inActionableWindow =
-        secondsToOpen >= 1 && secondsToOpen <= config.leadSec;
+        secondsToOpen >= 1 && secondsToOpen <= effectiveLead;
+
+      // Compute strictly causal Open25 prior in memory (0 REST) only when boost mode uses tilt or 2-loss pre-open shield.
+      let open25ProbUp: number | null = null;
+      let open25Side: Direction | null = null;
+      let twapKnown: number | null = null;
+      let sourceUsed = spot?.source ?? null;
+      const needsOpen25 =
+        boostRule.gamma > 0 || streakMeta.prior >= boostRule.preOpenShieldPrior;
+      if (needsOpen25 && this.signalHub.snapshot().usable) {
+        const secRes = this.signalHub.buildSecBars(nextSlotT, dSec);
+        if (secRes.ok && secRes.secBars.length >= 10) {
+          twapKnown =
+            secRes.secBars.reduce(
+              (acc, b) => acc + 0.25 * (b.o + b.h + b.l + b.c),
+              0,
+            ) / secRes.secBars.length;
+          sourceUsed = secRes.sourceUsed;
+          const prior60 = this.signalHub.getPrior60Bars(nextSlotT);
+          const synthLast = synthesizeOpeningLastBar(nextSlotT, secRes.secBars);
+          if (prior60 && synthLast) {
+            const opening = computeLowStreakOpening(nextSlotT, [
+              ...prior60,
+              synthLast,
+            ]);
+            if (opening) {
+              open25Side = opening.side;
+              open25ProbUp =
+                opening.side === 1 ? opening.prob : 1 - opening.prob;
+            }
+          }
+        }
+      }
+
+      const askUp = prewarmedMarket?.up.asks[0]?.price ?? null;
+      const askDown = prewarmedMarket?.down.asks[0]?.price ?? null;
+      const boostDec = evaluateTrngBoostPreOpen({
+        mode: boostMode,
+        uniform: trngRec.uniform,
+        rawSide: trngRec.side,
+        prior: streakMeta.prior,
+        open25ProbUp,
+        open25Side,
+        askUp,
+        askDown,
+        minBuyPrice: config.trngMinBuyPrice,
+        maxBuyPrice: config.trngMaxBuyPrice,
+        boostMaxBuyPrice: config.trngBoostMaxBuyPrice ?? 0.72,
+      });
+
+      const trngSummary = summarizeTrng(trngRec, boostDec);
+
+      if (boostDec.action !== "order") {
+        return {
+          prediction: basePrediction({
+            stage: inActionableWindow ? "actionable" : "preview",
+            trng: trngSummary,
+            twapLockedSec: lockedSec,
+            twapLockedPct: lockedPct,
+            twapKnown,
+            sourceUsed,
+            side: 0,
+            rawSide: trngRec.side,
+            probSpot: open25ProbUp,
+            veto: boostDec.reason,
+            route: "skip",
+            routeReason: boostDec.reason,
+            prewarmed: prewarmReady,
+            readyToFire: false,
+          }),
+          signal: null,
+          routeDecision: null,
+          trngRecord: trngRec,
+          trngBoost: boostDec,
+          trngRoute: null,
+        };
+      }
+
       const trngRoute = evaluateTrngBookRoute(
-        trngRec.side,
+        boostDec.side,
         prewarmedMarket,
         config,
         activeStakeUsd,
+        boostDec.minPrice,
+        boostDec.maxPrice,
       );
       const readyToFire =
         inActionableWindow && prewarmReady && trngRoute.route !== "skip";
+      const sideProb =
+        open25ProbUp !== null
+          ? boostDec.side === 1
+            ? open25ProbUp
+            : 1 - open25ProbUp
+          : 0.5;
 
       return {
         prediction: basePrediction({
@@ -556,12 +711,19 @@ export class AdvancePredictor {
           trng: trngSummary,
           twapLockedSec: lockedSec,
           twapLockedPct: lockedPct,
-          side: trngRec.side,
+          twapKnown,
+          sourceUsed,
+          side: boostDec.side,
           rawSide: trngRec.side,
-          probSpot: 0.5,
-          probPosterior: 0.5,
+          probSpot: Number(sideProb.toFixed(4)),
+          probPosterior: Number(
+            (boostDec.side === 1 ? boostDec.thetaUp : 1 - boostDec.thetaUp).toFixed(4),
+          ),
           route: trngRoute.route,
-          routeReason: trngRoute.reason,
+          routeReason:
+            trngRoute.route === "skip"
+              ? `${boostDec.reason} · ${trngRoute.reason}`
+              : `${boostDec.reason} · ${trngRoute.reason}`,
           bestAsk: trngRoute.bestAsk,
           vwapAsk: trngRoute.vwapAsk,
           depthUsd: trngRoute.depthUsd,
@@ -572,6 +734,7 @@ export class AdvancePredictor {
         signal: null,
         routeDecision: null,
         trngRecord: trngRec,
+        trngBoost: boostDec,
         trngRoute,
       };
     }
@@ -1002,8 +1165,10 @@ export class AdvancePredictor {
   }
 
   /**
-   * LowStreak-20D HybridGuard K=2 1-Minute Confirmation Shield (`t + 60..68s`):
-   * Triggered ONLY when `signalEngine === "lowstreak-20d"` and `prior >= 2`.
+   * 1-Minute Confirmation Shield (`t + 60..68s`):
+   * Triggered ONLY when:
+   *   - `signalEngine === "lowstreak-20d"` and `prior >= 2` (HybridGuard K=2), OR
+   *   - `signalEngine === "tianjin-trng"` with shield boost mode (`pure-shield`/`balanced-boost` prior >= 3, `low-bleed` prior >= 2).
    * Reads 61 prior bars + freshly closed 1st-minute bar `bar[slotT]` + BookCache L2
    * strictly from memory (ZERO REST calls!).
    */
@@ -1014,21 +1179,57 @@ export class AdvancePredictor {
     market: MarketSnapshot | null,
     activeStakeUsd = config.stakeUsd,
   ): EvaluatedShield60 | null {
-    if (config.signalEngine !== "lowstreak-20d") return null;
-    const rule = LOWSTREAK_PRESETS[config.lowStreakPreset];
-    if (streakMeta.prior < rule.switchPrior) return null;
+    if (!engineUsesShield60(config)) return null;
 
-    const bars61 = this.signalHub.getOpening61Bars(slotT);
-    const firstBar = this.signalHub.getClosedMinuteBar(slotT);
-    if (!bars61 || !firstBar) return null;
+    let decision: LowStreakDecision;
+    let minShieldAsk = 0.01;
 
-    const decision = evaluateLowStreakSlot({
-      t: slotT,
-      priorBars: bars61,
-      firstBar,
-      streakState: toLowStreakState(streakMeta),
-      preset: config.lowStreakPreset,
-    });
+    if (config.signalEngine === "tianjin-trng") {
+      const boostMode = config.trngBoostMode ?? "balanced-boost";
+      const boostRule =
+        TRNG_BOOST_PRESETS[boostMode] ?? TRNG_BOOST_PRESETS["balanced-boost"];
+      if (streakMeta.prior < boostRule.shield60Prior) return null;
+
+      const bars61 = this.signalHub.getOpening61Bars(slotT);
+      const firstBar = this.signalHub.getClosedMinuteBar(slotT);
+      if (!bars61 || !firstBar) return null;
+
+      const opening = computeLowStreakOpening(slotT, bars61);
+      const confirm60 = computeLowStreakConfirm60(opening, firstBar);
+      if (!opening || !confirm60) return null;
+
+      const gate = evaluateTrngShield60Gate(confirm60, boostMode);
+      decision = {
+        t: slotT,
+        side: gate.ok ? confirm60.side : 0,
+        label: gate.ok ? (confirm60.side === 1 ? "UP" : "DOWN") : "SKIP",
+        leg: "rev60",
+        status: gate.ok ? "signal" : "vetoed",
+        veto: gate.ok ? null : gate.reason,
+        prior: streakMeta.prior,
+        need: boostRule.rev60MinProb,
+        prob: confirm60.prob,
+        z: confirm60.zRev,
+        opening,
+        confirm60,
+      };
+      minShieldAsk = boostRule.rev60MinAsk;
+    } else {
+      const rule = LOWSTREAK_PRESETS[config.lowStreakPreset];
+      if (streakMeta.prior < rule.switchPrior) return null;
+
+      const bars61 = this.signalHub.getOpening61Bars(slotT);
+      const firstBar = this.signalHub.getClosedMinuteBar(slotT);
+      if (!bars61 || !firstBar) return null;
+
+      decision = evaluateLowStreakSlot({
+        t: slotT,
+        priorBars: bars61,
+        firstBar,
+        streakState: toLowStreakState(streakMeta),
+        preset: config.lowStreakPreset,
+      });
+    }
 
     if (decision.side === 0 || !decision.confirm60) {
       return {
@@ -1062,7 +1263,7 @@ export class AdvancePredictor {
 
     const sideBook = side === 1 ? market.up : market.down;
     const bestAsk = sideBook.asks[0]?.price ?? null;
-    if (bestAsk === null || bestAsk > cap + 1e-9) {
+    if (bestAsk === null || bestAsk < minShieldAsk - 1e-9 || bestAsk > cap + 1e-9) {
       return {
         decision,
         fillable: false,
@@ -1072,7 +1273,10 @@ export class AdvancePredictor {
         vwapAsk: null,
         depthUsd: 0,
         netEvCents: null,
-        reason: `shield_ask_above_cap (${bestAsk !== null ? (bestAsk * 100).toFixed(1) + "¢" : "—"} > ${(cap * 100).toFixed(0)}¢)`,
+        reason:
+          bestAsk !== null && bestAsk < minShieldAsk - 1e-9
+            ? `shield_ask_below_min (${(bestAsk * 100).toFixed(1)}¢ < ${(minShieldAsk * 100).toFixed(0)}¢)`
+            : `shield_ask_above_cap (${bestAsk !== null ? (bestAsk * 100).toFixed(1) + "¢" : "—"} > ${(cap * 100).toFixed(0)}¢)`,
       };
     }
 

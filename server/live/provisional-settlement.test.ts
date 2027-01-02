@@ -841,8 +841,8 @@ describe("Live Engine v3.3 Local 60s-TWAP Provisional Settlement & Official Auto
     dbD.close();
   });
 
-  it("upgrades existing v3.2.0 SQLite schema & configs seamlessly to v3.5.0", async () => {
-    expect(LIVE_ENGINE_VERSION).toBe("3.5.0");
+  it("upgrades existing v3.2.0 SQLite schema & configs seamlessly to v3.6.0", async () => {
+    expect(LIVE_ENGINE_VERSION).toBe("3.6.0");
     expect(DEFAULT_LIVE_CONFIG.provisionalSettlementMode).toBe("local_guarded");
     expect(DEFAULT_LIVE_CONFIG.provisionalGuardBp).toBe(4.0);
 

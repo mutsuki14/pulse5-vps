@@ -1,13 +1,23 @@
 import type { Direction, Signal, StreakSource } from "./pulse";
 import type { LowStreakPreset } from "./lowstreak-20d";
-import type { TrngStatusSnapshot } from "./tianjin-trng";
+import type {
+  TrngBoostLeg,
+  TrngBoostMode,
+  TrngStatusSnapshot,
+} from "./tianjin-trng";
+import { TRNG_BOOST_PRESETS } from "./tianjin-trng";
 import type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
 export type { LowStreakPreset } from "./lowstreak-20d";
-export type { TrngSignalRecord, TrngStatusSnapshot } from "./tianjin-trng";
+export type {
+  TrngBoostLeg,
+  TrngBoostMode,
+  TrngSignalRecord,
+  TrngStatusSnapshot,
+} from "./tianjin-trng";
 export type { VolRevPreset, VolRevRegime } from "./volrev-trng";
 
-export const LIVE_ENGINE_VERSION = "3.5.0" as const;
+export const LIVE_ENGINE_VERSION = "3.6.0" as const;
 
 export type SignalEngineId =
   | "v24"
@@ -109,8 +119,12 @@ export type LiveEngineConfig = {
   volRevMaxBuyPrice: number;
   /** Dedicated min buy price for TianjinTRNG & VolRev TRNG fallback balanced band (0.05..0.80, default 0.45). */
   trngMinBuyPrice: number;
-  /** Dedicated max buy price for TianjinTRNG & VolRev TRNG fallback balanced band (0.50..0.85, default 0.55). */
+  /** Dedicated max buy price for classic/early45 TianjinTRNG & VolRev TRNG fallback balanced band (0.50..0.85, default 0.55). */
   trngMaxBuyPrice: number;
+  /** Boost mode for standalone TianjinTRNG (`balanced-boost` default, `pure-shield`, `low-bleed`, `early45`, `classic`). */
+  trngBoostMode: TrngBoostMode;
+  /** Dedicated max buy price for TianjinTRNG boost modes (`balanced-boost`/`pure-shield`/`low-bleed`, 0.55..0.85, default 0.72). */
+  trngBoostMaxBuyPrice: number;
   preset: LivePreset;
   /** Seconds before next 5m boundary to begin actionable pre-open scanning (1..20). */
   leadSec: number;
@@ -180,6 +194,8 @@ export const DEFAULT_LIVE_CONFIG: LiveEngineConfig = {
   volRevMaxBuyPrice: 0.7,
   trngMinBuyPrice: 0.45,
   trngMaxBuyPrice: 0.55,
+  trngBoostMode: "balanced-boost",
+  trngBoostMaxBuyPrice: 0.72,
   preset: "fast-hybrid",
   leadSec: 2,
   stakesUsd: [...DEFAULT_EIGHT_TIER_STAKES] as EightTierStakes,
@@ -240,6 +256,43 @@ const PROV_DIFF_NAMES: Record<ProvisionalSettlementMode, string> = {
   official_only: "严格等官方",
 };
 
+const TRNG_BOOST_DIFF_NAMES: Record<TrngBoostMode, string> = {
+  "balanced-boost": "均衡增效",
+  "pure-shield": "原味护盾",
+  "low-bleed": "低抽水冲正",
+  early45: "提前45s纯天气",
+  classic: "经典原版",
+};
+
+/**
+ * Effective pre-open actionable lead window in seconds (expands to 45s for `tianjin-trng` + `early45`).
+ */
+export function effectivePreOpenLeadSec(
+  config: Pick<LiveEngineConfig, "signalEngine" | "trngBoostMode" | "leadSec">,
+): number {
+  if (config.signalEngine === "tianjin-trng") {
+    const override = TRNG_BOOST_PRESETS[config.trngBoostMode]?.leadSecOverride;
+    if (override !== null && override !== undefined) {
+      return Math.max(config.leadSec, override);
+    }
+  }
+  return config.leadSec;
+}
+
+/**
+ * Whether the active engine configuration can invoke the +60s Rev25 confirmation shield leg.
+ */
+export function engineUsesShield60(
+  config: Pick<LiveEngineConfig, "signalEngine" | "trngBoostMode">,
+): boolean {
+  if (config.signalEngine === "lowstreak-20d") return true;
+  if (config.signalEngine === "tianjin-trng") {
+    const rule = TRNG_BOOST_PRESETS[config.trngBoostMode];
+    return !!rule && rule.shield60Prior < 99;
+  }
+  return false;
+}
+
 /**
  * Produces a concise, sanitized Chinese diff summary for Pause & Adjust audit logs and UI banners.
  * Never includes credentials, keys, or wallet secrets.
@@ -276,11 +329,24 @@ export function describeConfigChanges(
     );
   } else if (
     next.signalEngine === "tianjin-trng" &&
-    (prev.trngMinBuyPrice !== next.trngMinBuyPrice ||
-      prev.trngMaxBuyPrice !== next.trngMaxBuyPrice)
+    (prev.trngBoostMode !== next.trngBoostMode ||
+      prev.trngMinBuyPrice !== next.trngMinBuyPrice ||
+      prev.trngMaxBuyPrice !== next.trngMaxBuyPrice ||
+      prev.trngBoostMaxBuyPrice !== next.trngBoostMaxBuyPrice ||
+      prev.shieldMaxBuyPrice !== next.shieldMaxBuyPrice)
   ) {
+    const usesBoostCap =
+      TRNG_BOOST_PRESETS[next.trngBoostMode]?.usesBoostMaxBuyPrice ?? false;
+    const cap = usesBoostCap ? next.trngBoostMaxBuyPrice : next.trngMaxBuyPrice;
+    const lo =
+      TRNG_BOOST_PRESETS[next.trngBoostMode]?.minAskFloorOverride ??
+      next.trngMinBuyPrice;
+    const shieldPart =
+      (TRNG_BOOST_PRESETS[next.trngBoostMode]?.shield60Prior ?? 99) < 99
+        ? ` · 护盾≤${(next.shieldMaxBuyPrice * 100).toFixed(0)}¢`
+        : "";
     changes.push(
-      `TRNG 买价带 ${(prev.trngMinBuyPrice * 100).toFixed(0)}–${(prev.trngMaxBuyPrice * 100).toFixed(0)}¢→${(next.trngMinBuyPrice * 100).toFixed(0)}–${(next.trngMaxBuyPrice * 100).toFixed(0)}¢`,
+      `TRNG 模式(${TRNG_BOOST_DIFF_NAMES[next.trngBoostMode]} · ${(lo * 100).toFixed(0)}–${(cap * 100).toFixed(0)}¢${shieldPart})`,
     );
   }
 
@@ -383,11 +449,12 @@ export function validatePriceBands(
     | "trngMaxBuyPrice"
     | "volRevMinBuyPrice"
     | "volRevMaxBuyPrice"
-  >,
+  > & { trngBoostMaxBuyPrice?: number },
 ): string {
   const {
     trngMinBuyPrice,
     trngMaxBuyPrice,
+    trngBoostMaxBuyPrice = 0.72,
     volRevMinBuyPrice,
     volRevMaxBuyPrice,
   } = cfg;
@@ -407,6 +474,16 @@ export function validatePriceBands(
   }
   if (trngMinBuyPrice >= trngMaxBuyPrice - 1e-6) {
     return `天津天气最低买价 (${(trngMinBuyPrice * 100).toFixed(0)}¢) 须严格低于最高买价 (${(trngMaxBuyPrice * 100).toFixed(0)}¢)`;
+  }
+  if (
+    !Number.isFinite(trngBoostMaxBuyPrice) ||
+    trngBoostMaxBuyPrice < 0.55 ||
+    trngBoostMaxBuyPrice > 0.85
+  ) {
+    return "天津天气增效最高买价须在 0.55–0.85 之间";
+  }
+  if (trngMinBuyPrice >= trngBoostMaxBuyPrice - 1e-6) {
+    return `天津天气最低买价 (${(trngMinBuyPrice * 100).toFixed(0)}¢) 须严格低于增效最高买价 (${(trngBoostMaxBuyPrice * 100).toFixed(0)}¢)`;
   }
   if (
     !Number.isFinite(volRevMinBuyPrice) ||
@@ -544,12 +621,23 @@ export function normalizeLiveConfig(
   const trngMaxBuyPrice = Number(
     clamp(merged.trngMaxBuyPrice, 0.5, 0.85, 0.55).toFixed(2),
   );
+  const trngBoostMaxBuyPrice = Number(
+    clamp(merged.trngBoostMaxBuyPrice, 0.55, 0.85, 0.72).toFixed(2),
+  );
   const trngMinBuyPrice = Number(
     Math.min(
-      Number((trngMaxBuyPrice - 0.01).toFixed(2)),
+      Number((Math.min(trngMaxBuyPrice, trngBoostMaxBuyPrice) - 0.01).toFixed(2)),
       clamp(merged.trngMinBuyPrice, 0.05, 0.8, 0.45),
     ).toFixed(2),
   );
+  const trngBoostMode: TrngBoostMode =
+    merged.trngBoostMode === "pure-shield" ||
+    merged.trngBoostMode === "low-bleed" ||
+    merged.trngBoostMode === "early45" ||
+    merged.trngBoostMode === "classic" ||
+    merged.trngBoostMode === "balanced-boost"
+      ? merged.trngBoostMode
+      : "balanced-boost";
   const streakSource: StreakSource =
     merged.streakSource === "spot" ||
     merged.streakSource === "dual" ||
@@ -612,6 +700,8 @@ export function normalizeLiveConfig(
     volRevMaxBuyPrice,
     trngMinBuyPrice,
     trngMaxBuyPrice,
+    trngBoostMode,
+    trngBoostMaxBuyPrice,
     preset,
     leadSec: Math.round(clamp(merged.leadSec, 1, 20, preset === "early20s" ? 20 : preset === "fast-fak" ? 3 : 2)),
     stakesUsd,
@@ -742,6 +832,15 @@ export type NextSlotTrngSummary = {
   digestHex: string;
   verified: boolean;
   fromSlotLock: boolean;
+  boostMode?: TrngBoostMode;
+  effectiveLeg?: TrngBoostLeg;
+  rawTrngSide?: Direction;
+  tiltedThreshold?: number;
+  open25ProbUp?: number | null;
+  flippedFromToxic?: boolean;
+  toxicOriginalAsk?: number | null;
+  signalFallbackToPure?: boolean;
+  priceBand?: [number, number];
 };
 
 export type NextSlotVolRevSummary = {

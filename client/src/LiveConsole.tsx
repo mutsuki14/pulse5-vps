@@ -25,6 +25,8 @@ import type {
   LowStreakPreset,
   ProvisionalSettlementMode,
   SignalEngineId,
+  TrngBoostLeg,
+  TrngBoostMode,
   TrngSignalRecord,
   VolRevPreset,
 } from "@shared/live-v3";
@@ -36,6 +38,7 @@ import {
   validatePriceBands,
   validateStakesUsd,
 } from "@shared/live-v3";
+import { TRNG_BOOST_PRESETS } from "@shared/tianjin-trng";
 import type { StreakSource } from "@shared/pulse";
 import {
   engineCommand,
@@ -72,6 +75,8 @@ function configsEqual(a: LiveEngineConfig, b: LiveEngineConfig): boolean {
     a.volRevMaxBuyPrice !== b.volRevMaxBuyPrice ||
     a.trngMinBuyPrice !== b.trngMinBuyPrice ||
     a.trngMaxBuyPrice !== b.trngMaxBuyPrice ||
+    a.trngBoostMode !== b.trngBoostMode ||
+    a.trngBoostMaxBuyPrice !== b.trngBoostMaxBuyPrice ||
     a.preset !== b.preset ||
     a.leadSec !== b.leadSec ||
     a.cycleAfterEight !== b.cycleAfterEight ||
@@ -115,6 +120,23 @@ const engineLabel: Record<SignalEngineId, string> = {
   "lowstreak-20d": "LowStreak-20D",
   "volrev-trng": "VolRev-TRNG 反转+天气",
   "tianjin-trng": "TianjinTRNG 真随机",
+};
+
+const trngBoostModeLabel: Record<TrngBoostMode, string> = {
+  "balanced-boost": "均衡增效",
+  "pure-shield": "原味护盾",
+  "low-bleed": "低抽水冲正",
+  early45: "提前45s纯天气",
+  classic: "经典原版",
+};
+
+const trngLegLabel: Record<TrngBoostLeg, string> = {
+  trng_pure: "纯天气抽签",
+  trng_early45: "提前45s均衡吃单",
+  trng_tilted: "概率倾斜抽签",
+  trng_toxic_flip: "极毒顺势翻转",
+  trng_preopen_shield: "2错盘前护盾",
+  trng_shield60: "+60s确认护盾",
 };
 
 const provisionalModeLabel: Record<ProvisionalSettlementMode, string> = {
@@ -272,11 +294,27 @@ export default function LiveConsole({ now }: { now: number }) {
 
   function trngBandError(): string {
     if (!cfg || (!submittedConfig && !touchedBands.trng)) return "";
+    const mode = cfg.trngBoostMode ?? "balanced-boost";
+    const usesBoostCap =
+      cfg.signalEngine === "tianjin-trng" &&
+      (TRNG_BOOST_PRESETS[mode]?.usesBoostMaxBuyPrice ?? false);
     const lo = cfg.trngMinBuyPrice;
-    const hi = cfg.trngMaxBuyPrice;
-    if (!Number.isFinite(lo) || lo < 0.05 || lo > 0.8) {
-      return "天气最低买价须在 0.05–0.80 之间";
+    if (mode !== "pure-shield" || cfg.signalEngine !== "tianjin-trng") {
+      if (!Number.isFinite(lo) || lo < 0.05 || lo > 0.8) {
+        return "天气最低买价须在 0.05–0.80 之间";
+      }
     }
+    if (usesBoostCap) {
+      const hi = cfg.trngBoostMaxBuyPrice ?? 0.72;
+      if (!Number.isFinite(hi) || hi < 0.55 || hi > 0.85) {
+        return "天气增效最高买价须在 0.55–0.85 之间";
+      }
+      if (mode !== "pure-shield" && lo >= hi - 1e-6) {
+        return "天气最低买价须严格低于增效最高买价";
+      }
+      return "";
+    }
+    const hi = cfg.trngMaxBuyPrice;
     if (!Number.isFinite(hi) || hi < 0.5 || hi > 0.85) {
       return "天气最高买价须在 0.50–0.85 之间";
     }
@@ -807,11 +845,31 @@ export default function LiveConsole({ now }: { now: number }) {
                   next.stage === "shield_actionable") && (
                   <span className="v3-badge warn">2+ 连错 +60s 确认护盾</span>
                 )}
-              {next.signalEngine === "tianjin-trng" && next.trng && (
-                <span className="v3-badge ok">
-                  本轮已锁真随机 · {next.trng.verified ? "SHA-512 ✓" : "待验"}
-                </span>
-              )}
+              {next.signalEngine === "tianjin-trng" &&
+                (next.stage === "shield_wait" ||
+                next.stage === "shield_actionable" ? (
+                  <span className="v3-badge warn">
+                    {trngBoostModeLabel[next.trng?.boostMode ?? cfg.trngBoostMode]} ·{" "}
+                    {next.priorLosses} 连错 +60s 确认护盾
+                  </span>
+                ) : next.trng ? (
+                  <span
+                    className={`v3-badge ${
+                      next.trng.effectiveLeg === "trng_toxic_flip" ||
+                      next.trng.effectiveLeg === "trng_preopen_shield"
+                        ? "warn"
+                        : "ok"
+                    }`}
+                  >
+                    {trngBoostModeLabel[next.trng.boostMode ?? cfg.trngBoostMode]}
+                    {" · "}
+                    {next.trng.effectiveLeg
+                      ? trngLegLabel[next.trng.effectiveLeg]
+                      : next.trng.verified
+                        ? "SHA-512 ✓"
+                        : "待验"}
+                  </span>
+                ) : null)}
               {next.signalEngine === "volrev-trng" && next.volRev && (
                 <span
                   className={`v3-badge ${
@@ -864,9 +922,29 @@ export default function LiveConsole({ now }: { now: number }) {
           {next.signalEngine === "tianjin-trng" ? (
             <div className="v3-kpi-row">
               <div className="v3-kpi">
-                <small>下轮真随机方向</small>
+                <small>下轮方向 / 路由</small>
                 <strong>
-                  <Side value={next.side} />
+                  <Side value={next.side} /> · {next.route.toUpperCase()}
+                </strong>
+              </div>
+              <div className="v3-kpi">
+                <small>生效腿 / 倾斜与买价带</small>
+                <strong>
+                  {next.trng?.effectiveLeg
+                    ? `${trngLegLabel[next.trng.effectiveLeg]}${
+                        next.trng.effectiveLeg === "trng_tilted" &&
+                        next.trng.tiltedThreshold != null
+                          ? ` θ=${(next.trng.tiltedThreshold * 100).toFixed(0)}%`
+                          : next.trng.effectiveLeg === "trng_toxic_flip" &&
+                              next.trng.toxicOriginalAsk != null
+                            ? ` (${(next.trng.toxicOriginalAsk * 100).toFixed(0)}¢)`
+                            : ""
+                      }${
+                        next.trng.priceBand
+                          ? ` · ${Math.round(next.trng.priceBand[0] * 100)}–${Math.round(next.trng.priceBand[1] * 100)}¢`
+                          : ""
+                      }`
+                    : `${trngBoostModeLabel[cfg.trngBoostMode ?? "balanced-boost"]} · 等待锁轮`}
                 </strong>
               </div>
               <div className="v3-kpi">
@@ -880,13 +958,9 @@ export default function LiveConsole({ now }: { now: number }) {
                 </strong>
               </div>
               <div className="v3-kpi">
-                <small>锁轮分钟 (UTC+8)</small>
-                <strong>{next.trng?.bjtMinute ?? "等待 T-60s"}</strong>
-              </div>
-              <div className="v3-kpi">
                 <small>摘要指纹 / 活跃源</small>
                 <strong>
-                  {next.trng
+                  {next.trng?.digestShort
                     ? `#${next.trng.digestShort.slice(0, 8)} · ${next.trng.activeSourceCount} 源`
                     : `${snap.trngStatus?.activeSourceCount ?? 0} 源在线`}
                 </strong>
@@ -1245,8 +1319,8 @@ export default function LiveConsole({ now }: { now: number }) {
                     ],
                     [
                       "tianjin-trng",
-                      "TianjinTRNG（天津天气真随机）",
-                      "精确到分钟时间 + 今日天津预报最高温 + drand + BTC块哈希 + OS 256位真随机（默认 45–55¢ 均衡带）",
+                      "TianjinTRNG（天津天气真随机 · 5档增效）",
+                      "分钟时间 + 天津预报最高温 + drand + BTC块哈希 + OS 256位真随机，支持均衡增效/原味护盾/低抽水/提前45s/经典原版",
                     ],
                   ] as const
                 ).map(([id, title, desc]) => {
@@ -1614,8 +1688,81 @@ export default function LiveConsole({ now }: { now: number }) {
 
               {(cfg.signalEngine ?? "v24") === "tianjin-trng" && (() => {
                 const tErr = trngBandError();
+                const boostMode: TrngBoostMode =
+                  cfg.trngBoostMode ?? "balanced-boost";
+                const boostRule =
+                  TRNG_BOOST_PRESETS[boostMode] ??
+                  TRNG_BOOST_PRESETS["balanced-boost"];
+                const showBoostCap = boostRule.usesBoostMaxBuyPrice;
+                const showMinBuy = boostMode !== "pure-shield";
+                const showShieldCap = boostRule.shield60Prior < 99;
                 return (
                 <div className="v3-engine-subpanel">
+                  <fieldset className="v3-tier-fieldset">
+                    <legend>
+                      TianjinTRNG 增效模式（5 档可切换 · 纯 FOK/FAK 吃单，禁用已证伪的 Maker 挂单）
+                    </legend>
+                    <div className="v3-radio-grid">
+                      {(
+                        [
+                          [
+                            "balanced-boost",
+                            "balanced-boost（★推荐默认 · 均衡增效）",
+                            "中倾 γ=2 + 42¢极毒顺势翻转 + 双阶护盾(2错盘前/3错+60s) · 盘口 135/d · 胜率 58.2% · 全年8档 0 击穿",
+                          ],
+                          [
+                            "pure-shield",
+                            "pure-shield（原味护盾 · 80%纯天气）",
+                            "零倾斜原味天气 + 42¢极毒翻转 + 双阶护盾(2错盘前/3错+60s) · 盘口 132/d · 胜率 56.5% · 全年8档 0 击穿",
+                          ],
+                          [
+                            "low-bleed",
+                            "low-bleed（低抽水冲正 · maxR≤6）",
+                            "强倾 γ=3 + 42¢极毒翻转 + 2错直切+60s强护盾 · 盘口 81/d · 胜率 61.0% · 全年 maxR≤6 / 8档 0 击穿",
+                          ],
+                          [
+                            "early45",
+                            "early45（提前45s纯天气 · +50%单量）",
+                            "零方向干预，开局前 45 秒直接吃 45–55¢ 均衡盘口 Taker · 盘口 185/d · 无偏胜率 50.0%",
+                          ],
+                          [
+                            "classic",
+                            "classic（经典原版 · t=-2s均衡带）",
+                            "沿用 v3.5.0 原版 t=-leadSec 45–55¢ 均衡防逆向偏差带 · 盘口 123/d · 断现货WS也可独立运行",
+                          ],
+                        ] as const
+                      ).map(([mid, title, desc]) => {
+                        const midInput = `v3-trng-boost-${mid}`;
+                        const selected = boostMode === mid;
+                        return (
+                          <label
+                            key={mid}
+                            htmlFor={midInput}
+                            className={`v3-radio-card ${selected ? "selected" : ""}`}
+                          >
+                            <input
+                              id={midInput}
+                              type="radio"
+                              name="trngBoostMode"
+                              value={mid}
+                              disabled={isRunning}
+                              checked={selected}
+                              onChange={() =>
+                                updateDraft({
+                                  trngBoostMode: mid as TrngBoostMode,
+                                })
+                              }
+                            />
+                            <span>
+                              <b>{title}</b>
+                              <small>{desc}</small>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </fieldset>
+
                   <div className="v3-badges">
                     <span className="v3-badge ok">
                       天津今日预报最高温：
@@ -1643,69 +1790,129 @@ export default function LiveConsole({ now }: { now: number }) {
                       gap: 12,
                     }}
                   >
-                    <div className="v3-field" style={{ flex: "1 1 160px" }}>
-                      <label htmlFor="v3-trng-min-buy">
-                        真随机最低买价 (0.05–0.80，默认 0.45)
-                      </label>
-                      <input
-                        ref={trngMinRef}
-                        id="v3-trng-min-buy"
-                        name="trngMinBuyPrice"
-                        type="number"
-                        inputMode="decimal"
-                        step={0.01}
-                        min={0.05}
-                        max={0.8}
-                        disabled={isRunning}
-                        className={tErr ? "v3-input-invalid" : undefined}
-                        aria-invalid={tErr ? "true" : "false"}
-                        aria-describedby={
-                          tErr
-                            ? "v3-trng-band-hint v3-trng-band-err"
-                            : "v3-trng-band-hint"
-                        }
-                        value={cfg.trngMinBuyPrice ?? 0.45}
-                        onChange={(e) =>
-                          updateDraft({
-                            trngMinBuyPrice: Number(e.target.value),
-                          })
-                        }
-                        onBlur={() =>
-                          setTouchedBands((prev) => ({ ...prev, trng: true }))
-                        }
-                      />
-                    </div>
-                    <div className="v3-field" style={{ flex: "1 1 160px" }}>
-                      <label htmlFor="v3-trng-max-buy">
-                        真随机最高买价 (0.50–0.85，默认 0.55)
-                      </label>
-                      <input
-                        id="v3-trng-max-buy"
-                        name="trngMaxBuyPrice"
-                        type="number"
-                        inputMode="decimal"
-                        step={0.01}
-                        min={0.5}
-                        max={0.85}
-                        disabled={isRunning}
-                        className={tErr ? "v3-input-invalid" : undefined}
-                        aria-invalid={tErr ? "true" : "false"}
-                        aria-describedby={
-                          tErr
-                            ? "v3-trng-band-hint v3-trng-band-err"
-                            : "v3-trng-band-hint"
-                        }
-                        value={cfg.trngMaxBuyPrice ?? 0.55}
-                        onChange={(e) =>
-                          updateDraft({
-                            trngMaxBuyPrice: Number(e.target.value),
-                          })
-                        }
-                        onBlur={() =>
-                          setTouchedBands((prev) => ({ ...prev, trng: true }))
-                        }
-                      />
-                    </div>
+                    {showMinBuy && (
+                      <div className="v3-field" style={{ flex: "1 1 150px" }}>
+                        <label htmlFor="v3-trng-min-buy">
+                          最低买价 (0.05–0.80，默认 0.45)
+                        </label>
+                        <input
+                          ref={trngMinRef}
+                          id="v3-trng-min-buy"
+                          name="trngMinBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.05}
+                          max={0.8}
+                          disabled={isRunning}
+                          className={tErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={tErr ? "true" : "false"}
+                          aria-describedby={
+                            tErr
+                              ? "v3-trng-band-hint v3-trng-band-err"
+                              : "v3-trng-band-hint"
+                          }
+                          value={cfg.trngMinBuyPrice ?? 0.45}
+                          onChange={(e) =>
+                            updateDraft({
+                              trngMinBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({ ...prev, trng: true }))
+                          }
+                        />
+                      </div>
+                    )}
+                    {showBoostCap ? (
+                      <div className="v3-field" style={{ flex: "1 1 160px" }}>
+                        <label htmlFor="v3-trng-boost-max-buy">
+                          增效最高买价 (0.55–0.85，默认 0.72)
+                        </label>
+                        <input
+                          ref={showMinBuy ? undefined : trngMinRef}
+                          id="v3-trng-boost-max-buy"
+                          name="trngBoostMaxBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.55}
+                          max={0.85}
+                          disabled={isRunning}
+                          className={tErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={tErr ? "true" : "false"}
+                          aria-describedby={
+                            tErr
+                              ? "v3-trng-band-hint v3-trng-band-err"
+                              : "v3-trng-band-hint"
+                          }
+                          value={cfg.trngBoostMaxBuyPrice ?? 0.72}
+                          onChange={(e) =>
+                            updateDraft({
+                              trngBoostMaxBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({ ...prev, trng: true }))
+                          }
+                        />
+                      </div>
+                    ) : (
+                      <div className="v3-field" style={{ flex: "1 1 160px" }}>
+                        <label htmlFor="v3-trng-max-buy">
+                          真随机最高买价 (0.50–0.85，默认 0.55)
+                        </label>
+                        <input
+                          id="v3-trng-max-buy"
+                          name="trngMaxBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.5}
+                          max={0.85}
+                          disabled={isRunning}
+                          className={tErr ? "v3-input-invalid" : undefined}
+                          aria-invalid={tErr ? "true" : "false"}
+                          aria-describedby={
+                            tErr
+                              ? "v3-trng-band-hint v3-trng-band-err"
+                              : "v3-trng-band-hint"
+                          }
+                          value={cfg.trngMaxBuyPrice ?? 0.55}
+                          onChange={(e) =>
+                            updateDraft({
+                              trngMaxBuyPrice: Number(e.target.value),
+                            })
+                          }
+                          onBlur={() =>
+                            setTouchedBands((prev) => ({ ...prev, trng: true }))
+                          }
+                        />
+                      </div>
+                    )}
+                    {showShieldCap && (
+                      <div className="v3-field" style={{ flex: "1 1 160px" }}>
+                        <label htmlFor="v3-trng-shield-max-buy">
+                          +60s 护盾最高买价 (0.60–0.96，默认 0.90)
+                        </label>
+                        <input
+                          id="v3-trng-shield-max-buy"
+                          name="shieldMaxBuyPrice"
+                          type="number"
+                          inputMode="decimal"
+                          step={0.01}
+                          min={0.6}
+                          max={0.96}
+                          disabled={isRunning}
+                          value={cfg.shieldMaxBuyPrice ?? 0.9}
+                          onChange={(e) =>
+                            updateDraft({
+                              shieldMaxBuyPrice: Number(e.target.value),
+                            })
+                          }
+                        />
+                      </div>
+                    )}
                     <button
                       type="button"
                       className="v3-btn"
@@ -1717,7 +1924,11 @@ export default function LiveConsole({ now }: { now: number }) {
                   </div>
 
                   <span id="v3-trng-band-hint" className="v3-field-hint">
-                    默认 45¢–55¢ 均衡防逆向偏差带：过滤 t=-2s 下 &lt;45¢ 逆势廉价毒单与 &gt;55¢ 溢价单，实盘盲测胜率从 44.1% 恢复至 48.5%（提前 20s 达 49.6%）。
+                    {boostMode === "early45"
+                      ? "提前 45 秒窗口（t∈[-45s,-1s]）自动启用：盘口 95% 落入 45–55¢ 均衡带，纯 FOK/FAK 直吃（严禁已被毒流证伪的 PostOnly Maker）。"
+                      : boostMode === "classic"
+                        ? "经典原版 t=-leadSec 45¢–55¢ 均衡防逆向偏差带：过滤 <45¢ 逆势廉价毒单与 >55¢ 溢价单，断现货 WS 亦可独立运行。"
+                        : `增效护盾模式：抽中侧 <42¢ 自动反手顺势（独立正 ROI），连错达到 ${boostRule.shield60Prior} 错自动切入 t+60s 确认护盾（0 阻塞 REST，2026 全年 8 档 0 击穿）；全模式禁止 Maker。`}
                   </span>
                   {tErr && (
                     <div id="v3-trng-band-err" className="v3-tier-error">

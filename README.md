@@ -1,12 +1,12 @@
 # Pulse5 · Linux VPS
 
-在自己的 VPS 上运行 BTC 五分钟研究工作台和 Polymarket 自动执行服务（**Live Engine v3.5**）。浏览器负责配置、核对账户和 OKX 会话授权；确认启动后，VPS 在服务端独立预热市场与 L2 盘口、获取多源信号、毫秒级下单并异步对账结算。浏览器和 SSH 连接可以关闭。初次安装时默认处于安全的模拟/影子待命状态。
+在自己的 VPS 上运行 BTC 五分钟研究工作台和 Polymarket 自动执行服务（**Live Engine v3.6**）。浏览器负责配置、核对账户和 OKX 会话授权；确认启动后，VPS 在服务端独立预热市场与 L2 盘口、获取多源信号、毫秒级下单并异步对账结算。浏览器和 SSH 连接可以关闭。初次安装时默认处于安全的模拟/影子待命状态。
 
 研究看板保留行情图、历史回放、风控统计和 Gemini Decision 2（支持 Coinbase、Kraken、Bitstamp、Gate.io 及自动来源）。实盘引擎保留四套零阻塞信号引擎（`V2.4` / `LowStreak-20D` / `VolRev-TRNG` / `TianjinTRNG`）、用户自定义八档本金阶梯、可切换的本地 60s-TWAP 连续轮次防漏单预判与**不停机「暂停调整」机制**。详见[功能与工作台说明](docs/workbench.md)。
 
-## 3.5.0 新增 VolRev-TRNG 引擎与天津天气均衡买价带加固（Live Engine v3.5）
+## 3.6.0 为 TianjinTRNG 集成 5 档增效模式（Live Engine v3.6）
 
-**默认保持 `v24` 信号引擎、八档等额（`$10 × 8`）、安全模拟模式（Paper）与「本地 60s-TWAP 置信边界秒判（`4.0bp`）」。** 3.5.0 新增第 4 套零阻塞实盘可选引擎 **`VolRev-TRNG`（大波动累计衰竭反转 + 小波动天津天气真随机）**，同步为独立 `TianjinTRNG` 与天气回退分支新增默认 **`45¢–55¢` 均衡防逆向偏差买价带**（可自定义）以及冷启动重试/跨北京时间零点换日自动重刷，完整保留暂停调整、本地 60s-TWAP 防漏单与八档本金，热路径继续保持 **0 次额外 REST** 与 `~1ms` 本地延迟，SQLite `v3.0`–`v3.4` 自动无损升级。
+**默认保持 `v24` 信号引擎、八档等额（`$10 × 8`）、安全模拟模式（Paper）与「本地 60s-TWAP 置信边界秒判（`4.0bp`）」。** 3.6.0 不增加顶层引擎数（继续维持 4 套零阻塞实盘引擎），在现有 **`TianjinTRNG`** 引擎内新增 5 档经 2026 全年 200-seed 蒙特卡洛与 19.16 天真实 5% 费率 1s 盘口盲测验证的可切换模式（`balanced-boost`[默认推荐]、`pure-shield`、`low-bleed`、`early45`、`classic`）：融合动态概率倾斜、`42¢` 极毒局自动顺势翻转、双阶/+60s 确认护盾（全年 8 档击穿 `0.00 次/年`）与提前 `t=-45s` 均衡带吃单（+50% 单量），全模式严格走 FOK/FAK 吃单（禁用已被毒流证伪的 PostOnly Maker），保持热路径 **0 阻塞 REST**，全面兼容暂停调整、八档本金与本地 60s-TWAP 预判，SQLite `v3.0`–`v3.5` 无损升级。
 
 ### 暂停调整机制（不断开自动交易与 OKX 实盘会话）
 
@@ -34,7 +34,7 @@
 | **V2.4 盘前主力（默认）** | `v24` | 1s 运行 60s-TWAP 物理方差模型 + Guarded EV-Gate，结合 `fast-hybrid` / `early20s` / `fast-fak` 盘前预设在开局前直接下单 |
 | **LowStreak-20D 低连错** | `lowstreak-20d` | `HybridGuard K=2`（可选 `hybrid-quality` / `hybrid-floor20` / `hybrid-balanced`）：常规与 1 错（~92%）走盘前；2 连错起冷静期后自动切入内存聚合 `+60s` 首分钟确认护盾（0 阻塞 REST，护盾最高买价默认 `90¢` 可配） |
 | **VolRev-TRNG 大波动反转+天气** | `volrev-trng` | 内置 `volrev-pro`（默认三区）/ `volrev-pure`（严选纯正 EV）/ `volrev-allweather`（全天候）：按自适应 `bp` 与 1h 滚动 `σ` 识别单根及 15m/同向累计大波动，并要求末 1m 回吐衰竭确认防接飞刀（反转买价带默认 `45–70¢`）；小波动无缝回退轮次锁向天津天气（默认 `45–55¢` 均衡带） |
-| **TianjinTRNG 真随机** | `tianjin-trng` | 后台异步预热今日天津天气预报最高温度（Open-Meteo 主 / wttr.in 备，免费免 Key，含冷启动重试与跨北京时间零点重刷）、`drand` 随机信标与 Bitcoin 最新块哈希；本轮结束前 60s 结合精确到分钟的北京时间与 256 位 OS CSPRNG 经 HKDF-SHA512 锁轮输出（默认 `45–55¢` 防逆向偏差均衡买价带可配，支持 `/api/live/trng/preview` 只读试算验真） |
+| **TianjinTRNG 真随机** | `tianjin-trng` | 后台异步预热天津预报最高温（Open-Meteo 主 / wttr.in 备，含冷启动重试与跨北京时间零点重刷）、`drand` 与 Bitcoin 最新块哈希，结合分钟级北京时间与 256 位 OS CSPRNG 经 HKDF-SHA512 锁轮输出；内置 5 档模式（`balanced-boost` 默认均衡增效、`pure-shield` 原味护盾、`low-bleed` 低抽水冲正、`early45` 提前 45s 纯天气、`classic` 经典 45–55¢ 均衡带），全模式纯 FOK/FAK 吃单且禁用 Maker |
 
 ### 盘前执行预设与八档本金阶梯
 

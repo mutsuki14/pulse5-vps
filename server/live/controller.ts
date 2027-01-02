@@ -6,6 +6,8 @@ import {
   DEFAULT_LIVE_CONFIG,
   LIVE_ENGINE_VERSION,
   describeConfigChanges,
+  effectivePreOpenLeadSec,
+  engineUsesShield60,
   normalizeLiveConfig,
   validateLadderStep,
   validatePriceBands,
@@ -267,17 +269,20 @@ export class LiveEngineController {
     }, 500);
     this.loopTimer.unref?.();
 
-    // Reactive L2 book wakeup during pre-open window & LowStreak +60s shield window (zero polling delay!).
+    // Reactive L2 book wakeup during pre-open window (including early45) & +60s shield window (zero polling delay!).
     this.unsubBookWake = this.bookCache.onChange((slotT) => {
       if (this.phase !== "running" || this.paused) return;
       const nowSec = Math.floor(this.nowMs() / 1000);
       const curSlotT = Math.floor(nowSec / 300) * 300;
       const nextSlotT = curSlotT + 300;
-      if (slotT === nextSlotT && nextSlotT - nowSec <= this.config.leadSec) {
+      if (
+        slotT === nextSlotT &&
+        nextSlotT - nowSec <= effectivePreOpenLeadSec(this.config)
+      ) {
         void this.tick();
       } else if (
         slotT === curSlotT &&
-        this.config.signalEngine === "lowstreak-20d" &&
+        engineUsesShield60(this.config) &&
         nowSec - curSlotT >= 60 &&
         nowSec - curSlotT <= 68
       ) {
@@ -359,7 +364,7 @@ export class LiveEngineController {
       return;
     }
 
-    if (this.config.signalEngine === "lowstreak-20d") {
+    if (engineUsesShield60(this.config)) {
       const effShield = this.resolveEffectiveHotState(nowMs, curSlotT);
       const shield = await this.execution.tryExecuteLowStreakShield({
         owner: ownerKey,
@@ -613,12 +618,15 @@ export class LiveEngineController {
     if (
       patch?.trngMinBuyPrice !== undefined ||
       patch?.trngMaxBuyPrice !== undefined ||
+      patch?.trngBoostMaxBuyPrice !== undefined ||
       patch?.volRevMinBuyPrice !== undefined ||
       patch?.volRevMaxBuyPrice !== undefined
     ) {
       const bandErr = validatePriceBands({
         trngMinBuyPrice: patch.trngMinBuyPrice ?? this.config.trngMinBuyPrice,
         trngMaxBuyPrice: patch.trngMaxBuyPrice ?? this.config.trngMaxBuyPrice,
+        trngBoostMaxBuyPrice:
+          patch.trngBoostMaxBuyPrice ?? this.config.trngBoostMaxBuyPrice,
         volRevMinBuyPrice:
           patch.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
         volRevMaxBuyPrice:
@@ -820,6 +828,7 @@ export class LiveEngineController {
         if (
           cmd.config?.trngMinBuyPrice !== undefined ||
           cmd.config?.trngMaxBuyPrice !== undefined ||
+          cmd.config?.trngBoostMaxBuyPrice !== undefined ||
           cmd.config?.volRevMinBuyPrice !== undefined ||
           cmd.config?.volRevMaxBuyPrice !== undefined
         ) {
@@ -828,6 +837,9 @@ export class LiveEngineController {
               cmd.config.trngMinBuyPrice ?? this.config.trngMinBuyPrice,
             trngMaxBuyPrice:
               cmd.config.trngMaxBuyPrice ?? this.config.trngMaxBuyPrice,
+            trngBoostMaxBuyPrice:
+              cmd.config.trngBoostMaxBuyPrice ??
+              this.config.trngBoostMaxBuyPrice,
             volRevMinBuyPrice:
               cmd.config.volRevMinBuyPrice ?? this.config.volRevMinBuyPrice,
             volRevMaxBuyPrice:

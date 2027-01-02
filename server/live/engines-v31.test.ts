@@ -367,6 +367,7 @@ describe("Live Engine v3.1 Multi-Engine Integration (LowStreak-20D + TianjinTRNG
     const trngCfg = normalizeLiveConfig({
       executionMode: "paper",
       signalEngine: "tianjin-trng",
+      trngBoostMode: "classic",
       trngMaxBuyPrice: 0.55,
       stakesUsd: [12, 24, 36, 48, 60, 72, 84, 96],
       dailySpendCapUsd: 1000,

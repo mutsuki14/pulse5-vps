@@ -205,6 +205,333 @@ export function buildTrngAstronomicalFactors(
   };
 }
 
+export type TrngBoostMode =
+  | "balanced-boost"
+  | "pure-shield"
+  | "low-bleed"
+  | "early45"
+  | "classic";
+
+export type TrngBoostLeg =
+  | "trng_pure"
+  | "trng_early45"
+  | "trng_tilted"
+  | "trng_toxic_flip"
+  | "trng_preopen_shield"
+  | "trng_shield60";
+
+export type TrngBoostRule = {
+  readonly id: TrngBoostMode;
+  readonly gamma: number;
+  readonly toxicFlipAsk: number;
+  readonly preOpenShieldPrior: number;
+  readonly shield60Prior: number;
+  readonly minAskFloorOverride: number | null;
+  readonly usesBoostMaxBuyPrice: boolean;
+  readonly leadSecOverride: number | null;
+  readonly rev60MinProb: number;
+  readonly rev60MinAz: number;
+  readonly rev60MaxOppWick: number;
+  readonly rev60MaxFlips15: number;
+  readonly rev60MinAsk: number;
+};
+
+/**
+ * Dev-frozen & 200-seed CRN Blind OOS verified TianjinTRNG boost presets (v3.6.0).
+ * Strictly FOK/FAK Taker only — PostOnly Maker was falsified by adverse selection (-5 to -13.9pp)
+ * and is intentionally forbidden across all TRNG modes.
+ */
+export const TRNG_BOOST_PRESETS: Readonly<Record<TrngBoostMode, TrngBoostRule>> =
+  Object.freeze({
+    "balanced-boost": Object.freeze({
+      id: "balanced-boost",
+      gamma: 2.0,
+      toxicFlipAsk: 0.42,
+      preOpenShieldPrior: 2,
+      shield60Prior: 3,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: true,
+      leadSecOverride: null,
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    "pure-shield": Object.freeze({
+      id: "pure-shield",
+      gamma: 0,
+      toxicFlipAsk: 0.42,
+      preOpenShieldPrior: 2,
+      shield60Prior: 3,
+      minAskFloorOverride: 0.42,
+      usesBoostMaxBuyPrice: true,
+      leadSecOverride: null,
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    "low-bleed": Object.freeze({
+      id: "low-bleed",
+      gamma: 3.0,
+      toxicFlipAsk: 0.42,
+      preOpenShieldPrior: 99,
+      shield60Prior: 2,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: true,
+      leadSecOverride: null,
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    early45: Object.freeze({
+      id: "early45",
+      gamma: 0,
+      toxicFlipAsk: 0,
+      preOpenShieldPrior: 99,
+      shield60Prior: 99,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: false,
+      leadSecOverride: 45,
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+    classic: Object.freeze({
+      id: "classic",
+      gamma: 0,
+      toxicFlipAsk: 0,
+      preOpenShieldPrior: 99,
+      shield60Prior: 99,
+      minAskFloorOverride: null,
+      usesBoostMaxBuyPrice: false,
+      leadSecOverride: null,
+      rev60MinProb: 0.85,
+      rev60MinAz: 1.0,
+      rev60MaxOppWick: 0.35,
+      rev60MaxFlips15: 0.78,
+      rev60MinAsk: 0.5,
+    }),
+  });
+
+export type TrngBoostPreOpenDecision = {
+  action: "order" | "wait_shield60" | "skip";
+  mode: TrngBoostMode;
+  leg: TrngBoostLeg;
+  side: Direction;
+  rawSide: Direction;
+  thetaUp: number;
+  open25ProbUp: number | null;
+  flippedFromToxic: boolean;
+  toxicOriginalAsk: number | null;
+  signalFallbackToPure: boolean;
+  minPrice: number;
+  maxPrice: number;
+  reason: string;
+};
+
+/**
+ * Power/logit tilt matching `sigmoid(gamma * logit(clip(p_up, 1e-6, 1 - 1e-6)))` bit-for-bit.
+ * Returns 0.5 when gamma <= 0 or pUp is non-finite.
+ */
+export function computeTiltedUpProb(pUp: number, gamma: number): number {
+  if (!Number.isFinite(pUp) || !(gamma > 0)) return 0.5;
+  const clipped = Math.min(1 - 1e-6, Math.max(1e-6, pUp));
+  const logit = Math.log(clipped / (1 - clipped));
+  const z = Math.min(25, Math.max(-25, gamma * logit));
+  return 1 / (1 + Math.exp(-z));
+}
+
+/**
+ * Maps locked cryptographic `uniform ∈ [0, 1)` to UP (+1) or DOWN (-1) with exact P(UP) = thetaUp.
+ * Bit-exact invariant: at thetaUp = 0.5, `uniform >= 0.5 ? 1 : -1` matches HKDF-SHA512 MSB identically!
+ */
+export function sampleTiltedDirection(
+  uniform: number,
+  thetaUp: number,
+): Direction {
+  const th = Math.min(1, Math.max(0, Number.isFinite(thetaUp) ? thetaUp : 0.5));
+  return uniform >= 1 - th ? 1 : -1;
+}
+
+export function evaluateTrngBoostPreOpen(args: {
+  mode: TrngBoostMode;
+  uniform: number;
+  rawSide: Direction;
+  prior: number;
+  open25ProbUp: number | null;
+  open25Side: Direction | null;
+  askUp: number | null;
+  askDown: number | null;
+  minBuyPrice: number;
+  maxBuyPrice: number;
+  boostMaxBuyPrice: number;
+}): TrngBoostPreOpenDecision {
+  const rule = TRNG_BOOST_PRESETS[args.mode] ?? TRNG_BOOST_PRESETS["balanced-boost"];
+  const minPrice = rule.minAskFloorOverride ?? args.minBuyPrice;
+  const maxPrice = rule.usesBoostMaxBuyPrice
+    ? args.boostMaxBuyPrice
+    : args.maxBuyPrice;
+  const prior = Number.isSafeInteger(args.prior) && args.prior >= 0 ? args.prior : 0;
+
+  // 1. +60s confirmation shield threshold reached -> skip pre-open and wait for t+60s confirm leg.
+  if (prior >= rule.shield60Prior) {
+    return {
+      action: "wait_shield60",
+      mode: rule.id,
+      leg: "trng_shield60",
+      side: args.rawSide,
+      rawSide: args.rawSide,
+      thetaUp: 0.5,
+      open25ProbUp: args.open25ProbUp,
+      flippedFromToxic: false,
+      toxicOriginalAsk: null,
+      signalFallbackToPure: false,
+      minPrice: rule.rev60MinAsk,
+      maxPrice,
+      reason: `已切入 ${prior} 连错 +60s 确认护盾，跳过盘前等待开盘后首分钟确认`,
+    };
+  }
+
+  // 2. Two-stage pre-open trend shield (prior == 2 for balanced-boost / pure-shield, zero wait).
+  if (prior >= rule.preOpenShieldPrior) {
+    if (args.open25Side !== 1 && args.open25Side !== -1) {
+      return {
+        action: "skip",
+        mode: rule.id,
+        leg: "trng_preopen_shield",
+        side: args.rawSide,
+        rawSide: args.rawSide,
+        thetaUp: 0.5,
+        open25ProbUp: null,
+        flippedFromToxic: false,
+        toxicOriginalAsk: null,
+        signalFallbackToPure: false,
+        minPrice,
+        maxPrice,
+        reason: "trng_preopen_shield_signal_unavailable",
+      };
+    }
+    return {
+      action: "order",
+      mode: rule.id,
+      leg: "trng_preopen_shield",
+      side: args.open25Side,
+      rawSide: args.rawSide,
+      thetaUp: args.open25Side === 1 ? 1 : 0,
+      open25ProbUp: args.open25ProbUp,
+      flippedFromToxic: false,
+      toxicOriginalAsk: null,
+      signalFallbackToPure: false,
+      minPrice,
+      maxPrice,
+      reason: `trng_preopen_shield_prior${prior}`,
+    };
+  }
+
+  // 3. Pure classic / early45 (no tilt, no toxic flip).
+  if (rule.gamma <= 0 && rule.toxicFlipAsk <= 0) {
+    return {
+      action: "order",
+      mode: rule.id,
+      leg: rule.id === "early45" ? "trng_early45" : "trng_pure",
+      side: args.rawSide,
+      rawSide: args.rawSide,
+      thetaUp: 0.5,
+      open25ProbUp: args.open25ProbUp,
+      flippedFromToxic: false,
+      toxicOriginalAsk: null,
+      signalFallbackToPure: false,
+      minPrice,
+      maxPrice,
+      reason: rule.id === "early45" ? "trng_early45_ready" : "trng_classic_ready",
+    };
+  }
+
+  // 4. Routine boosted draw (dynamic probability tilt + optional 42c toxic-flip).
+  let thetaUp = 0.5;
+  let side: Direction = args.rawSide;
+  let leg: TrngBoostLeg = "trng_pure";
+  let signalFallbackToPure = false;
+
+  if (rule.gamma > 0) {
+    if (args.open25ProbUp !== null && Number.isFinite(args.open25ProbUp)) {
+      thetaUp = computeTiltedUpProb(args.open25ProbUp, rule.gamma);
+      side = sampleTiltedDirection(args.uniform, thetaUp);
+      leg = "trng_tilted";
+    } else {
+      signalFallbackToPure = true;
+    }
+  }
+
+  let flippedFromToxic = false;
+  let toxicOriginalAsk: number | null = null;
+  if (rule.toxicFlipAsk > 0) {
+    const pickedAsk = side === 1 ? args.askUp : args.askDown;
+    if (pickedAsk !== null && pickedAsk < rule.toxicFlipAsk - 1e-9) {
+      toxicOriginalAsk = pickedAsk;
+      side = (side === 1 ? -1 : 1) as Direction;
+      flippedFromToxic = true;
+      leg = "trng_toxic_flip";
+    }
+  }
+
+  const reason = flippedFromToxic
+    ? `trng_toxic_flip (${((toxicOriginalAsk ?? 0) * 100).toFixed(1)}¢ < ${(rule.toxicFlipAsk * 100).toFixed(0)}¢)`
+    : signalFallbackToPure
+      ? "trng_signal_fallback_pure"
+      : leg === "trng_tilted"
+        ? `trng_tilted_g${rule.gamma} (θ=${(thetaUp * 100).toFixed(1)}%)`
+        : "trng_pure_shield_ready";
+
+  return {
+    action: "order",
+    mode: rule.id,
+    leg,
+    side,
+    rawSide: args.rawSide,
+    thetaUp,
+    open25ProbUp: args.open25ProbUp,
+    flippedFromToxic,
+    toxicOriginalAsk,
+    signalFallbackToPure,
+    minPrice,
+    maxPrice,
+    reason,
+  };
+}
+
+export function evaluateTrngShield60Gate(
+  confirm60: {
+    prob: number;
+    azRev: number;
+    oppWickRatio: number;
+    flips15: number;
+  },
+  mode: TrngBoostMode,
+): { ok: boolean; reason: string } {
+  const rule = TRNG_BOOST_PRESETS[mode] ?? TRNG_BOOST_PRESETS["balanced-boost"];
+  if (confirm60.prob < rule.rev60MinProb) {
+    return { ok: false, reason: "trng_shield60_low_prob" };
+  }
+  if (confirm60.azRev < rule.rev60MinAz) {
+    return { ok: false, reason: "trng_shield60_low_z" };
+  }
+  if (confirm60.oppWickRatio > rule.rev60MaxOppWick) {
+    return { ok: false, reason: "trng_shield60_opp_wick" };
+  }
+  if (confirm60.flips15 > rule.rev60MaxFlips15) {
+    return { ok: false, reason: "trng_shield60_whipsaw_chop" };
+  }
+  return { ok: true, reason: "trng_shield60_ok" };
+}
+
 /** Deterministic canonical JSON serialization (recursively sorted keys) for verifiable hashing. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
